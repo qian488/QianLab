@@ -1,0 +1,8 @@
+[package]
+name = "qian-frontend"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+qian-vm = { path = "../qian-vm" }
+

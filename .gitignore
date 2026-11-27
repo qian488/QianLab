@@ -1,0 +1,8 @@
+/target/
+/web/node_modules/
+/web/dist/
+*.qbc
+*.img
+*.iso
+.DS_Store
+

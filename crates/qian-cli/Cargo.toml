@@ -1,0 +1,13 @@
+[package]
+name = "qian-cli"
+version.workspace = true
+edition.workspace = true
+
+[[bin]]
+name = "qian"
+path = "src/main.rs"
+
+[dependencies]
+qian-frontend = { path = "../qian-frontend" }
+qian-vm = { path = "../qian-vm" }
+

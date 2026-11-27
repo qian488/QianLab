@@ -1,0 +1,72 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Qian Lab Web Playground</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="topbar">
+        <div>
+          <p class="eyebrow">M3 · M4 / Render API</p>
+          <h1>Qian Web Playground</h1>
+          <p class="lede">把 Qian VM 的结构化事件送进原生 WebGL 管线。</p>
+        </div>
+        <div class="toolbar" aria-label="运行控制">
+          <button id="runButton" class="primary">运行</button>
+          <button id="pauseButton">暂停</button>
+          <button id="resetButton">重置</button>
+          <label class="file-button">载入事件
+            <input id="fileInput" type="file" accept=".qian,.json,.ndjson,.txt" />
+          </label>
+        </div>
+      </header>
+
+      <section class="workspace">
+        <section class="stage-card" aria-label="WebGL 画布">
+          <div class="stage-header">
+            <div>
+              <span class="status-dot" id="statusDot"></span>
+              <span id="runStatus">已暂停</span>
+            </div>
+            <span class="mono" id="sceneLabel">内置 scene.qian</span>
+          </div>
+          <canvas id="glCanvas" aria-label="旋转彩色方块"></canvas>
+          <div id="errorBanner" class="error-banner" role="alert" hidden></div>
+        </section>
+
+        <aside class="side-panel">
+          <section class="panel-block">
+            <div class="panel-heading"><h2>scene.qian</h2><button id="loadExampleButton" class="text-button">恢复示例</button></div>
+            <textarea id="sourceInput" spellcheck="false" aria-label="Qian 场景脚本"></textarea>
+            <p class="hint">支持 <code>clear</code>、<code>cube</code>、<code>rotate</code>、<code>color</code>，也可载入 JSON 或 NDJSON 事件。</p>
+          </section>
+          <section class="panel-block metrics" aria-label="运行状态">
+            <div class="panel-heading"><h2>状态</h2><span class="mono" id="eventProgress">0 / 0</span></div>
+            <dl>
+              <div><dt>逻辑帧</dt><dd id="frameValue">0</dd></div>
+              <div><dt>事件数</dt><dd id="eventValue">0</dd></div>
+              <div><dt>绘制调用</dt><dd id="drawValue">0</dd></div>
+              <div><dt>VM 指令</dt><dd id="instructionValue">0</dd></div>
+              <div><dt>栈深度</dt><dd id="stackValue">0</dd></div>
+              <div><dt>堆大小</dt><dd id="heapValue">0 B</dd></div>
+            </dl>
+          </section>
+          <section class="panel-block log-block">
+            <div class="panel-heading"><h2>事件日志</h2><button id="clearLogButton" class="text-button">清空</button></div>
+            <ol id="eventLog" class="event-log" aria-live="polite"></ol>
+          </section>
+        </aside>
+      </section>
+
+      <footer>
+        <span>协议版本 <strong>qian.events/v1</strong></span>
+        <a href="../README.md">Web 文档</a>
+      </footer>
+    </main>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>
+

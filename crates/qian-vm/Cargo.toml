@@ -1,0 +1,8 @@
+[package]
+name = "qian-vm"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+name = "qian_vm"
+

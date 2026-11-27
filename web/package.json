@@ -1,0 +1,10 @@
+{
+  "name": "qian-lab-playground",
+  "private": true,
+  "version": "0.1.0",
+  "type": "module",
+  "scripts": {
+    "check": "node --check playground/app.js && node --check renderer/index.js",
+    "build": "npm run check"
+  }
+}

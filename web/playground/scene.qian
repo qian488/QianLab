@@ -1,0 +1,6 @@
+// Qian Render API minimal example
+clear(0.025, 0.035, 0.07, 1);
+cube(0, 0, 0, 2.4);
+rotate(1, 0.2, 0.35, 0.05);
+color(1, 0.22, 0.72, 1.0, 1.0);
+
