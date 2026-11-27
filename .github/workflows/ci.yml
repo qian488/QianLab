@@ -29,8 +29,11 @@ jobs:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@stable
+      - uses: dtolnay/rust-toolchain@nightly
+        with:
+          components: rustfmt
       - run: rustup target add x86_64-unknown-none
+      - run: cargo install bootimage --version 0.10.3 --locked
       - run: cargo fmt --manifest-path os/Cargo.toml -- --check
       - shell: pwsh
         run: ./os/build.ps1 -Action Check
