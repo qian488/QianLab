@@ -42,11 +42,11 @@ impl Gate {
         reserved: 0,
     };
 
-    fn interrupt(handler: usize) -> Self {
+    fn interrupt(handler: usize, options: u16) -> Self {
         Self {
             offset_low: handler as u16,
             code_segment: 0x08,
-            options: 0x8e00, // Present ring-0 interrupt gate.
+            options,
             offset_middle: (handler >> 16) as u16,
             offset_high: (handler >> 32) as u32,
             reserved: 0,
@@ -67,7 +67,7 @@ pub fn init() {
     unsafe {
         let table = (&raw mut IDT).cast::<Gate>();
         for (index, handler) in qian_interrupt_handlers.iter().copied().enumerate() {
-            table.add(index).write(Gate::interrupt(handler));
+            table.add(index).write(Gate::interrupt(handler, 0x8e00));
         }
         let pointer = IdtPointer {
             limit: (core::mem::size_of::<[Gate; 256]>() - 1) as u16,
@@ -101,7 +101,20 @@ pub fn init() {
     while inb(0x64) & 1 != 0 {
         inb(0x60);
     }
-    unsafe { asm!("sti", options(nomem, nostack)) };
+}
+
+pub fn install_user_gate(handler: usize) {
+    // The experiment installs the gate on the boot CPU before enabling interrupts.
+    unsafe {
+        (&raw mut IDT)
+            .cast::<Gate>()
+            .add(0x80)
+            .write(Gate::interrupt(handler, 0xee00));
+    }
+}
+
+pub fn enable() {
+    unsafe { asm!("sti", options(nostack)) };
 }
 
 pub fn ticks() -> u64 {
@@ -171,6 +184,18 @@ extern "C" fn qian_interrupt_dispatch(vector: u64, error: u64, instruction: u64)
             if code & 0x80 == 0 {
                 enqueue_key(code);
             }
+        }
+        14 => {
+            let address: u64;
+            unsafe {
+                asm!("mov {}, cr2", out(reg) address, options(nomem, nostack, preserves_flags));
+            }
+            writeln!(
+                Serial,
+                "exception: vector={vector} error={error:#x} rip={instruction:#x} cr2={address:#x}"
+            )
+            .ok();
+            halt();
         }
         _ => {
             writeln!(

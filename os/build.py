@@ -19,6 +19,7 @@ TARGET_DIR = HERE / "target"
 IMAGE = TARGET_DIR / "os.img"
 CONSOLE_IMAGE = TARGET_DIR / "console.img"
 REPLAY_IMAGE = TARGET_DIR / "replay.img"
+MEMORY_IMAGE = TARGET_DIR / "memory.img"
 DEFAULT_CARTRIDGE = HERE.parent / "examples" / "lantern.qian"
 BOOT_LINES = (
     "Hello OS",
@@ -59,18 +60,23 @@ def check(require_qemu):
     return objcopy
 
 
-def build(release, objcopy, cartridge=None, replay=None):
+def build(release, objcopy, cartridge=None, replay=None, memory_lab=False):
     profile = "release" if release else "debug"
     image = CONSOLE_IMAGE if cartridge else IMAGE
     if replay:
         image = REPLAY_IMAGE
+    if memory_lab:
+        image = MEMORY_IMAGE
     environment = os.environ.copy()
     environment.pop("QIAN_OS_CARTRIDGE", None)
     environment.pop("QIAN_OS_REPLAY", None)
+    environment.pop("QIAN_OS_MEMORY", None)
     if cartridge:
         environment["QIAN_OS_CARTRIDGE"] = str(cartridge)
     if replay:
         environment["QIAN_OS_REPLAY"] = ",".join(map(str, replay))
+    if memory_lab:
+        environment["QIAN_OS_MEMORY"] = "1"
     # Cargo passes trailing rustc arguments only to the kernel binary. The host
     # compiler and build scripts keep their normal linker configuration.
     command = ["cargo", "rustc", "--locked", "--target", TARGET, "--target-dir", str(TARGET_DIR)]
@@ -102,10 +108,10 @@ def build(release, objcopy, cartridge=None, replay=None):
     return image
 
 
-def qemu_args(image):
+def qemu_args(image, memory_mib=32):
     # QEMU treats a comma inside a -drive value as a separator unless doubled.
     image = str(image).replace(",", ",,")
-    return ["qemu-system-x86_64", "-machine", "pc,accel=tcg", "-m", "32M",
+    return ["qemu-system-x86_64", "-machine", "pc,accel=tcg", "-m", f"{memory_mib}M",
             "-drive", f"format=raw,file={image}", "-boot", "c", "-no-reboot", "-snapshot"]
 
 
@@ -155,12 +161,12 @@ def image_pixels(file):
 
 
 @contextmanager
-def qemu_monitor(image, serial, errors):
+def qemu_monitor(image, serial, errors, memory_mib=32):
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
         port = reserved.getsockname()[1]
     serial.write_text("", encoding="utf-8")
-    command = qemu_args(image) + [
+    command = qemu_args(image, memory_mib) + [
         "-display", "none", "-serial", "file:" + str(serial), "-monitor", "none",
         "-qmp", f"tcp:127.0.0.1:{port},server=on,wait=off",
     ]
@@ -269,9 +275,65 @@ def console_pixels(screenshot):
 def console_logs(logs):
     data = logs()
     for line in data.splitlines():
-        if line.startswith(("console: error", "kernel panic:", "exception:")):
+        if line.startswith(("console: error", "kernel panic:", "memory: error", "exception:")):
             raise RuntimeError(line)
     return data
+
+
+def memory_test(image, release):
+    runs = ((32, "f2", 0x40001000, 0, "memory: probing unmapped"),
+            (64, "f3", 0x10000, 5, "user: probing supervisor address"),
+            (32, "f4", 0x40004000, 7, "user: probing read-only address"),
+            (32, "f5", 0x40004000, 0x15, "user: probing non-executable address"))
+    folder = TARGET_DIR / "memory" / ("release" if release else "debug")
+    folder.mkdir(parents=True, exist_ok=True)
+    pages = {}
+    for ram, key, address, error, marker in runs:
+        name = f"{ram}m-{key}"
+        with qemu_monitor(image, folder / f"{name}.log", folder / f"{name}.stderr.log", ram) as (
+                qmp, process, logs):
+            def ready():
+                data = console_logs(logs)
+                return data if "memory: lab ready" in data.splitlines() else None
+
+            data = wait_for(ready, process, "waiting for the memory and ring 3 lab")
+            counts = re.search(r"^memory: pages=(\d+) cr3=(0x[0-9a-f]+)$", data, re.MULTILINE)
+            alias = re.search(r"^memory: alias frame=(0x[0-9a-f]+) a=(0x[0-9a-f]+) "
+                              r"b=(0x[0-9a-f]+) value=0x5149414e4d454d31$", data, re.MULTILINE)
+            isolation = re.search(r"^user: isolated address=0x40004000 roots=(0x[0-9a-f]+),"
+                                  r"(0x[0-9a-f]+) exits=7,7$", data, re.MULTILINE)
+            writes = re.findall(r"^user: write_byte=(0x[0-9a-f]+)$", data, re.MULTILINE)
+            if (not counts or not alias or not isolation or writes != ["0x41", "0x42"]
+                    or isolation[1] == isolation[2] or int(alias[1], 16) < 0x200000
+                    or int(counts[2], 16) == 0x1000 or int(counts[2], 16) % 4096
+                    or alias.group(2, 3) != ("0x40000000", "0x40001000")
+                    or f"memory: recycled frame={alias[1]}" not in data.splitlines()):
+                raise RuntimeError("Memory lab did not confirm paging, alias reuse and ring 3 isolation")
+            count = int(counts[1])
+            if pages.setdefault(ram, count) != count:
+                raise RuntimeError(f"E820 page count changed between boots with {ram} MiB")
+            qmp_command(qmp, "send-key", {"keys": [{"type": "qcode", "data": key}]})
+
+            def fault():
+                output = logs()
+                for line in output.split("\n")[:-1]:
+                    if line.startswith(("memory: error", "kernel panic:")):
+                        raise RuntimeError(line)
+                    if line.startswith("exception:") and re.fullmatch(
+                            rf"exception: vector=14 error={error:#x} rip=0x[0-9a-f]+ cr2={address:#x}",
+                            line):
+                        if marker not in output:
+                            raise RuntimeError("Page fault occurred before the expected probe")
+                        return True
+                    if line.startswith("exception:"):
+                        raise RuntimeError(line)
+                return None
+
+            wait_for(fault, process, f"waiting for page fault at {address:#x}")
+            print(f"QEMU {ram} MiB ({key.upper()}): {count} pages, ring 3 isolation, "
+                  f"#PF error={error:#x} CR2={address:#x}")
+    if not 0 < pages[32] < pages[64]:
+        raise RuntimeError(f"Usable E820 page count did not grow with RAM: {pages}")
 
 
 def smoke_console(qmp, process, logs, before, after):
@@ -347,7 +409,7 @@ def replay_masks(value):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["check", "build", "run", "smoke", "replay", "clean"],
+    parser.add_argument("action", choices=["check", "build", "run", "smoke", "replay", "memory-test", "clean"],
                         nargs="?", default="check")
     parser.add_argument("--release", action="store_true")
     parser.add_argument("--count", type=int, choices=range(1, 21), default=5, metavar="1..20")
@@ -362,7 +424,7 @@ def main():
         parser.error("--buttons is only supported by replay")
     if args.action == "replay" and args.cartridge is None:
         args.cartridge = DEFAULT_CARTRIDGE
-    if args.action in ("check", "clean") and args.cartridge is not None:
+    if args.action in ("check", "clean", "memory-test") and args.cartridge is not None:
         parser.error("--cartridge requires build, run, smoke, or replay")
     try:
         if args.action == "clean":
@@ -371,7 +433,7 @@ def main():
                     raise RuntimeError(f"Refusing to clean target directory outside {HERE}")
                 shutil.rmtree(TARGET_DIR)
             return 0
-        objcopy = check(args.action in ("run", "smoke", "replay"))
+        objcopy = check(args.action in ("run", "smoke", "replay", "memory-test"))
         if args.action == "check":
             print(f"Build tools ready for {TARGET}")
             return 0
@@ -379,7 +441,8 @@ def main():
             args.cartridge = args.cartridge.resolve(strict=True)
             if args.cartridge.suffix not in (".qbc", ".qian") or not args.cartridge.is_file():
                 raise RuntimeError("Cartridge must be a .qian source file or .qbc bytecode file")
-        image = build(args.release, objcopy, args.cartridge, args.buttons)
+        image = build(args.release, objcopy, args.cartridge, args.buttons,
+                      memory_lab=args.action == "memory-test")
         if args.action == "run":
             return subprocess.call(qemu_args(image) + ["-serial", "stdio", "-monitor", "none"])
         if args.action == "replay":
@@ -387,6 +450,8 @@ def main():
         if args.action == "smoke":
             for run in range(1, args.count + 1):
                 smoke_once(image, run, args.release, args.cartridge)
+        if args.action == "memory-test":
+            memory_test(image, args.release)
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
         print(error, file=sys.stderr)
         if os.environ.get("GITHUB_ACTIONS") == "true":

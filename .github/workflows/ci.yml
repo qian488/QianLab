@@ -48,6 +48,8 @@ jobs:
       - run: npm run build --prefix web
       - run: npm exec --prefix web -- playwright install --with-deps chromium
       - run: npm run test:e2e --prefix web -- --project=chromium
+      - run: cargo build --locked -p qian-raster -p qian-cli
+      - run: node crates/qian-raster/tests/compare-webgl.mjs
       - run: npm run test:player --prefix web
       - uses: actions/upload-artifact@v4
         with:
@@ -75,14 +77,19 @@ jobs:
       - name: Install NASM and QEMU
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nasm qemu-system-x86
+          sudo apt-get install -y --no-install-recommends nasm qemu-system-x86 gcc binutils
       - run: qemu-system-x86_64 --version
       - run: cargo fmt --manifest-path os/Cargo.toml -- --check
       - run: cargo clippy --manifest-path os/Cargo.toml --target x86_64-unknown-none --locked -- -D warnings
       - run: python os/build.py check
+      - run: rustc --edition=2021 --test os/src/memory/regions.rs -o /tmp/qian-memory-regions
+      - run: /tmp/qian-memory-regions
+      - run: python os/build.py memory-test
+      - run: python os/build.py memory-test --release
       - run: python os/build.py smoke --count 5
       - run: python os/build.py smoke --count 5 --release
       - run: cargo build -p qian-cli --locked
+      - run: QIAN_TEST_NATIVE_ELF=1 cargo test -p qian-cli --test native --locked
       - run: target/debug/qian compile examples/lantern.qian -o target/lantern.qbc
       - run: python os/build.py smoke --cartridge target/lantern.qbc --count 2 --release
       - run: python tests/console-parity.py target/debug/qian
@@ -92,8 +99,10 @@ jobs:
           name: qemu-smoke
           path: |
             os/target/os.img
+            os/target/memory.img
             os/target/console.img
             os/target/smoke/
+            os/target/memory/
             os/target/replay/
             target/lantern.qbc
           if-no-files-found: ignore

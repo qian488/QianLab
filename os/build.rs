@@ -3,6 +3,11 @@ use std::fs::{self, File};
 use std::path::PathBuf;
 
 fn main() {
+    println!("cargo:rerun-if-env-changed=QIAN_OS_MEMORY");
+    println!("cargo:rustc-check-cfg=cfg(memory_lab)");
+    if env::var_os("QIAN_OS_MEMORY").is_some() {
+        println!("cargo:rustc-cfg=memory_lab");
+    }
     for path in ["demo.qian", "kernel.ld"] {
         println!("cargo:rerun-if-changed={path}");
     }

@@ -66,3 +66,14 @@ python os/build.py replay --cartridge target/lantern.qbc --buttons 0,16,0,8,0
 卡带 smoke 从 QEMU 控制接口发送按下和松开的事件，检查 PS/2 掩码与 VGA 截图。`replay` 在无窗口环境启动指定镜像，每帧依次输入一个掩码。串口记录从 1 开始的帧号、输入掩码和 640 个调色板索引按行计算的 32 位 FNV-1a 哈希。回放器核对最后一帧的 VGA 截图与哈希，并将截图和日志写入 `os/target/replay/`。
 
 串口和 QEMU 错误日志、按键前后的 PPM 截图都写入 `os/target/smoke/`。CI 会保存该目录为工作流附件。
+
+## 内存管理与用户态实验
+
+```sh
+python os/build.py memory-test
+python os/build.py memory-test --release
+```
+
+同一个实验镜像在 32 MiB 和 64 MiB 的 QEMU 配置下启动。内核根据 E820 内存图分配页，切换到自己的页表，验证两个虚拟地址指向同一物理页，以及释放的页可以再次分配。两个 ring 3 程序使用相同的虚拟地址读取各自的字节 `A` 和 `B`，通过 `int 0x80` 输出，并以状态 `7` 退出。
+
+每次启动单独触发一种缺页，覆盖已撤销的映射、用户态读取内核页、写只读页和从不可执行页取指。测试核对缺页向量、错误码与 `CR2`。日志位于 `os/target/memory/debug/` 和 `os/target/memory/release/`。 [内存管理实施设计](../docs/17-kernel-memory-design.md) · [用户态实验路线](../docs/16-low-level-roadmap.md#用户态与系统调用)

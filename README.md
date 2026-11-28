@@ -64,3 +64,15 @@ python os/build.py run --cartridge
 
 内核从 BIOS 镜像启动，用同一套 Qian VM 运行《灯径》，画面输出到 VGA。可指定自己的 `.qian` 或预编译的 `.qbc`。 [安装与操作](os/README.md) · [游戏机规范](spec/console.md) · [产品路线图](docs/14-console-roadmap.md)
 
+## 继续探索底层
+
+裸机内核可以分配物理页、维护页表，并运行两个有独立地址空间的 ring 3 程序。原生编译器把 Qian 整数脚本转换为 Linux x86-64 汇编。CPU 软件渲染器可以将旋转立方体或 `.qian` 场景的指定帧输出成 PPM。 [底层实验路线](docs/16-low-level-roadmap.md) · [裸机内存管理设计](docs/17-kernel-memory-design.md)
+
+```sh
+python os/build.py memory-test --release
+cargo run -p qian-cli -- native crates/qian-cli/tests/fixtures/native-sum.qian -o target/sum.asm
+cargo run -p qian-raster -- scene web/playground/pixel-orbit.qian 16 target/orbit.ppm
+```
+
+原生汇编在 Linux x86-64 上用 `nasm -f elf64 target/sum.asm -o target/sum.o` 和 `cc target/sum.o -o target/sum` 构建。运行 `./target/sum` 输出 `55`。 [命令契约](spec/cli.md) · [验证结果](docs/IMPLEMENTATION_STATUS.md#底层实验)
+

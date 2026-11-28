@@ -1,0 +1,8 @@
+[package]
+name = "qian-raster"
+version.workspace = true
+edition.workspace = true
+
+[dependencies]
+qian-frontend = { path = "../qian-frontend" }
+qian-vm = { path = "../qian-vm" }

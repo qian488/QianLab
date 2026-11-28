@@ -1,0 +1,465 @@
+use core::arch::{asm, x86_64::__cpuid};
+use core::fmt::Write;
+use core::ptr::{read_volatile, write_volatile};
+
+use crate::Serial;
+
+mod regions;
+use regions::{Cursor, Regions, FIRST_FREE, HANDOFF_SIZE, PAGE_SIZE};
+
+const HANDOFF_ADDRESS: usize = 0x5000;
+const BOOT_ROOT: u64 = 0x1000;
+const DIRECT_BASE: u64 = 0xffff_8000_0000_0000;
+const DIRECT_LIMIT: u64 = 1 << 47;
+const LARGE_SIZE: u64 = 0x20_0000;
+const PAGE_ADDRESS: u64 = 0x000f_ffff_ffff_f000;
+const PRESENT: u64 = 1;
+const WRITABLE: u64 = 1 << 1;
+const USER: u64 = 1 << 2;
+const HUGE: u64 = 1 << 7;
+const NX: u64 = 1 << 63;
+const TABLE_COUNT: usize = 16;
+const ALIAS_A: u64 = 0x4000_0000;
+pub const FAULT_ADDRESS: u64 = ALIAS_A + PAGE_SIZE;
+const USER_END: u64 = 0x8000_0000;
+const SAMPLE: u64 = 0x5149_414e_4d45_4d31;
+
+#[repr(C, align(4096))]
+#[derive(Clone, Copy)]
+struct Table([u64; 512]);
+
+static mut BOOTSTRAP_TABLES: [Table; TABLE_COUNT] = [Table([0; 512]); TABLE_COUNT];
+
+struct Frame(u64);
+
+struct Frames {
+    regions: Regions,
+    cursor: Cursor,
+    free_head: u64,
+    available: usize,
+}
+
+impl Frames {
+    fn new(regions: Regions) -> Self {
+        let cursor = regions.cursor();
+        let available = regions
+            .as_slice()
+            .iter()
+            .map(|region| ((region.end - region.start) / PAGE_SIZE) as usize)
+            .sum();
+        Self {
+            regions,
+            cursor,
+            free_head: 0,
+            available,
+        }
+    }
+
+    fn allocate(&mut self) -> Result<Frame, &'static str> {
+        let physical = if self.free_head != 0 {
+            let physical = self.free_head;
+            // The released frame holds the address of the next one in the free list.
+            self.free_head = unsafe { (direct_pointer(physical) as *const u64).read() };
+            physical
+        } else {
+            self.cursor
+                .take(&self.regions)
+                .ok_or("physical pages exhausted")?
+        };
+        self.available -= 1;
+        Ok(Frame(physical))
+    }
+
+    fn release(&mut self, frame: Frame) {
+        unsafe { (direct_pointer(frame.0) as *mut u64).write(self.free_head) };
+        self.free_head = frame.0;
+        self.available += 1;
+    }
+}
+
+pub struct Memory {
+    frames: Frames,
+    root: u64,
+    tables_used: usize,
+    direct_active: bool,
+    nx_enabled: bool,
+}
+
+pub struct UserRoot {
+    pml4: Frame,
+}
+
+impl UserRoot {
+    pub fn physical_address(&self) -> u64 {
+        self.pml4.0
+    }
+}
+
+pub fn init() -> Result<Memory, &'static str> {
+    if read_cr3() != BOOT_ROOT {
+        return Err("memory manager already initialized");
+    }
+    let (physical_limit, nx) = cpu_memory_features()?;
+    let handoff =
+        unsafe { core::slice::from_raw_parts(HANDOFF_ADDRESS as *const u8, HANDOFF_SIZE) };
+    let regions = Regions::parse(handoff, physical_limit)?;
+    let mut memory = Memory {
+        frames: Frames::new(regions),
+        root: 0,
+        tables_used: 0,
+        direct_active: false,
+        nx_enabled: nx,
+    };
+    memory.root = memory.allocate_table()?.0;
+    memory.map(memory.root, 0, 0, WRITABLE | HUGE)?;
+    // Each complete 2 MiB block can use a directory entry. Fragments retain their exact 4 KiB bounds.
+    for index in 0..memory.frames.regions.as_slice().len() {
+        let region = memory.frames.regions.as_slice()[index];
+        let mut physical = region.start;
+        while physical < region.end {
+            let large = physical.is_multiple_of(LARGE_SIZE) && region.end - physical >= LARGE_SIZE;
+            let flags = WRITABLE | if large { HUGE } else { 0 };
+            memory.map(memory.root, DIRECT_BASE + physical, physical, flags)?;
+            physical += if large { LARGE_SIZE } else { PAGE_SIZE };
+        }
+    }
+    // Reserve the two alias slots without mapping a data frame into either.
+    memory.walk_to_leaf(memory.root, ALIAS_A, false, false)?;
+    let interrupt_flags: u64;
+    unsafe {
+        asm!("pushfq", "pop {}", "cli", out(reg) interrupt_flags);
+        if nx {
+            // EFER.NXE allows the process-loader to map data and stacks as non-executable.
+            let low: u32;
+            let high: u32;
+            asm!("rdmsr", in("ecx") 0xc0000080_u32, out("eax") low, out("edx") high);
+            asm!("wrmsr", in("ecx") 0xc0000080_u32, in("eax") low | (1 << 11), in("edx") high);
+        }
+        let cr0: u64;
+        asm!("mov {}, cr0", out(reg) cr0);
+        asm!("mov cr0, {}", in(reg) cr0 | (1 << 16)); // Supervisor writes respect read-only PTEs.
+        write_cr3(memory.root);
+        if interrupt_flags & (1 << 9) != 0 {
+            asm!("sti");
+        }
+    }
+    memory.direct_active = true;
+    if read_cr3() != memory.root {
+        return Err("CR3 did not select the kernel page tables");
+    }
+    Ok(memory)
+}
+
+impl Memory {
+    pub fn available_pages(&self) -> usize {
+        self.frames.available
+    }
+
+    pub fn root(&self) -> u64 {
+        self.root
+    }
+
+    pub fn verify_aliases(&mut self) -> Result<(), &'static str> {
+        let frame = self.install_aliases()?;
+        let result = self.read_aliases_and_unmap_second(&frame);
+        self.unmap_kernel_alias(ALIAS_A);
+        self.unmap_kernel_alias(FAULT_ADDRESS);
+        let physical = frame.0;
+        self.frames.release(frame);
+        result?;
+        let recycled = self.frames.allocate()?;
+        let reused = recycled.0 == physical;
+        self.frames.release(recycled);
+        if !reused {
+            return Err("allocator did not reuse the released test frame");
+        }
+        writeln!(Serial, "memory: recycled frame={physical:#x}").ok();
+        Ok(())
+    }
+
+    pub fn fault_alias(&mut self) -> Result<(), &'static str> {
+        let frame = self.install_aliases()?;
+        if let Err(error) = self.read_aliases_and_unmap_second(&frame) {
+            self.unmap_kernel_alias(ALIAS_A);
+            self.unmap_kernel_alias(FAULT_ADDRESS);
+            self.frames.release(frame);
+            return Err(error);
+        }
+        // The exception handler checks CR2 and terminates this dedicated experiment.
+        unsafe { asm!("mov rax, [{}]", in(reg) FAULT_ADDRESS, out("rax") _, options(nostack)) };
+        self.unmap_kernel_alias(ALIAS_A);
+        self.frames.release(frame);
+        Err("unmapped alias unexpectedly remained readable")
+    }
+
+    pub fn create_user_root(&mut self) -> Result<UserRoot, &'static str> {
+        let root = self.allocate_table()?;
+        let low = match self.allocate_table() {
+            Ok(low) => low,
+            Err(error) => {
+                self.frames.release(root);
+                return Err(error);
+            }
+        };
+        unsafe {
+            let kernel_root = self.table(self.root);
+            let user_root = self.table(root.0);
+            let kernel_low = self.table(kernel_root.read() & PAGE_ADDRESS);
+            // User roots share the supervisor identity mapping and RAM direct map.
+            self.table(low.0).write(kernel_low.read());
+            user_root.write(low.0 | PRESENT | WRITABLE | USER);
+            core::ptr::copy_nonoverlapping(kernel_root.add(256), user_root.add(256), 256);
+        }
+        Ok(UserRoot { pml4: root })
+    }
+
+    pub fn map_user_page(
+        &mut self,
+        root: &UserRoot,
+        address: u64,
+        writable: bool,
+        executable: bool,
+    ) -> Result<*mut u8, &'static str> {
+        if !(ALIAS_A..USER_END).contains(&address) || !address.is_multiple_of(PAGE_SIZE) {
+            return Err("user page address outside the private mapping range");
+        }
+        if !executable && !self.nx_enabled {
+            return Err("CPU does not support non-executable pages");
+        }
+        let mut flags = USER;
+        if writable {
+            flags |= WRITABLE;
+        }
+        if !executable {
+            flags |= NX;
+        }
+        let frame = self.frames.allocate()?;
+        let pointer = direct_pointer(frame.0);
+        unsafe { pointer.write_bytes(0, PAGE_SIZE as usize) };
+        if let Err(error) = self.map(root.physical_address(), address, frame.0, flags) {
+            self.frames.release(frame);
+            return Err(error);
+        }
+        if read_cr3() == root.physical_address() {
+            invalidate(address);
+        }
+        Ok(pointer)
+    }
+
+    pub fn activate_user_root(&self, root: &UserRoot) {
+        unsafe { write_cr3(root.physical_address()) };
+    }
+
+    pub fn activate_kernel_root(&self) {
+        unsafe { write_cr3(self.root) };
+    }
+
+    pub fn release_user_root(&mut self, root: UserRoot) {
+        if read_cr3() == root.physical_address() {
+            self.activate_kernel_root();
+        }
+        unsafe {
+            let low = self.table(root.physical_address()).read() & PAGE_ADDRESS;
+            // Only PDPT slot 1 owns private mappings. Slot 0 is shared with the kernel.
+            let private = self.table(low).add(1).read();
+            if private & PRESENT != 0 {
+                self.release_subtree(private & PAGE_ADDRESS, 2);
+            }
+            self.frames.release(Frame(low));
+        }
+        self.frames.release(root.pml4);
+    }
+
+    unsafe fn release_subtree(&mut self, physical: u64, levels: usize) {
+        let table = self.table(physical);
+        for index in 0..512 {
+            let entry = table.add(index).read();
+            if entry & PRESENT != 0 {
+                let child = entry & PAGE_ADDRESS;
+                if levels == 1 {
+                    self.frames.release(Frame(child));
+                } else {
+                    self.release_subtree(child, levels - 1);
+                }
+            }
+        }
+        self.frames.release(Frame(physical));
+    }
+
+    fn install_aliases(&mut self) -> Result<Frame, &'static str> {
+        if read_cr3() != self.root {
+            return Err("kernel aliases require the kernel page tables");
+        }
+        let first = self.walk_to_leaf(self.root, ALIAS_A, false, false)?;
+        let second = self.walk_to_leaf(self.root, FAULT_ADDRESS, false, false)?;
+        if unsafe { first.read() | second.read() } & PRESENT != 0 {
+            return Err("kernel alias already mapped");
+        }
+        let frame = self.frames.allocate()?;
+        unsafe {
+            first.write(frame.0 | PRESENT | WRITABLE);
+            second.write(frame.0 | PRESENT | WRITABLE);
+        }
+        invalidate(ALIAS_A);
+        invalidate(FAULT_ADDRESS);
+        Ok(frame)
+    }
+
+    fn read_aliases_and_unmap_second(&mut self, frame: &Frame) -> Result<(), &'static str> {
+        let first = ALIAS_A as *mut u64;
+        let second = FAULT_ADDRESS as *const u64;
+        let direct = direct_pointer(frame.0) as *const u64;
+        unsafe { write_volatile(first, SAMPLE) };
+        if unsafe { read_volatile(second) != SAMPLE || read_volatile(direct) != SAMPLE } {
+            return Err("aliases and direct map disagree");
+        }
+        self.unmap_kernel_alias(FAULT_ADDRESS);
+        if unsafe { read_volatile(first) } != SAMPLE {
+            return Err("first alias failed after unmapping the second");
+        }
+        writeln!(
+            Serial,
+            "memory: alias frame={:#x} a={ALIAS_A:#x} b={FAULT_ADDRESS:#x} value={SAMPLE:#x}",
+            frame.0
+        )
+        .ok();
+        Ok(())
+    }
+
+    fn unmap_kernel_alias(&mut self, address: u64) {
+        let entry = self
+            .walk_to_leaf(self.root, address, false, false)
+            .expect("kernel alias tables were allocated at startup");
+        unsafe { entry.write(0) };
+        invalidate(address);
+    }
+
+    fn allocate_table(&mut self) -> Result<Frame, &'static str> {
+        let frame = if self.direct_active {
+            self.frames.allocate()?
+        } else {
+            if self.tables_used == TABLE_COUNT {
+                return Err("bootstrap page-table pool exhausted");
+            }
+            let address = unsafe {
+                (&raw mut BOOTSTRAP_TABLES)
+                    .cast::<Table>()
+                    .add(self.tables_used)
+            };
+            self.tables_used += 1;
+            Frame(address as u64)
+        };
+        unsafe { self.table(frame.0).write_bytes(0, 512) };
+        Ok(frame)
+    }
+
+    fn table(&self, physical: u64) -> *mut u64 {
+        if physical < FIRST_FREE {
+            physical as *mut u64
+        } else {
+            direct_pointer(physical).cast()
+        }
+    }
+
+    fn map(
+        &mut self,
+        root: u64,
+        address: u64,
+        physical: u64,
+        flags: u64,
+    ) -> Result<(), &'static str> {
+        let entry = self.walk_to_leaf(root, address, flags & HUGE != 0, flags & USER != 0)?;
+        unsafe {
+            if entry.read() & PRESENT != 0 {
+                return Err("virtual address already mapped");
+            }
+            entry.write(physical | PRESENT | flags);
+        }
+        Ok(())
+    }
+
+    fn walk_to_leaf(
+        &mut self,
+        root: u64,
+        address: u64,
+        huge: bool,
+        user: bool,
+    ) -> Result<*mut u64, &'static str> {
+        let shifts = [39, 30, 21];
+        let count = if huge { 2 } else { 3 };
+        let mut table = self.table(root);
+        let mut allocated = [(core::ptr::null_mut::<u64>(), 0); 3];
+        let mut created = 0;
+        let mut permissions = PRESENT | WRITABLE;
+        if user {
+            permissions |= USER;
+        }
+        for shift in &shifts[..count] {
+            let slot = unsafe { table.add(page_index(address, *shift)) };
+            let mut entry = unsafe { slot.read() };
+            if entry & PRESENT == 0 {
+                let frame = match self.allocate_table() {
+                    Ok(frame) => frame,
+                    Err(error) => {
+                        if self.direct_active {
+                            for &(parent, _) in allocated[..created].iter().rev() {
+                                unsafe { parent.write(0) };
+                            }
+                            if created != 0 && read_cr3() == root {
+                                invalidate(address);
+                            }
+                            for &(_, page) in allocated[..created].iter().rev() {
+                                self.frames.release(Frame(page));
+                            }
+                        }
+                        return Err(error);
+                    }
+                };
+                allocated[created] = (slot, frame.0);
+                created += 1;
+                entry = frame.0 | permissions;
+                unsafe { slot.write(entry) };
+            } else if entry & HUGE != 0 || (user && entry & USER == 0) {
+                return Err("virtual address conflicts with an existing mapping");
+            }
+            table = self.table(entry & PAGE_ADDRESS);
+        }
+        let shift = if huge { 21 } else { 12 };
+        Ok(unsafe { table.add(page_index(address, shift)) })
+    }
+}
+
+fn page_index(address: u64, shift: u64) -> usize {
+    ((address >> shift) & 0x1ff) as usize
+}
+
+fn direct_pointer(physical: u64) -> *mut u8 {
+    (DIRECT_BASE + physical) as *mut u8
+}
+
+fn cpu_memory_features() -> Result<(u64, bool), &'static str> {
+    let extended = __cpuid(0x8000_0000).eax;
+    if extended < 0x8000_0008 {
+        return Err("CPU physical address width unavailable");
+    }
+    let physical_bits = __cpuid(0x8000_0008).eax & 0xff;
+    if !(32..=52).contains(&physical_bits) {
+        return Err("unsupported CPU physical address width");
+    }
+    let nx = __cpuid(0x8000_0001).edx & (1 << 20) != 0;
+    Ok(((1_u64 << physical_bits).min(DIRECT_LIMIT), nx))
+}
+
+fn read_cr3() -> u64 {
+    let root;
+    unsafe { asm!("mov {}, cr3", out(reg) root, options(nostack, preserves_flags)) };
+    root
+}
+
+unsafe fn write_cr3(root: u64) {
+    asm!("mov cr3, {}", in(reg) root, options(nostack, preserves_flags));
+}
+
+fn invalidate(address: u64) {
+    unsafe { asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags)) };
+}

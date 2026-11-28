@@ -1,6 +1,12 @@
 [workspace]
 resolver = "2"
-members = ["crates/qian-vm", "crates/qian-frontend", "crates/qian-cli", "crates/qian-wasm"]
+members = [
+    "crates/qian-vm",
+    "crates/qian-frontend",
+    "crates/qian-cli",
+    "crates/qian-wasm",
+    "crates/qian-raster",
+]
 exclude = ["os"]
 
 [workspace.package]

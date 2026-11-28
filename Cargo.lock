@@ -18,6 +18,14 @@ dependencies = [
 ]
 
 [[package]]
+name = "qian-raster"
+version = "0.1.0"
+dependencies = [
+ "qian-frontend",
+ "qian-vm",
+]
+
+[[package]]
 name = "qian-vm"
 version = "0.1.0"
 

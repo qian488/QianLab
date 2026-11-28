@@ -7,6 +7,11 @@ pml4 equ 0x1000
 pdpt equ 0x2000
 page_dir equ 0x3000
 stack_top equ 0x90000
+memory_map equ 0x5000
+memory_entries equ memory_map + 16
+memory_entry_size equ 24
+memory_entry_limit equ 64
+smap equ 0x534d4150
 
     jmp 0x0000:boot
 boot:
@@ -34,6 +39,11 @@ boot:
 
     mov ax, 0x0013                 ; VGA 320 x 200, 8-bit indexed color
     int 0x10
+    cld
+    xor ax, ax
+    mov ds, ax
+    mov es, ax
+    call read_memory_map
     cli
     cld
     xor ax, ax
@@ -69,6 +79,64 @@ boot:
     or eax, (1 << 31) | (1 << 1) | 1 ; PG, MP and PE
     mov cr0, eax
     jmp 0x08:long_mode
+
+; Fixed little-endian handoff: QMMP, version, status, count, reserved, entries.
+read_memory_map:
+    xor eax, eax
+    mov di, memory_map
+    mov cx, 4096 / 4
+    rep stosd
+    mov dword [memory_map], 0x504d4d51
+    mov dword [memory_map + 4], 0x00010001 ; Version 1, status 1 until complete.
+    xor ebx, ebx
+    mov di, memory_entries
+    mov bp, 256                          ; Bound firmware calls, even for ignored entries.
+.next:
+    mov dword [es:di + 20], 1
+    mov eax, 0xe820
+    mov ecx, memory_entry_size
+    mov edx, smap
+    push bp
+    push di
+    push ds
+    push es
+    int 0x15
+    pop es
+    pop ds
+    pop di
+    pop bp
+    jc .done
+    cmp eax, smap
+    jne .done
+    cmp ecx, 20
+    je .legacy
+    cmp ecx, memory_entry_size
+    jne .done
+    test byte [es:di + 20], 1
+    jz .continue
+    jmp .length
+.legacy:
+    mov dword [es:di + 20], 1
+.length:
+    mov eax, [es:di + 8]
+    or eax, [es:di + 12]
+    jz .continue
+    add di, memory_entry_size
+    inc word [memory_map + 8]
+.continue:
+    test ebx, ebx
+    jz .success
+    cmp di, memory_entries + memory_entry_size * memory_entry_limit
+    jae .truncated
+    dec bp
+    jnz .next
+.truncated:
+    mov word [memory_map + 6], 2
+    ret
+.success:
+    mov word [memory_map + 6], 0
+.done:
+    ret
 
 disk_error:
     mov si, error_message

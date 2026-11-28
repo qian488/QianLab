@@ -5,6 +5,7 @@
 ```text
 qian run <file.qian> [--trace] [--json]
 qian compile <file.qian> -o <file.qbc>
+qian native <file.qian> -o <file.asm>
 qian disasm <file.qbc>
 qian replay <file.qbc> <mask,mask,...>
 qian repl
@@ -36,6 +37,10 @@ qian debug <file.qian> [--json]
 ## 卡带回放
 
 `qian replay` 对同一份字节码依次应用最多 4096 个十进制按键掩码，每个取值 0–31。每次 `present()` 后输出从 1 开始的帧编号、按键掩码与画面哈希。如果程序在输入序列用完前终止，回放返回运行时错误。 [游戏机规范](console.md)
+
+## 原生编译
+
+`qian native` 输出面向 Linux x86-64 System V 的 NASM 汇编。支持 `i64` 常量和局部变量、带溢出检查的加减乘与取负、整数比较、条件分支和循环。每条执行路径最多输出一个整数。编译器检查分支合流的栈类型和局部变量初始化，并附源码位置。生成的 ELF 使用与 VM 一致的整数溢出和指令预算退出码。用 `nasm -f elf64` 汇编，再用 `cc` 链接。 [示例与命令](../README.md#继续探索底层)
 
 ## 退出码
 

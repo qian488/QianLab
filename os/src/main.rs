@@ -9,7 +9,9 @@ mod allocator;
 mod console;
 mod demo;
 mod interrupts;
+mod memory;
 mod screen;
+mod user;
 
 global_asm!(
     ".section .text.entry,\"ax\",@progbits",
@@ -58,6 +60,15 @@ extern "C" fn kernel_main() -> ! {
     writeln!(Serial, "Hello OS\nqian-kernel-lab: booted").ok();
     allocator::init();
     interrupts::init();
+    let mut memory = lab_result(memory::init());
+    if cfg!(memory_lab) {
+        user::init();
+    }
+    interrupts::enable();
+
+    if cfg!(memory_lab) {
+        memory_lab(&mut memory);
+    }
 
     if let Err(error) = console::boot() {
         writeln!(Serial, "console: error {error}").ok();
@@ -91,6 +102,50 @@ extern "C" fn kernel_main() -> ! {
         }
         // The periodic timer also wakes the CPU if input arrives just before HLT.
         idle();
+    }
+}
+
+fn lab_result<T>(result: Result<T, &'static str>) -> T {
+    match result {
+        Ok(value) => value,
+        Err(error) => {
+            writeln!(Serial, "memory: error {error}").ok();
+            halt();
+        }
+    }
+}
+
+fn memory_lab(memory: &mut memory::Memory) -> ! {
+    writeln!(
+        Serial,
+        "memory: pages={} cr3={:#x}",
+        memory.available_pages(),
+        memory.root()
+    )
+    .ok();
+    lab_result(memory.verify_aliases());
+    lab_result(user::verify_isolation(memory));
+    while interrupts::ticks() < 2 {
+        idle();
+    }
+    writeln!(Serial, "memory: lab ready").ok();
+    loop {
+        match interrupts::key() {
+            Some(0x3c) => {
+                writeln!(
+                    Serial,
+                    "memory: probing unmapped {:#x}",
+                    memory::FAULT_ADDRESS
+                )
+                .ok();
+                lab_result(memory.fault_alias());
+                lab_result(Err::<(), _>("unmapped read unexpectedly returned"));
+            }
+            Some(0x3d) => lab_result(user::probe_fault(memory, user::Fault::SupervisorRead)),
+            Some(0x3e) => lab_result(user::probe_fault(memory, user::Fault::ReadOnlyWrite)),
+            Some(0x3f) => lab_result(user::probe_fault(memory, user::Fault::NonExecutableJump)),
+            _ => idle(),
+        }
     }
 }
 
