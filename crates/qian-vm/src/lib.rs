@@ -1,6 +1,9 @@
 use std::fmt;
 use std::io::{self, Read, Write};
 
+const MAX_DECODE_ITEMS: usize = 1_000_000;
+const MAX_DECODE_STRING_BYTES: usize = 16 * 1024 * 1024;
+
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
     Null,
@@ -117,6 +120,16 @@ impl fmt::Display for VmError {
     }
 }
 impl std::error::Error for VmError {}
+
+impl VmError {
+    /// Returns true when execution stopped because a configured VM budget was reached.
+    pub fn is_resource_limit(&self) -> bool {
+        matches!(
+            self.0.as_str(),
+            "instruction budget exhausted" | "maximum call depth exceeded"
+        )
+    }
+}
 
 struct Frame {
     function: usize,
@@ -401,17 +414,17 @@ impl Bytecode {
         let format_version = read_u8(&mut r)?;
         let isa_version = read_u8(&mut r)?;
         let entry = read_u32(&mut r)? as usize;
-        let count = read_u32(&mut r)? as usize;
+        let count = read_count(&mut r, "function count")?;
         let mut functions = Vec::with_capacity(count);
         for _ in 0..count {
             let name = read_str(&mut r)?;
-            let pc = read_u32(&mut r)? as usize;
+            let pc = read_count(&mut r, "parameter count")?;
             let mut params = Vec::with_capacity(pc);
             for _ in 0..pc {
                 params.push(read_str(&mut r)?);
             }
-            let locals = read_u32(&mut r)? as usize;
-            let ic = read_u32(&mut r)? as usize;
+            let locals = read_count(&mut r, "local count")?;
+            let ic = read_count(&mut r, "instruction count")?;
             let mut code = Vec::with_capacity(ic);
             for _ in 0..ic {
                 code.push(decode_instruction(&mut r)?);
@@ -445,12 +458,28 @@ fn read_u8<R: Read>(r: &mut R) -> io::Result<u8> {
     r.read_exact(&mut b)?;
     Ok(b[0])
 }
+fn read_count<R: Read>(r: &mut R, label: &str) -> io::Result<usize> {
+    let count = read_u32(r)? as usize;
+    if count > MAX_DECODE_ITEMS {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            format!("{} exceeds decoder limit", label),
+        ));
+    }
+    Ok(count)
+}
 fn write_str<W: Write>(w: &mut W, s: &str) -> io::Result<()> {
     write_u32(w, s.len() as u32)?;
     w.write_all(s.as_bytes())
 }
 fn read_str<R: Read>(r: &mut R) -> io::Result<String> {
     let n = read_u32(r)? as usize;
+    if n > MAX_DECODE_STRING_BYTES {
+        return Err(io::Error::new(
+            io::ErrorKind::InvalidData,
+            "string exceeds decoder limit",
+        ));
+    }
     let mut b = vec![0; n];
     r.read_exact(&mut b)?;
     String::from_utf8(b).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
@@ -633,5 +662,100 @@ mod tests {
             vm.events,
             vec![r#"{"type":"render.cube","args":[4]}"#.to_string()]
         );
+    }
+
+    #[test]
+    fn instruction_budget_stops_non_terminating_code() {
+        let bc = Bytecode::new(vec![Function {
+            name: "main".into(),
+            params: vec![],
+            locals: 0,
+            code: vec![Instruction::Jump(0)],
+        }]);
+        let mut vm = Vm {
+            max_instructions: 8,
+            ..Vm::default()
+        };
+        let error = vm.run(&bc).unwrap_err();
+        assert_eq!(error.to_string(), "instruction budget exhausted");
+    }
+
+    #[test]
+    fn call_depth_limit_stops_recursive_bytecode() {
+        let bc = Bytecode::new(vec![
+            Function {
+                name: "main".into(),
+                params: vec![],
+                locals: 0,
+                code: vec![Instruction::Call("recurse".into(), 0), Instruction::Halt],
+            },
+            Function {
+                name: "recurse".into(),
+                params: vec![],
+                locals: 0,
+                code: vec![Instruction::Call("recurse".into(), 0), Instruction::Return],
+            },
+        ]);
+        let mut vm = Vm {
+            max_call_depth: 4,
+            ..Vm::default()
+        };
+        let error = vm.run(&bc).unwrap_err();
+        assert_eq!(error.to_string(), "maximum call depth exceeded");
+    }
+
+    #[test]
+    fn vm_rejects_invalid_control_flow_and_stack_access() {
+        let invalid_jump = Bytecode::new(vec![Function {
+            name: "main".into(),
+            params: vec![],
+            locals: 0,
+            code: vec![Instruction::Jump(1)],
+        }]);
+        let mut vm = Vm::default();
+        assert_eq!(
+            vm.run(&invalid_jump).unwrap_err().to_string(),
+            "jump target out of bounds"
+        );
+
+        let underflow = Bytecode::new(vec![Function {
+            name: "main".into(),
+            params: vec![],
+            locals: 0,
+            code: vec![Instruction::Add, Instruction::Halt],
+        }]);
+        assert_eq!(
+            vm.run(&underflow).unwrap_err().to_string(),
+            "stack underflow"
+        );
+    }
+
+    #[test]
+    fn decode_rejects_unknown_instruction_tags() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"QBC0");
+        bytes.extend_from_slice(&[1, 1]);
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.extend_from_slice(&4u32.to_le_bytes());
+        bytes.extend_from_slice(b"main");
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&1u32.to_le_bytes());
+        bytes.push(255);
+        let error = Bytecode::decode(&bytes[..]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+    }
+
+    #[test]
+    fn decode_rejects_unreasonably_large_tables() {
+        let mut bytes = Vec::new();
+        bytes.extend_from_slice(b"QBC0");
+        bytes.extend_from_slice(&[1, 1]);
+        bytes.extend_from_slice(&0u32.to_le_bytes());
+        bytes.extend_from_slice(&u32::MAX.to_le_bytes());
+        let error = Bytecode::decode(&bytes[..]).unwrap_err();
+        assert_eq!(error.kind(), io::ErrorKind::InvalidData);
+        assert!(error.to_string().contains("function count"));
     }
 }

@@ -261,21 +261,34 @@ pub enum Stmt {
 }
 #[derive(Clone, Debug, PartialEq)]
 pub enum Expr {
-    Literal(Value),
-    Variable(String),
-    Assign(String, Box<Expr>),
+    Literal {
+        value: Value,
+        span: Span,
+    },
+    Variable {
+        name: String,
+        span: Span,
+    },
+    Assign {
+        name: String,
+        value: Box<Expr>,
+        span: Span,
+    },
     Unary {
         op: UnaryOp,
         right: Box<Expr>,
+        span: Span,
     },
     Binary {
         left: Box<Expr>,
         op: BinaryOp,
         right: Box<Expr>,
+        span: Span,
     },
     Call {
         callee: Box<Expr>,
         arguments: Vec<Expr>,
+        span: Span,
     },
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
@@ -295,6 +308,17 @@ pub enum BinaryOp {
     Le,
     Gt,
     Ge,
+}
+
+fn expr_span(expression: &Expr) -> Span {
+    match expression {
+        Expr::Literal { span, .. }
+        | Expr::Variable { span, .. }
+        | Expr::Assign { span, .. }
+        | Expr::Unary { span, .. }
+        | Expr::Binary { span, .. }
+        | Expr::Call { span, .. } => *span,
+    }
 }
 
 struct Parser {
@@ -420,8 +444,12 @@ impl Parser {
         let expr = self.equality()?;
         if self.match_kind(&TokenKind::Equal) {
             let value = self.assignment()?;
-            if let Expr::Variable(n) = expr {
-                return Ok(Expr::Assign(n, Box::new(value)));
+            if let Expr::Variable { name, span } = expr {
+                return Ok(Expr::Assign {
+                    name,
+                    value: Box::new(value),
+                    span,
+                });
             }
             return self.error(self.previous().span, "invalid assignment target");
         }
@@ -436,10 +464,12 @@ impl Parser {
                 BinaryOp::Ne
             };
             let r = self.comparison()?;
+            let span = expr_span(&e);
             e = Expr::Binary {
                 left: Box::new(e),
                 op,
                 right: Box::new(r),
+                span,
             };
         }
         Ok(e)
@@ -456,10 +486,12 @@ impl Parser {
             };
             self.advance();
             let r = self.term()?;
+            let span = expr_span(&e);
             e = Expr::Binary {
                 left: Box::new(e),
                 op,
                 right: Box::new(r),
+                span,
             };
         }
         Ok(e)
@@ -474,10 +506,12 @@ impl Parser {
             };
             self.advance();
             let r = self.factor()?;
+            let span = expr_span(&e);
             e = Expr::Binary {
                 left: Box::new(e),
                 op,
                 right: Box::new(r),
+                span,
             };
         }
         Ok(e)
@@ -492,25 +526,31 @@ impl Parser {
             };
             self.advance();
             let r = self.unary()?;
+            let span = expr_span(&e);
             e = Expr::Binary {
                 left: Box::new(e),
                 op,
                 right: Box::new(r),
+                span,
             };
         }
         Ok(e)
     }
     fn unary(&mut self) -> Result<Expr, FrontendError> {
         if self.match_kind(&TokenKind::Bang) {
+            let span = self.previous().span;
             return Ok(Expr::Unary {
                 op: UnaryOp::Not,
                 right: Box::new(self.unary()?),
+                span,
             });
         }
         if self.match_kind(&TokenKind::Minus) {
+            let span = self.previous().span;
             return Ok(Expr::Unary {
                 op: UnaryOp::Neg,
                 right: Box::new(self.unary()?),
+                span,
             });
         }
         self.call()
@@ -518,6 +558,7 @@ impl Parser {
     fn call(&mut self) -> Result<Expr, FrontendError> {
         let mut e = self.primary()?;
         while self.match_kind(&TokenKind::LeftParen) {
+            let span = expr_span(&e);
             let mut args = Vec::new();
             if !self.check(&TokenKind::RightParen) {
                 loop {
@@ -531,6 +572,7 @@ impl Parser {
             e = Expr::Call {
                 callee: Box::new(e),
                 arguments: args,
+                span,
             };
         }
         Ok(e)
@@ -538,12 +580,30 @@ impl Parser {
     fn primary(&mut self) -> Result<Expr, FrontendError> {
         let t = self.advance().clone();
         match t.kind {
-            TokenKind::Number(n) => Ok(Expr::Literal(Value::Number(n))),
-            TokenKind::String(s) => Ok(Expr::Literal(Value::String(s))),
-            TokenKind::True => Ok(Expr::Literal(Value::Bool(true))),
-            TokenKind::False => Ok(Expr::Literal(Value::Bool(false))),
-            TokenKind::Null => Ok(Expr::Literal(Value::Null)),
-            TokenKind::Ident(n) => Ok(Expr::Variable(n)),
+            TokenKind::Number(n) => Ok(Expr::Literal {
+                value: Value::Number(n),
+                span: t.span,
+            }),
+            TokenKind::String(s) => Ok(Expr::Literal {
+                value: Value::String(s),
+                span: t.span,
+            }),
+            TokenKind::True => Ok(Expr::Literal {
+                value: Value::Bool(true),
+                span: t.span,
+            }),
+            TokenKind::False => Ok(Expr::Literal {
+                value: Value::Bool(false),
+                span: t.span,
+            }),
+            TokenKind::Null => Ok(Expr::Literal {
+                value: Value::Null,
+                span: t.span,
+            }),
+            TokenKind::Ident(n) => Ok(Expr::Variable {
+                name: n,
+                span: t.span,
+            }),
             TokenKind::LeftParen => {
                 let e = self.expression()?;
                 self.consume(&TokenKind::RightParen, "expected `)` after expression")?;
@@ -786,33 +846,34 @@ impl Compiler {
         builder: &mut Builder,
         expression: &Expr,
     ) -> Result<(), FrontendError> {
-        let fallback = Span { line: 1, column: 1 };
         match expression {
-            Expr::Literal(value) => builder.code.push(Instruction::Const(value.clone())),
-            Expr::Variable(name) => {
+            Expr::Literal { value, .. } => builder.code.push(Instruction::Const(value.clone())),
+            Expr::Variable { name, span } => {
                 let slot = builder.resolve(name).ok_or_else(|| FrontendError {
                     message: format!("undefined variable `{}`", name),
-                    span: fallback,
+                    span: *span,
                 })?;
                 builder.code.push(Instruction::Load(slot));
             }
-            Expr::Assign(name, value) => {
+            Expr::Assign { name, value, span } => {
                 self.compile_expression(builder, value)?;
                 let slot = builder.resolve(name).ok_or_else(|| FrontendError {
                     message: format!("undefined variable `{}`", name),
-                    span: fallback,
+                    span: *span,
                 })?;
                 builder.code.push(Instruction::Store(slot));
                 builder.code.push(Instruction::Load(slot));
             }
-            Expr::Unary { op, right } => {
+            Expr::Unary { op, right, .. } => {
                 self.compile_expression(builder, right)?;
                 builder.code.push(match op {
                     UnaryOp::Neg => Instruction::Neg,
                     UnaryOp::Not => Instruction::Not,
                 });
             }
-            Expr::Binary { left, op, right } => {
+            Expr::Binary {
+                left, op, right, ..
+            } => {
                 self.compile_expression(builder, left)?;
                 self.compile_expression(builder, right)?;
                 builder.code.push(match op {
@@ -828,13 +889,17 @@ impl Compiler {
                     BinaryOp::Ge => Instruction::Ge,
                 });
             }
-            Expr::Call { callee, arguments } => {
-                let name = if let Expr::Variable(name) = callee.as_ref() {
+            Expr::Call {
+                callee,
+                arguments,
+                span,
+            } => {
+                let name = if let Expr::Variable { name, .. } = callee.as_ref() {
                     name.clone()
                 } else {
                     return Err(FrontendError {
                         message: "only named functions are callable".into(),
-                        span: fallback,
+                        span: *span,
                     });
                 };
                 for argument in arguments {
@@ -847,7 +912,7 @@ impl Compiler {
                         if !arguments.is_empty() {
                             return Err(FrontendError {
                                 message: "clock expects no arguments".into(),
-                                span: fallback,
+                                span: *span,
                             });
                         }
                         builder.code.push(Instruction::Const(Value::Number(0)));
@@ -857,7 +922,15 @@ impl Compiler {
                             .code
                             .push(Instruction::Render(name, arguments.len()));
                     }
-                    _ => builder.code.push(Instruction::Call(name, arguments.len())),
+                    _ => {
+                        if !self.names.contains_key(&name) {
+                            return Err(FrontendError {
+                                message: format!("undefined function `{}`", name),
+                                span: *span,
+                            });
+                        }
+                        builder.code.push(Instruction::Call(name, arguments.len()));
+                    }
                 }
             }
         }
@@ -882,5 +955,32 @@ mod tests {
     fn locations() {
         let e = parse("let x = ;").unwrap_err();
         assert_eq!(e.span.line, 1);
+    }
+
+    #[test]
+    fn undefined_variable_reports_its_source_location() {
+        let error = compile("let x = 1;\nprint(missing);\n").unwrap_err();
+        assert_eq!(error.message, "undefined variable `missing`");
+        assert_eq!(error.span, Span { line: 2, column: 7 });
+    }
+
+    #[test]
+    fn block_bindings_do_not_escape_their_scope() {
+        let error = compile("if true { let hidden = 7; }\nprint(hidden);\n").unwrap_err();
+        assert_eq!(error.message, "undefined variable `hidden`");
+        assert_eq!(error.span, Span { line: 2, column: 7 });
+    }
+
+    #[test]
+    fn recursive_calls_compile_and_unknown_calls_are_rejected() {
+        let recursive = compile(
+            "fn count(n) { if n <= 0 { return 0; } return count(n - 1); }\nprint(count(3));",
+        )
+        .unwrap();
+        assert_eq!(recursive.functions.len(), 2);
+
+        let error = compile("missing();\n").unwrap_err();
+        assert_eq!(error.message, "undefined function `missing`");
+        assert_eq!(error.span, Span { line: 1, column: 1 });
     }
 }

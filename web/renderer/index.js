@@ -240,6 +240,34 @@ function cubeColors(baseColor) {
   return new Float32Array(result);
 }
 
+/**
+ * Convert the compact `args` representation emitted by `qian run --json`
+ * into the field representation consumed by the renderer.
+ *
+ * The input object is never mutated. Events that already use named fields
+ * are returned unchanged, which keeps this adapter compatible with recorded
+ * playground events.
+ */
+export function normalizeRenderEvent(event) {
+  if (!event || typeof event.type !== "string") return event;
+  const args = Array.isArray(event.args) ? event.args : [];
+  if (!args.length) return event;
+
+  if ((event.type === "render.clear" || event.type === "clear") && !event.color) {
+    return { ...event, color: args.slice(0, 4) };
+  }
+  if (event.type === "render.cube" || event.type === "cube") {
+    return { ...event, position: args.slice(0, 3), size: args[3] };
+  }
+  if (event.type === "render.rotate" || event.type === "rotate") {
+    return { ...event, id: args[0] ?? event.id, rotation: args.slice(1, 4) };
+  }
+  if (event.type === "render.color" || event.type === "color") {
+    return { ...event, id: args[0] ?? event.id, color: args.slice(1, 5) };
+  }
+  return event;
+}
+
 export function createRenderer(canvas) {
   const gl = canvas.getContext("webgl", { antialias: true, alpha: false });
   if (!gl) {
@@ -278,21 +306,7 @@ export function createRenderer(canvas) {
 
   function applyEvent(event) {
     if (!event || typeof event.type !== "string") return;
-    const args = Array.isArray(event.args) ? event.args : [];
-    if (args.length) {
-      if ((event.type === "render.clear" || event.type === "clear") && !event.color) {
-        event = { ...event, color: args.slice(0, 4) };
-      }
-      if (event.type === "render.cube" || event.type === "cube") {
-        event = { ...event, position: args.slice(0, 3), size: args[3] };
-      }
-      if (event.type === "render.rotate" || event.type === "rotate") {
-        event = { ...event, id: args[0] ?? event.id, rotation: args.slice(1, 4) };
-      }
-      if (event.type === "render.color" || event.type === "color") {
-        event = { ...event, id: args[0] ?? event.id, color: args.slice(1, 5) };
-      }
-    }
+    event = normalizeRenderEvent(event);
     if (event.type === "render.clear" || event.type === "clear") {
       const flatColor = event.r !== undefined || event.g !== undefined || event.b !== undefined || event.a !== undefined
         ? [event.r, event.g, event.b, event.a]

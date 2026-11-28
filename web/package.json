@@ -5,6 +5,7 @@
   "type": "module",
   "scripts": {
     "check": "node --check playground/app.js && node --check renderer/index.js",
-    "build": "npm run check"
+    "test": "node --test test/protocol.test.mjs",
+    "build": "npm run check && npm test"
   }
 }

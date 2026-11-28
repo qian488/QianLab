@@ -22,6 +22,7 @@ function Find-CommandOrNull([string]$Name) {
 function Get-MissingToolMessage([string]$Name) {
     switch ($Name) {
         "cargo" { return "Install Rust with rustup: https://rustup.rs/" }
+        "rustc" { return "Install the Rust compiler with rustup: https://rustup.rs/" }
         "rustup" { return "Install Rust with rustup: https://rustup.rs/" }
         "qemu-system-x86_64" { return "Install QEMU and add its bin directory to PATH: https://www.qemu.org/download/" }
         "cargo-bootimage" { return "Install the image builder with: cargo install bootimage" }
@@ -31,7 +32,7 @@ function Get-MissingToolMessage([string]$Name) {
 
 function Test-Toolchain([switch]$RequireQemu) {
     $missing = [System.Collections.Generic.List[string]]::new()
-    foreach ($name in @("cargo", "rustup", "cargo-bootimage")) {
+    foreach ($name in @("cargo", "rustc", "rustup", "cargo-bootimage")) {
         if (-not (Find-CommandOrNull $name)) {
             $missing.Add("  - $name. $((Get-MissingToolMessage $name))")
         }

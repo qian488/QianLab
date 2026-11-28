@@ -26,3 +26,19 @@ python -m http.server 5173 --directory .
 
 渲染器处理 `render.clear`、`render.cube`、`render.rotate`、`render.color`，状态面板会展示 `vm.step` 的指令数、栈深度和堆大小。事件日志只显示最近 30 条事件。
 
+## 无浏览器验证
+
+协议适配器可以在 Node.js 中独立验证，不需要 WebGL 或浏览器。测试覆盖 CLI `qian run --json` 产生的 `args` 事件、字段事件和短类型别名：
+
+```text
+npm test --prefix web
+```
+
+构建检查会先执行两个 JavaScript 文件的语法检查，再运行协议测试：
+
+```text
+npm run build --prefix web
+```
+
+`web/renderer/index.js` 导出的 `normalizeRenderEvent` 是 CLI `args` 表示到渲染器字段表示的唯一适配入口。浏览器冒烟验证仍需按上面的启动方式打开 Playground，并确认立方体可见且事件进度递增。
+

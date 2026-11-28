@@ -34,6 +34,14 @@ jobs:
           components: rustfmt
       - run: rustup target add x86_64-unknown-none
       - run: cargo install bootimage --version 0.10.3 --locked
+      - name: Install QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends qemu-system-x86
       - run: cargo fmt --manifest-path os/Cargo.toml -- --check
       - shell: pwsh
         run: ./os/build.ps1 -Action Check
+      - shell: pwsh
+        run: ./os/build.ps1 -Action Build
+      - shell: pwsh
+        run: ./os/build.ps1 -Action Smoke -Count 5

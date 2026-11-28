@@ -72,7 +72,10 @@ fn run_file(path: &str, trace: bool, json: bool) -> Result<(), (i32, String)> {
         )
     })?;
     let mut vm = Vm::default();
-    let value = vm.run(&bc).map_err(|e| (4, e.to_string()))?;
+    let value = vm.run(&bc).map_err(|e| {
+        let code = if e.is_resource_limit() { 5 } else { 4 };
+        (code, e.to_string())
+    })?;
     for line in vm.output {
         println!("{}", line);
     }
