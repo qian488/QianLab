@@ -14,6 +14,8 @@ import sys
 import tempfile
 import time
 
+import scheduler_test
+
 
 HERE = Path(__file__).resolve().parent
 ROOT = HERE.parent
@@ -24,6 +26,7 @@ CONSOLE_IMAGE = TARGET_DIR / "console.img"
 REPLAY_IMAGE = TARGET_DIR / "replay.img"
 MEMORY_IMAGE = TARGET_DIR / "memory.img"
 NATIVE_IMAGE = TARGET_DIR / "native.img"
+SCHEDULER_IMAGE = TARGET_DIR / "scheduler.img"
 DEFAULT_CARTRIDGE = HERE.parent / "examples" / "lantern.qian"
 BOOT_LINES = (
     "Hello OS",
@@ -64,7 +67,8 @@ def check(require_qemu):
     return objcopy
 
 
-def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, native_programs=None):
+def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, native_programs=None,
+          scheduler_lab=False):
     profile = "release" if release else "debug"
     image = CONSOLE_IMAGE if cartridge else IMAGE
     if replay:
@@ -73,11 +77,14 @@ def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, nativ
         image = MEMORY_IMAGE
     if native_programs is not None:
         image = NATIVE_IMAGE
+    if scheduler_lab:
+        image = SCHEDULER_IMAGE
     environment = os.environ.copy()
     environment.pop("QIAN_OS_CARTRIDGE", None)
     environment.pop("QIAN_OS_REPLAY", None)
     environment.pop("QIAN_OS_MEMORY", None)
     environment.pop("QIAN_OS_NATIVE_PROGRAMS", None)
+    environment.pop("QIAN_OS_SCHEDULER", None)
     if cartridge:
         environment["QIAN_OS_CARTRIDGE"] = str(cartridge)
     if replay:
@@ -86,6 +93,8 @@ def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, nativ
         environment["QIAN_OS_MEMORY"] = "1"
     if native_programs is not None:
         environment["QIAN_OS_NATIVE_PROGRAMS"] = str(native_programs)
+    if scheduler_lab:
+        environment["QIAN_OS_SCHEDULER"] = "1"
     # Cargo passes trailing rustc arguments only to the kernel binary. The host
     # compiler and build scripts keep their normal linker configuration.
     command = ["cargo", "rustc", "--locked", "--target", TARGET, "--target-dir", str(TARGET_DIR)]
@@ -170,7 +179,7 @@ def image_pixels(file):
 
 
 @contextmanager
-def qemu_monitor(image, serial, errors, memory_mib=32):
+def qemu_monitor(image, serial, errors, memory_mib=32, *, deterministic=False):
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
         port = reserved.getsockname()[1]
@@ -179,6 +188,8 @@ def qemu_monitor(image, serial, errors, memory_mib=32):
         "-display", "none", "-serial", "file:" + str(serial), "-monitor", "none",
         "-qmp", f"tcp:127.0.0.1:{port},server=on,wait=off",
     ]
+    if deterministic:
+        command += ["-icount", "shift=3,sleep=off"]
     hidden = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     with errors.open("wb") as err, subprocess.Popen(command, stderr=err, creationflags=hidden) as process:
         try:
@@ -517,7 +528,8 @@ def replay_masks(value):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["check", "build", "run", "smoke", "replay", "memory-test", "native-test", "clean"],
+    parser.add_argument("action", choices=["check", "build", "run", "smoke", "replay", "memory-test",
+                                           "native-test", "scheduler-test", "clean"],
                         nargs="?", default="check")
     parser.add_argument("--release", action="store_true")
     parser.add_argument("--count", type=int, choices=range(1, 21), default=5, metavar="1..20")
@@ -536,7 +548,7 @@ def main():
         parser.error("--buttons is only supported by replay")
     if args.action == "replay" and args.cartridge is None:
         args.cartridge = DEFAULT_CARTRIDGE
-    if args.action in ("check", "clean", "memory-test", "native-test") and args.cartridge is not None:
+    if args.action not in ("build", "run", "smoke", "replay") and args.cartridge is not None:
         parser.error("--cartridge requires build, run, smoke, or replay")
     if args.action != "native-test" and (args.source is not None or args.linux):
         parser.error("--source and --linux require native-test")
@@ -549,7 +561,7 @@ def main():
                     raise RuntimeError(f"Refusing to clean target directory outside {HERE}")
                 shutil.rmtree(TARGET_DIR)
             return 0
-        objcopy = check(args.action in ("run", "smoke", "replay", "memory-test", "native-test"))
+        objcopy = check(args.action in ("run", "smoke", "replay", "memory-test", "native-test", "scheduler-test"))
         if args.action == "check":
             print(f"Build tools ready for {TARGET}")
             return 0
@@ -564,7 +576,7 @@ def main():
             if args.cartridge.suffix not in (".qbc", ".qian") or not args.cartridge.is_file():
                 raise RuntimeError("Cartridge must be a .qian source file or .qbc bytecode file")
         image = build(args.release, objcopy, args.cartridge, args.buttons,
-                      memory_lab=args.action == "memory-test")
+                      memory_lab=args.action == "memory-test", scheduler_lab=args.action == "scheduler-test")
         if args.action == "run":
             return subprocess.call(qemu_args(image) + ["-serial", "stdio", "-monitor", "none"])
         if args.action == "replay":
@@ -574,6 +586,8 @@ def main():
                 smoke_once(image, run, args.release, args.cartridge)
         if args.action == "memory-test":
             memory_test(image, args.release)
+        if args.action == "scheduler-test":
+            scheduler_test.verify(image, args.release, TARGET_DIR, qemu_monitor, wait_for)
     except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         print(error, file=sys.stderr)
         if os.environ.get("GITHUB_ACTIONS") == "true":

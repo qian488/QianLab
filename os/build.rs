@@ -8,6 +8,11 @@ fn main() {
     if env::var_os("QIAN_OS_MEMORY").is_some() {
         println!("cargo:rustc-cfg=memory_lab");
     }
+    println!("cargo:rerun-if-env-changed=QIAN_OS_SCHEDULER");
+    println!("cargo:rustc-check-cfg=cfg(scheduler_lab)");
+    if env::var_os("QIAN_OS_SCHEDULER").is_some() {
+        println!("cargo:rustc-cfg=scheduler_lab");
+    }
     for path in ["demo.qian", "kernel.ld"] {
         println!("cargo:rerun-if-changed={path}");
     }

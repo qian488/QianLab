@@ -29,7 +29,7 @@ static mut ENTRY_STACK: KernelStack = KernelStack([0; 16 * 1024]);
 static ACTIVE_RUN: AtomicPtr<RunState> = AtomicPtr::new(null_mut());
 
 extern "C" {
-    fn qian_enter_user(entry: u64, stack: u64, kernel_root: u64) -> u64;
+    fn qian_enter_task(context: *const Context, user_root: u64, kernel_root: u64) -> u64;
     fn qian_user_interrupt();
     static qian_user_program_start: u8;
     static qian_user_program_end: u8;
@@ -64,10 +64,104 @@ pub enum Outcome {
     },
 }
 
+// Shared by the interrupt entry and qian_enter_task. The 15 registers are
+// stored in order from R15 down to R8, followed by RBP, RDI, RSI, RDX, RCX, RBX, RAX.
+#[repr(C, align(16))]
+pub(crate) struct Context {
+    fx: [u8; 512],
+    registers: [u64; 15],
+    vector: u64,
+    error: u64,
+    rip: u64,
+    cs: u64,
+    rflags: u64,
+    rsp: u64,
+    ss: u64,
+}
+
+const _: () = {
+    assert!(core::mem::size_of::<Context>() == 688);
+    assert!(core::mem::offset_of!(Context, vector) == 632);
+    assert!(core::mem::offset_of!(Context, rip) == 648);
+    assert!(core::mem::offset_of!(Context, cs) == 656);
+};
+
+impl Context {
+    fn initial() -> Self {
+        let mut fx = [0; 512];
+        fx[..2].copy_from_slice(&0x037fu16.to_le_bytes());
+        fx[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
+        Self {
+            fx,
+            registers: [0; 15],
+            vector: 0,
+            error: 0,
+            rip: USER_CODE,
+            cs: 0x23,
+            rflags: 0x202,
+            rsp: USER_STACK + PAGE as u64,
+            ss: 0x1b,
+        }
+    }
+}
+
+pub(crate) enum Slice {
+    Preempted { tick: u64, rip: u64, syscalls: u64 },
+    Finished(Outcome),
+}
+
+pub(crate) struct Task {
+    root: UserRoot,
+    context: Context,
+    output: Option<i64>,
+    syscalls: u64,
+}
+
+impl Task {
+    pub fn new(memory: &mut Memory, body: &[u8], data: u8) -> Result<Self, &'static str> {
+        let root = memory.create_user_root()?;
+        if let Err(error) = program(memory, &root, body, data) {
+            memory.release_user_root(root);
+            return Err(error);
+        }
+        Ok(Self {
+            root,
+            context: Context::initial(),
+            output: None,
+            syscalls: 0,
+        })
+    }
+
+    pub fn root(&self) -> u64 {
+        self.root.physical_address()
+    }
+
+    pub fn slice(&mut self, memory: &Memory, quantum: u8) -> Result<Slice, &'static str> {
+        let mut state = RunState {
+            output: self.output,
+            syscalls: self.syscalls,
+            ticks_left: quantum,
+            ..RunState::default()
+        };
+        let result = execute(memory, &self.root, &mut self.context, &mut state);
+        self.output = state.output;
+        self.syscalls = state.syscalls;
+        result
+    }
+
+    pub fn release(self, memory: &mut Memory) {
+        memory.release_user_root(self.root);
+    }
+}
+
 #[derive(Default)]
 struct RunState {
     output: Option<i64>,
     fault: Option<Outcome>,
+    context: *mut Context,
+    ticks_left: u8,
+    preempted: Option<u64>,
+    syscalls: u64,
 }
 
 pub fn init() {
@@ -120,25 +214,54 @@ fn program(
 }
 
 fn run(memory: &Memory, root: &UserRoot) -> Result<Outcome, &'static str> {
+    let mut context = Context::initial();
     let mut state = RunState::default();
+    match execute(memory, root, &mut context, &mut state)? {
+        Slice::Finished(outcome) => Ok(outcome),
+        Slice::Preempted { .. } => Err("a synchronous user program was preempted"),
+    }
+}
+
+fn execute(
+    memory: &Memory,
+    root: &UserRoot,
+    context: &mut Context,
+    state: &mut RunState,
+) -> Result<Slice, &'static str> {
+    let context = &raw mut *context;
+    state.context = context;
     ACTIVE_RUN
         .compare_exchange(
             null_mut(),
-            addr_of_mut!(state),
+            &raw mut *state,
             Ordering::AcqRel,
             Ordering::Acquire,
         )
         .map_err(|_| "a ring 3 program is already running")?;
-    memory.activate_user_root(root);
-    let status = unsafe { qian_enter_user(USER_CODE, USER_STACK + PAGE as u64, memory.root()) };
+    let status = unsafe { qian_enter_task(context, root.physical_address(), memory.root()) };
     ACTIVE_RUN.store(null_mut(), Ordering::Release);
-    Ok(state.fault.unwrap_or(Outcome::Exit {
-        status,
-        output: state.output,
-    }))
+    if crate::memory::read_cr3() != memory.root() {
+        return Err("return from ring 3 did not restore kernel CR3");
+    }
+    if let Some(tick) = state.preempted {
+        return Ok(Slice::Preempted {
+            tick,
+            rip: unsafe { (*context).rip },
+            syscalls: state.syscalls,
+        });
+    }
+    Ok(Slice::Finished(state.fault.take().unwrap_or(
+        Outcome::Exit {
+            status,
+            output: state.output,
+        },
+    )))
 }
 
-fn built_in_body(start: *const u8, end: *const u8) -> Result<&'static [u8], &'static str> {
+pub(crate) fn built_in_body(
+    start: *const u8,
+    end: *const u8,
+) -> Result<&'static [u8], &'static str> {
     let size = (end as usize)
         .checked_sub(start as usize)
         .filter(|size| (1..=PAGE).contains(size))
@@ -243,12 +366,31 @@ pub(crate) fn record_fault(vector: u64, error: u64, rip: u64, cr2: Option<u64>) 
     true
 }
 
+pub(crate) unsafe fn on_user_tick(tick: u64, frame: *const Context) -> bool {
+    let Some(state) = ACTIVE_RUN.load(Ordering::Acquire).as_mut() else {
+        return false;
+    };
+    if state.ticks_left == 0 {
+        return false;
+    }
+    state.ticks_left -= 1;
+    if state.ticks_left != 0 {
+        return false;
+    }
+    // The interrupt gate excludes another interrupt on this CPU. Copy the
+    // entire initialized frame off the shared TSS stack before rescheduling.
+    copy_nonoverlapping(frame, state.context, 1);
+    state.preempted = Some(tick);
+    true
+}
+
 #[no_mangle]
 extern "C" fn qian_user_dispatch(number: u64, argument: u64, cs: u64) -> i64 {
     let state = ACTIVE_RUN.load(Ordering::Acquire);
     if cs & 3 != 3 || state.is_null() {
         return -1;
     }
+    unsafe { (*state).syscalls += 1 };
     match number {
         0 if argument <= u8::MAX.into() => {
             writeln!(Serial, "user: write_byte={argument:#04x}").ok();

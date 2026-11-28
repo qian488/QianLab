@@ -3,17 +3,11 @@
 .Lreturn_stack:
     .quad 0
 
-.section .rodata
-.p2align 4
-.Luser_fx:
-    .short 0x037f
-    .zero 22
-    .long 0x1f80
-    .zero 484
-
 .section .text
-.global qian_enter_user
-qian_enter_user:
+.equ .Lcontext_size, 688
+
+.global qian_enter_task
+qian_enter_task:
     pushfq
     cli
     push rbp
@@ -27,28 +21,16 @@ qian_enter_user:
     mov [rsp + 512], rdx        # Kernel page-table root
     mov [rip + .Lreturn_stack], rsp
 
-    push 0x1b                   # User SS
-    push rsi
-    push 0x202                  # IF and the reserved RFLAGS bit
-    push 0x23                   # User CS
-    push rdi
-    fxrstor64 [rip + .Luser_fx]
-    xor eax, eax
-    xor ebx, ebx
-    xor ecx, ecx
-    xor edx, edx
-    xor esi, esi
-    xor edi, edi
-    xor ebp, ebp
-    xor r8d, r8d
-    xor r9d, r9d
-    xor r10d, r10d
-    xor r11d, r11d
-    xor r12d, r12d
-    xor r13d, r13d
-    xor r14d, r14d
-    xor r15d, r15d
-    iretq
+    # Restore through the kernel stack so the saved Context stays a Rust object.
+    mov rax, rsi                # User page-table root
+    sub rsp, .Lcontext_size
+    mov rsi, rdi
+    mov rdi, rsp
+    mov ecx, .Lcontext_size / 8
+    cld
+    rep movsq
+    mov cr3, rax
+    jmp qian_restore_context
 
 .global qian_user_interrupt
 qian_user_interrupt:

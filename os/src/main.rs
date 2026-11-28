@@ -10,6 +10,7 @@ mod console;
 mod demo;
 mod interrupts;
 mod memory;
+mod scheduler;
 mod screen;
 mod user;
 
@@ -63,10 +64,15 @@ extern "C" fn kernel_main() -> ! {
     allocator::init();
     interrupts::init();
     let mut memory = lab_result(memory::init());
-    if cfg!(memory_lab) || !NATIVE_PROGRAMS.is_empty() {
+    if cfg!(memory_lab) || cfg!(scheduler_lab) || !NATIVE_PROGRAMS.is_empty() {
         user::init();
     }
     interrupts::enable();
+
+    if cfg!(scheduler_lab) {
+        lab_result(scheduler::verify(&mut memory));
+        halt();
+    }
 
     if cfg!(memory_lab) {
         memory_lab(&mut memory);

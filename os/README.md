@@ -90,3 +90,14 @@ python os/build.py native-test --release --source crates/qian-cli/tests/fixtures
 每次启动先让两个独立的 ring 3 程序分别触发 `#PF` 和 `#UD`。内核记录故障、切回内核页表并回收出错程序，再启动编译后的脚本。正常结束、溢出和指令预算耗尽分别用状态 `0`、`4` 和 `5` 验证，错误路径保留空输出。内核态异常进入停机路径。日志位于 `os/target/native/` 的对应构建配置子目录。
 
 在 Linux x86-64 上运行 `python os/build.py native-test --release --linux` 可同时链接并运行 Linux ELF，需要 `cc`。该命令比较 VM、裸机程序和 ELF 的整数结果及退出状态，并核对 VM 与 Linux ELF 的标准错误。 [原生编译命令](../spec/cli.md#原生编译)
+
+## 单核抢占调度
+
+```sh
+python os/build.py scheduler-test
+python os/build.py scheduler-test --release
+```
+
+实验镜像 `os/target/scheduler.img` 在单个 vCPU 上轮转运行两个 ring 3 任务。PIT 频率为 100 Hz，每两个用户态时钟中断结束一个时间片。内核保存通用寄存器、x87/SSE 状态和硬件返回帧，切换 `CR3` 后用 `iretq` 恢复相应任务。QEMU 使用固定指令计时来稳定复现切换顺序。
+
+第一组用例要求 A 在计算循环中被抢占，B 在 A 结束前输出。两个任务恢复后检查自己的通用寄存器、XMM 寄存器、用户栈和同一虚拟地址上的不同私有数据。第二组用例让一个任务触发缺页，另一个从保存的上下文继续执行。每组结束时核对可用物理页数。串口日志位于 `os/target/scheduler/debug/` 和 `os/target/scheduler/release/`。

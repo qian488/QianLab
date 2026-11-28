@@ -246,10 +246,6 @@ impl Memory {
         Ok(pointer)
     }
 
-    pub fn activate_user_root(&self, root: &UserRoot) {
-        unsafe { write_cr3(root.physical_address()) };
-    }
-
     pub fn activate_kernel_root(&self) {
         unsafe { write_cr3(self.root) };
     }
@@ -450,7 +446,7 @@ fn cpu_memory_features() -> Result<(u64, bool), &'static str> {
     Ok(((1_u64 << physical_bits).min(DIRECT_LIMIT), nx))
 }
 
-fn read_cr3() -> u64 {
+pub(crate) fn read_cr3() -> u64 {
     let root;
     unsafe { asm!("mov {}, cr3", out(reg) root, options(nostack, preserves_flags)) };
     root

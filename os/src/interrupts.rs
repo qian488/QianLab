@@ -177,10 +177,14 @@ extern "C" fn qian_interrupt_dispatch(
     instruction: u64,
     cs: u64,
     address: u64,
+    frame: *const user::Context,
 ) -> bool {
     match vector {
         32 => {
-            TICKS.fetch_add(1, Ordering::Relaxed);
+            let tick = TICKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            outb(PIC_MASTER_COMMAND, 0x20);
+            // Only a user interrupt has a resumable task frame.
+            return cs & 3 == 3 && unsafe { user::on_user_tick(tick, frame) };
         }
         33 => {
             let code = inb(0x60);
