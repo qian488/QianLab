@@ -70,9 +70,12 @@ python os/build.py run --cartridge
 
 ```sh
 python os/build.py memory-test --release
+python os/build.py native-test --release
 cargo run -p qian-cli -- native crates/qian-cli/tests/fixtures/native-sum.qian -o target/sum.asm
 cargo run -p qian-raster -- scene web/playground/pixel-orbit.qian 16 target/orbit.ppm
 ```
 
 原生汇编在 Linux x86-64 上用 `nasm -f elf64 target/sum.asm -o target/sum.o` 和 `cc target/sum.o -o target/sum` 构建。运行 `./target/sum` 输出 `55`。 [命令契约](spec/cli.md) · [验证结果](docs/IMPLEMENTATION_STATUS.md#底层实验)
+
+`native-test` 会让同一份 Qian 脚本在 VM 和裸机内核的 ring 3 中运行，并核对输出及退出状态。在 Linux x86-64 上加 `--linux` 可同时核对原生 ELF。测试还验证用户态缺页和非法指令之后，内核能回收页并运行下一段程序。 [裸机原生实验](os/README.md#裸机原生程序)
 

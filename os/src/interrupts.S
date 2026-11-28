@@ -32,10 +32,21 @@
     mov rdi, [rbx + 80]
     mov rsi, [rbx + 88]
     mov rdx, [rbx + 96]
+    mov rcx, [rbx + 104]        # Saved CS determines the interrupted privilege level.
+    xor r8d, r8d
+    cmp rdi, 14
+    jne .Laddress_saved
+    mov r8, cr2                 # Capture the address before calling Rust.
+.Laddress_saved:
     and rsp, -16
     sub rsp, 512
     fxsave64 [rsp]
     call qian_interrupt_dispatch
+    test al, al
+    jz .Lreturn_from_interrupt
+    xor eax, eax
+    jmp qian_resume_kernel
+.Lreturn_from_interrupt:
     fxrstor64 [rsp]
     mov rsp, rbx
     pop rbx

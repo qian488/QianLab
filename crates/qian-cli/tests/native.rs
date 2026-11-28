@@ -69,6 +69,84 @@ fn generates_annotated_linux_x86_64_assembly() {
 }
 
 #[test]
+fn generates_qian_os_assembly_for_either_option_order() {
+    let fixture = Fixture::new(SUM);
+    let path = fixture.dir.join("sample.asm");
+    success(fixture.cli(&[
+        "native",
+        "sample.qian",
+        "-o",
+        "sample.asm",
+        "--target",
+        "qian-os",
+    ]));
+    let assembly = fs::read_to_string(&path).unwrap();
+    success(fixture.cli(&[
+        "native",
+        "sample.qian",
+        "--target",
+        "qian-os",
+        "-o",
+        "sample.asm",
+    ]));
+    assert_eq!(assembly, fs::read_to_string(path).unwrap());
+    assert!(assembly.contains("qian_os_entry:\n    mov rbp, rsp"));
+    assert!(assembly.contains("; source 3:7"));
+    assert!(assembly.contains("    mov rdi, r9\n    mov eax, 2"));
+    assert!(assembly.contains(".exit:\n    mov eax, 1"));
+    assert_eq!(assembly.matches("    int 0x80").count(), 2);
+    assert!(!assembly.contains("extern "));
+    assert!(!assembly.contains("    ret\n"));
+}
+
+#[test]
+fn qian_os_requires_the_frame_to_fit_in_a_single_page() {
+    let mut source = String::new();
+    for slot in 0..511 {
+        source.push_str(&format!("let slot_{slot} = 0;\n"));
+    }
+    let args = [
+        "native",
+        "sample.qian",
+        "-o",
+        "sample.asm",
+        "--target",
+        "qian-os",
+    ];
+    let fits = Fixture::new(&source);
+    success(fits.cli(&args));
+    let assembly = fs::read_to_string(fits.dir.join("sample.asm")).unwrap();
+    assert!(assembly.contains("sub rsp, 4096"));
+    assert!(assembly.contains("[rbp - 4096]"));
+
+    source.push_str("let extra = 0;\n");
+    let overfull = Fixture::new(&source);
+    let result = overfull.cli(&args);
+    assert_eq!(result.status.code(), Some(3));
+    assert!(
+        String::from_utf8_lossy(&result.stderr).contains("QianOS stack frame exceeds 4096 bytes")
+    );
+    assert!(!overfull.dir.join("sample.asm").exists());
+    success(overfull.generate());
+}
+
+#[test]
+fn unknown_native_target_is_a_cli_usage_error() {
+    let fixture = Fixture::new(SUM);
+    let result = fixture.cli(&[
+        "native",
+        "sample.qian",
+        "-o",
+        "sample.asm",
+        "--target",
+        "unknown",
+    ]);
+    assert_eq!(result.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&result.stderr).contains("unknown native target `unknown`"));
+    assert!(!fixture.dir.join("sample.asm").exists());
+}
+
+#[test]
 fn unsupported_source_reports_position_without_creating_assembly() {
     for (source, expected) in [
         (

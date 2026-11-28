@@ -4,15 +4,46 @@ use std::collections::VecDeque;
 use std::fmt::Write;
 use std::fs;
 
-pub fn compile_file(path: &str, out: &str) -> Result<(), (i32, String)> {
-    let (bytecode, debug) = compile_with_debug(&super::read_source(path)?)
-        .map_err(|error| super::source_error(path, error))?;
+pub const USAGE: &str = "qian native <file.qian> -o <file.asm> [--target qian-os]";
+const QIAN_OS_STACK_BYTES: usize = 4096;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum Target {
+    Linux,
+    QianOs,
+}
+
+pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), (i32, String)> {
+    let usage_error = || (2, format!("usage: {USAGE}"));
+    let mut source = None;
+    let mut out = None;
+    let mut target = Target::Linux;
+    while let Some(argument) = args.next() {
+        match argument.as_str() {
+            "-o" if out.is_none() => out = Some(args.next().ok_or_else(usage_error)?),
+            "--target" if target == Target::Linux => {
+                let name = args.next().ok_or_else(usage_error)?;
+                if name != "qian-os" {
+                    return Err((2, format!("unknown native target `{name}`")));
+                }
+                target = Target::QianOs;
+            }
+            _ if source.is_none() && !argument.starts_with('-') => source = Some(argument),
+            _ => return Err(usage_error()),
+        }
+    }
+    let (Some(path), Some(out)) = (source, out) else {
+        return Err(usage_error());
+    };
+    let (bytecode, debug) = compile_with_debug(&super::read_source(&path)?)
+        .map_err(|error| super::source_error(&path, error))?;
     let assembly = lower(
         &bytecode.functions[bytecode.entry],
         &debug.functions[bytecode.entry],
+        target,
     )
-    .map_err(|error| super::source_error(path, error))?;
-    fs::write(out, assembly).map_err(|error| (2, format!("{out}: {error}")))
+    .map_err(|error| super::source_error(&path, error))?;
+    fs::write(&out, assembly).map_err(|error| (2, format!("{out}: {error}")))
 }
 
 #[derive(Clone, Copy)]
@@ -288,9 +319,13 @@ fn analyze(function: &Function, debug: &FunctionDebugInfo) -> Result<Analysis, F
     })
 }
 
-fn lower(function: &Function, debug: &FunctionDebugInfo) -> Result<String, FrontendError> {
+fn lower(
+    function: &Function,
+    debug: &FunctionDebugInfo,
+    target: Target,
+) -> Result<String, FrontendError> {
     let analysis = analyze(function, debug)?;
-    // Number of signed-displacement stack bytes rounded up to maintain SysV alignment.
+    // Number of signed-displacement stack bytes rounded up to keep the stack aligned.
     let frame_bytes = function
         .locals
         .checked_add(analysis.max_stack_depth)
@@ -298,11 +333,16 @@ fn lower(function: &Function, debug: &FunctionDebugInfo) -> Result<String, Front
         .and_then(|bytes| bytes.checked_next_multiple_of(16))
         .filter(|&bytes| i32::try_from(bytes).is_ok())
         .ok_or_else(|| native_error(debug, 0, "stack frame is too large"))?;
+    if target == Target::QianOs && frame_bytes > QIAN_OS_STACK_BYTES {
+        return Err(native_error(
+            debug,
+            0,
+            "QianOS stack frame exceeds 4096 bytes",
+        ));
+    }
 
-    let mut assembly = String::new();
-    writeln!(
-        assembly,
-        concat!(
+    let mut assembly = String::from(match target {
+        Target::Linux => concat!(
             "; Qian native x86-64, Linux System V\n",
             "bits 64\n",
             "default rel\n",
@@ -312,6 +352,18 @@ fn lower(function: &Function, debug: &FunctionDebugInfo) -> Result<String, Front
             "section .text\n",
             "main:\n",
             "    push rbp\n",
+        ),
+        Target::QianOs => concat!(
+            "; Qian native x86-64, QianOS ring 3\n",
+            "bits 64\n",
+            "default rel\n\n",
+            "section .text\n",
+            "qian_os_entry:\n",
+        ),
+    });
+    writeln!(
+        assembly,
+        concat!(
             "    mov rbp, rsp\n",
             "    sub rsp, {}\n",
             "    xor r10d, r10d               ; pending print flag\n",
@@ -342,44 +394,70 @@ fn lower(function: &Function, debug: &FunctionDebugInfo) -> Result<String, Front
         emit(&mut assembly, operation, function.locals, depth);
     }
 
-    assembly.push_str(concat!(
-        ".halt:\n",
-        "    test r10d, r10d\n",
-        "    jz .success\n",
-        "    lea rdi, [rel integer_format]\n",
-        "    mov rsi, r9\n",
-        "    xor eax, eax\n",
-        "    call printf wrt ..plt\n",
-        ".success:\n",
-        "    xor eax, eax\n",
-        "    leave\n",
-        "    ret\n",
-        ".integer_overflow:\n",
-        "    mov edi, 2\n",
-        "    lea rsi, [rel overflow_text]\n",
-        "    mov edx, overflow_len\n",
-        "    call write wrt ..plt\n",
-        "    mov eax, 4\n",
-        "    leave\n",
-        "    ret\n",
-        ".instruction_budget_exhausted:\n",
-        "    mov edi, 2\n",
-        "    lea rsi, [rel budget_text]\n",
-        "    mov edx, budget_len\n",
-        "    call write wrt ..plt\n",
-        "    mov eax, 5\n",
-        "    leave\n",
-        "    ret\n\n",
-        "section .rodata\n",
-        "integer_format: db '%ld', 10, 0\n",
-        "overflow_text: db 'integer overflow', 10\n",
-        "overflow_len: equ $ - overflow_text\n",
-        "budget_text: db 'instruction budget exhausted', 10\n",
-        "budget_len: equ $ - budget_text\n\n",
-        "section .note.GNU-stack noalloc noexec nowrite progbits\n",
-    ));
+    assembly.push_str(match target {
+        Target::Linux => LINUX_EXIT,
+        Target::QianOs => QIAN_OS_EXIT,
+    });
     Ok(assembly)
 }
+
+const LINUX_EXIT: &str = concat!(
+    ".halt:\n",
+    "    test r10d, r10d\n",
+    "    jz .success\n",
+    "    lea rdi, [rel integer_format]\n",
+    "    mov rsi, r9\n",
+    "    xor eax, eax\n",
+    "    call printf wrt ..plt\n",
+    ".success:\n",
+    "    xor eax, eax\n",
+    "    leave\n",
+    "    ret\n",
+    ".integer_overflow:\n",
+    "    mov edi, 2\n",
+    "    lea rsi, [rel overflow_text]\n",
+    "    mov edx, overflow_len\n",
+    "    call write wrt ..plt\n",
+    "    mov eax, 4\n",
+    "    leave\n",
+    "    ret\n",
+    ".instruction_budget_exhausted:\n",
+    "    mov edi, 2\n",
+    "    lea rsi, [rel budget_text]\n",
+    "    mov edx, budget_len\n",
+    "    call write wrt ..plt\n",
+    "    mov eax, 5\n",
+    "    leave\n",
+    "    ret\n\n",
+    "section .rodata\n",
+    "integer_format: db '%ld', 10, 0\n",
+    "overflow_text: db 'integer overflow', 10\n",
+    "overflow_len: equ $ - overflow_text\n",
+    "budget_text: db 'instruction budget exhausted', 10\n",
+    "budget_len: equ $ - budget_text\n\n",
+    "section .note.GNU-stack noalloc noexec nowrite progbits\n",
+);
+
+const QIAN_OS_EXIT: &str = concat!(
+    ".halt:\n",
+    "    test r10d, r10d\n",
+    "    jz .success\n",
+    "    mov rdi, r9\n",
+    "    mov eax, 2                    ; write the pending signed i64\n",
+    "    int 0x80\n",
+    ".success:\n",
+    "    xor edi, edi\n",
+    "    jmp .exit\n",
+    ".integer_overflow:\n",
+    "    mov edi, 4\n",
+    "    jmp .exit\n",
+    ".instruction_budget_exhausted:\n",
+    "    mov edi, 5\n",
+    ".exit:\n",
+    "    mov eax, 1                    ; exit with status in RDI\n",
+    "    int 0x80\n",
+    "    ud2\n",
+);
 
 fn emit(assembly: &mut String, operation: Operation, locals: usize, depth: usize) {
     let stack = |index| 8 * (locals + index + 1);
@@ -472,7 +550,7 @@ mod tests {
             locals,
             code,
         };
-        let error = lower(&function, &FunctionDebugInfo::default()).unwrap_err();
+        let error = lower(&function, &FunctionDebugInfo::default(), Target::Linux).unwrap_err();
         assert!(error.message.contains(expected), "{error}");
     }
 

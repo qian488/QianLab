@@ -2,7 +2,7 @@ use core::arch::{asm, global_asm};
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
-use crate::{halt, inb, outb, Serial};
+use crate::{halt, inb, outb, user, Serial};
 
 global_asm!(include_str!("interrupts.S"));
 
@@ -171,7 +171,13 @@ fn enqueue_key(code: u8) {
 }
 
 #[no_mangle]
-extern "C" fn qian_interrupt_dispatch(vector: u64, error: u64, instruction: u64) {
+extern "C" fn qian_interrupt_dispatch(
+    vector: u64,
+    error: u64,
+    instruction: u64,
+    cs: u64,
+    address: u64,
+) -> bool {
     match vector {
         32 => {
             TICKS.fetch_add(1, Ordering::Relaxed);
@@ -185,26 +191,30 @@ extern "C" fn qian_interrupt_dispatch(vector: u64, error: u64, instruction: u64)
                 enqueue_key(code);
             }
         }
-        14 => {
-            let address: u64;
-            unsafe {
-                asm!("mov {}, cr2", out(reg) address, options(nomem, nostack, preserves_flags));
-            }
-            writeln!(
-                Serial,
-                "exception: vector={vector} error={error:#x} rip={instruction:#x} cr2={address:#x}"
-            )
-            .ok();
-            halt();
-        }
         _ => {
-            writeln!(
-                Serial,
-                "exception: vector={vector} error={error:#x} rip={instruction:#x}"
-            )
-            .ok();
+            let cr2 = (vector == 14).then_some(address);
+            if let Some(address) = cr2 {
+                writeln!(
+                    Serial,
+                    "exception: vector={vector} error={error:#x} rip={instruction:#x} cr2={address:#x}"
+                )
+                .ok();
+            } else {
+                writeln!(
+                    Serial,
+                    "exception: vector={vector} error={error:#x} rip={instruction:#x}"
+                )
+                .ok();
+            }
+            if cs & 3 == 3
+                && matches!(vector, 6 | 14)
+                && user::record_fault(vector, error, instruction, cr2)
+            {
+                return true;
+            }
             halt();
         }
     }
     outb(PIC_MASTER_COMMAND, 0x20);
+    false
 }

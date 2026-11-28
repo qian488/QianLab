@@ -86,6 +86,8 @@ jobs:
       - run: /tmp/qian-memory-regions
       - run: python os/build.py memory-test
       - run: python os/build.py memory-test --release
+      - run: python os/build.py native-test
+      - run: python os/build.py native-test --release --linux
       - run: python os/build.py smoke --count 5
       - run: python os/build.py smoke --count 5 --release
       - run: cargo build -p qian-cli --locked
@@ -100,9 +102,11 @@ jobs:
           path: |
             os/target/os.img
             os/target/memory.img
+            os/target/native.img
             os/target/console.img
             os/target/smoke/
             os/target/memory/
+            os/target/native/
             os/target/replay/
             target/lantern.qbc
           if-no-files-found: ignore

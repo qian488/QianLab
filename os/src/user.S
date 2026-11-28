@@ -22,8 +22,9 @@ qian_enter_user:
     push r13
     push r14
     push r15
-    sub rsp, 512
+    sub rsp, 528
     fxsave64 [rsp]
+    mov [rsp + 512], rdx        # Kernel page-table root
     mov [rip + .Lreturn_stack], rsp
 
     push 0x1b                   # User SS
@@ -86,9 +87,16 @@ qian_user_interrupt:
 
 .Luser_exit:
     mov rax, [rbx + 64]         # Original exit status in user RDI
+    jmp qian_resume_kernel
+
+.global qian_resume_kernel
+qian_resume_kernel:
     mov rsp, [rip + .Lreturn_stack]
+    mov qword ptr [rip + .Lreturn_stack], 0
+    mov rdx, [rsp + 512]
+    mov cr3, rdx
     fxrstor64 [rsp]
-    add rsp, 512
+    add rsp, 528
     pop r15
     pop r14
     pop r13
@@ -146,3 +154,9 @@ qian_user_execute_start:
     mov edx, 0x40004000
     jmp rdx
 qian_user_execute_end:
+
+.global qian_user_invalid_opcode_start
+.global qian_user_invalid_opcode_end
+qian_user_invalid_opcode_start:
+    ud2
+qian_user_invalid_opcode_end:

@@ -5,21 +5,25 @@ from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
+import platform
 import re
 import shutil
 import socket
 import subprocess
 import sys
+import tempfile
 import time
 
 
 HERE = Path(__file__).resolve().parent
+ROOT = HERE.parent
 TARGET = "x86_64-unknown-none"
 TARGET_DIR = HERE / "target"
 IMAGE = TARGET_DIR / "os.img"
 CONSOLE_IMAGE = TARGET_DIR / "console.img"
 REPLAY_IMAGE = TARGET_DIR / "replay.img"
 MEMORY_IMAGE = TARGET_DIR / "memory.img"
+NATIVE_IMAGE = TARGET_DIR / "native.img"
 DEFAULT_CARTRIDGE = HERE.parent / "examples" / "lantern.qian"
 BOOT_LINES = (
     "Hello OS",
@@ -60,23 +64,28 @@ def check(require_qemu):
     return objcopy
 
 
-def build(release, objcopy, cartridge=None, replay=None, memory_lab=False):
+def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, native_programs=None):
     profile = "release" if release else "debug"
     image = CONSOLE_IMAGE if cartridge else IMAGE
     if replay:
         image = REPLAY_IMAGE
     if memory_lab:
         image = MEMORY_IMAGE
+    if native_programs is not None:
+        image = NATIVE_IMAGE
     environment = os.environ.copy()
     environment.pop("QIAN_OS_CARTRIDGE", None)
     environment.pop("QIAN_OS_REPLAY", None)
     environment.pop("QIAN_OS_MEMORY", None)
+    environment.pop("QIAN_OS_NATIVE_PROGRAMS", None)
     if cartridge:
         environment["QIAN_OS_CARTRIDGE"] = str(cartridge)
     if replay:
         environment["QIAN_OS_REPLAY"] = ",".join(map(str, replay))
     if memory_lab:
         environment["QIAN_OS_MEMORY"] = "1"
+    if native_programs is not None:
+        environment["QIAN_OS_NATIVE_PROGRAMS"] = str(native_programs)
     # Cargo passes trailing rustc arguments only to the kernel binary. The host
     # compiler and build scripts keep their normal linker configuration.
     command = ["cargo", "rustc", "--locked", "--target", TARGET, "--target-dir", str(TARGET_DIR)]
@@ -324,7 +333,14 @@ def memory_test(image, release):
                             line):
                         if marker not in output:
                             raise RuntimeError("Page fault occurred before the expected probe")
-                        return True
+                        if key == "f2":
+                            return True
+                        recovered = f"user: recovered vector=14 pages={count}->{count}"
+                        if "user: follow-up passed" in output.splitlines():
+                            if recovered not in output.splitlines():
+                                raise RuntimeError("User fault recovery did not restore available pages")
+                            return True
+                        return None
                     if line.startswith("exception:"):
                         raise RuntimeError(line)
                 return None
@@ -334,6 +350,98 @@ def memory_test(image, release):
                   f"#PF error={error:#x} CR2={address:#x}")
     if not 0 < pages[32] < pages[64]:
         raise RuntimeError(f"Usable E820 page count did not grow with RAM: {pages}")
+
+
+def native_test(objcopy, release, source, linux):
+    host_target = ROOT / "target"
+    subprocess.run(["cargo", "build", "--locked", "--manifest-path", ROOT / "Cargo.toml",
+                    "--target-dir", host_target, "-p", "qian-cli"], cwd=ROOT, check=True)
+    cli = host_target / "debug" / ("qian.exe" if os.name == "nt" else "qian")
+    cases = []
+    payload = bytearray()
+    with tempfile.TemporaryDirectory(prefix="qian-native-test-") as scratch:
+        folder = Path(scratch)
+        if source is not None:
+            inputs = [source]
+        else:
+            inputs = [ROOT / "crates/qian-cli/tests/fixtures/native-sum.qian"]
+            extra = {
+                "negative": "let x = -4; if x < -3 { print(x * 2 - 1); } else { print(0); }",
+                "minimum": "print(-9223372036854775807 - 1);",
+                "overflow": "print(9223372036854775807 + 1);",
+                "discard-output": "print(1); 9223372036854775807 + 1;",
+                "budget": "while true {}",
+                "no-output": "let x = 55;",
+            }
+            for name, text in extra.items():
+                path = folder / f"{name}.qian"
+                path.write_text(text, encoding="utf-8")
+                inputs.append(path)
+
+        for index, path in enumerate(inputs):
+            assembly = folder / f"program-{index}.asm"
+            binary = assembly.with_suffix(".bin")
+            subprocess.run([cli, "native", path, "-o", assembly, "--target", "qian-os"], check=True)
+            subprocess.run(["nasm", "-w+error", "-f", "bin", assembly, "-o", binary], check=True)
+            code = binary.read_bytes()
+            if not 1 <= len(code) <= 4096:
+                raise RuntimeError(f"{path.name}: native code must fit in one 4 KiB user page")
+
+            vm = subprocess.run([cli, "run", path], capture_output=True, timeout=15)
+            if vm.returncode not in (0, 4, 5) or (
+                    vm.stdout and (vm.returncode != 0 or not re.fullmatch(rb"-?\d+\r?\n", vm.stdout))):
+                raise RuntimeError(f"{path.name}: unexpected VM output or status {vm.returncode}")
+            output = vm.stdout.decode("ascii").strip() or "none"
+            cases.append((path.stem, vm.returncode, output))
+
+            if linux:
+                obj = assembly.with_suffix(".o")
+                elf = assembly.with_suffix(".elf")
+                subprocess.run([cli, "native", path, "-o", assembly], check=True)
+                subprocess.run(["nasm", "-w+error", "-f", "elf64", assembly, "-o", obj], check=True)
+                subprocess.run(["cc", obj, "-o", elf], check=True)
+                native = subprocess.run([elf], capture_output=True, timeout=15)
+                if (native.returncode, native.stdout, native.stderr) != (vm.returncode, vm.stdout, vm.stderr):
+                    raise RuntimeError(f"{path.name}: Linux ELF and VM differ")
+
+            payload.extend(len(code).to_bytes(2, "little"))
+            payload.extend(code)
+
+        embedded = folder / "native-programs.bin"
+        embedded.write_bytes(payload)
+        image = build(release, objcopy, native_programs=embedded)
+
+    output_folder = TARGET_DIR / "native" / ("release" if release else "debug")
+    output_folder.mkdir(parents=True, exist_ok=True)
+    with qemu_monitor(image, output_folder / "serial.log", output_folder / "qemu.stderr.log") as (_, process, logs):
+        def completed():
+            data = logs()
+            if error := re.search(r"^(?:memory: error|kernel panic:).+$", data, re.MULTILINE):
+                raise RuntimeError(error[0])
+            return data if re.search(r"^native: complete cases=\d+ pages=\d+\n", data, re.MULTILINE) else None
+
+        data = wait_for(completed, process, "waiting for native programs to exit")
+
+    events = [line for line in data.splitlines()
+              if line.startswith(("exception:", "user: recovered", "native:"))]
+    if len(events) != len(cases) + 5:
+        raise RuntimeError("Unexpected number of user fault and native execution records")
+    if not re.fullmatch(r"exception: vector=14 error=0x5 rip=0x[0-9a-f]+ cr2=0x10000", events[0]):
+        raise RuntimeError(f"Unexpected user page fault: {events[0]}")
+    if not re.fullmatch(r"exception: vector=6 error=0x0 rip=0x[0-9a-f]+", events[2]):
+        raise RuntimeError(f"Unexpected invalid-opcode fault: {events[2]}")
+    pages = re.fullmatch(r"user: recovered vector=14 pages=([1-9]\d*)->\1", events[1])
+    if not pages or events[3] != f"user: recovered vector=6 pages={pages[1]}->{pages[1]}":
+        raise RuntimeError("User faults did not release all pages")
+    print(f"Recovered ring 3 page fault and invalid opcode, {pages[1]} free pages after each")
+    for index, (name, status, value) in enumerate(cases):
+        expected = f"native: case={index} status={status} output={value}"
+        if events[index + 4] != expected:
+            raise RuntimeError(f"{name}: expected {expected}, got {events[index + 4]}")
+        targets = "VM, Linux ELF and QianOS" if linux else "VM and QianOS"
+        print(f"{name}: {targets} matched, status={status} output={value}")
+    if events[-1] != f"native: complete cases={len(cases)} pages={pages[1]}":
+        raise RuntimeError("Native lab did not finish with all user pages released")
 
 
 def smoke_console(qmp, process, logs, before, after):
@@ -409,7 +517,7 @@ def replay_masks(value):
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["check", "build", "run", "smoke", "replay", "memory-test", "clean"],
+    parser.add_argument("action", choices=["check", "build", "run", "smoke", "replay", "memory-test", "native-test", "clean"],
                         nargs="?", default="check")
     parser.add_argument("--release", action="store_true")
     parser.add_argument("--count", type=int, choices=range(1, 21), default=5, metavar="1..20")
@@ -417,6 +525,10 @@ def main():
                         help="embed a .qian or .qbc cartridge (default: examples/lantern.qian)")
     parser.add_argument("--buttons", type=replay_masks, metavar="MASK,MASK,...",
                         help="button masks for deterministic cartridge replay")
+    parser.add_argument("--source", type=Path, metavar="FILE.qian",
+                        help="run an integer script instead of the default native-test cases")
+    parser.add_argument("--linux", action="store_true",
+                        help="also compare native-test with a Linux x86-64 ELF linked by cc")
     args = parser.parse_args()
     if args.action == "replay" and args.buttons is None:
         parser.error("replay requires --buttons MASK,MASK,...")
@@ -424,8 +536,12 @@ def main():
         parser.error("--buttons is only supported by replay")
     if args.action == "replay" and args.cartridge is None:
         args.cartridge = DEFAULT_CARTRIDGE
-    if args.action in ("check", "clean", "memory-test") and args.cartridge is not None:
+    if args.action in ("check", "clean", "memory-test", "native-test") and args.cartridge is not None:
         parser.error("--cartridge requires build, run, smoke, or replay")
+    if args.action != "native-test" and (args.source is not None or args.linux):
+        parser.error("--source and --linux require native-test")
+    if args.linux and (sys.platform != "linux" or platform.machine() != "x86_64"):
+        parser.error("--linux requires a Linux x86-64 host")
     try:
         if args.action == "clean":
             if TARGET_DIR.exists():
@@ -433,9 +549,15 @@ def main():
                     raise RuntimeError(f"Refusing to clean target directory outside {HERE}")
                 shutil.rmtree(TARGET_DIR)
             return 0
-        objcopy = check(args.action in ("run", "smoke", "replay", "memory-test"))
+        objcopy = check(args.action in ("run", "smoke", "replay", "memory-test", "native-test"))
         if args.action == "check":
             print(f"Build tools ready for {TARGET}")
+            return 0
+        if args.action == "native-test":
+            source = args.source.resolve(strict=True) if args.source is not None else None
+            if source is not None and (source.suffix != ".qian" or not source.is_file()):
+                raise RuntimeError("Native source must be a .qian file")
+            native_test(objcopy, args.release, source, args.linux)
             return 0
         if args.cartridge:
             args.cartridge = args.cartridge.resolve(strict=True)
@@ -452,7 +574,7 @@ def main():
                 smoke_once(image, run, args.release, args.cartridge)
         if args.action == "memory-test":
             memory_test(image, args.release)
-    except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
+    except (OSError, RuntimeError, ValueError, subprocess.SubprocessError) as error:
         print(error, file=sys.stderr)
         if os.environ.get("GITHUB_ACTIONS") == "true":
             message = str(error).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")

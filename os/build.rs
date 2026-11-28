@@ -14,6 +14,16 @@ fn main() {
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo build output directory"));
     compile("demo.qian".into(), out.join("demo.qbc"));
 
+    println!("cargo:rerun-if-env-changed=QIAN_OS_NATIVE_PROGRAMS");
+    let programs = match env::var_os("QIAN_OS_NATIVE_PROGRAMS").map(PathBuf::from) {
+        Some(path) => {
+            println!("cargo:rerun-if-changed={}", path.display());
+            fs::read(path).expect("read native programs")
+        }
+        None => Vec::new(),
+    };
+    fs::write(out.join("native-programs.bin"), programs).expect("embed native programs");
+
     println!("cargo:rerun-if-env-changed=QIAN_OS_CARTRIDGE");
     let embedded = out.join("cartridge.qbc");
     if let Some(path) = env::var_os("QIAN_OS_CARTRIDGE").map(PathBuf::from) {

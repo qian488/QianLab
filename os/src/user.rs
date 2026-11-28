@@ -1,6 +1,7 @@
 use core::arch::{asm, global_asm};
 use core::fmt::Write;
-use core::ptr::{addr_of, addr_of_mut, copy_nonoverlapping};
+use core::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, null_mut};
+use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::memory::{Memory, UserRoot};
 use crate::{interrupts, Serial};
@@ -25,9 +26,10 @@ struct KernelStack([u8; 16 * 1024]);
 static mut GDT: [u64; 7] = [0; 7];
 static mut TSS: [u8; TSS_SIZE] = [0; TSS_SIZE];
 static mut ENTRY_STACK: KernelStack = KernelStack([0; 16 * 1024]);
+static ACTIVE_RUN: AtomicPtr<RunState> = AtomicPtr::new(null_mut());
 
 extern "C" {
-    fn qian_enter_user(entry: u64, stack: u64) -> u64;
+    fn qian_enter_user(entry: u64, stack: u64, kernel_root: u64) -> u64;
     fn qian_user_interrupt();
     static qian_user_program_start: u8;
     static qian_user_program_end: u8;
@@ -37,12 +39,35 @@ extern "C" {
     static qian_user_write_end: u8;
     static qian_user_execute_start: u8;
     static qian_user_execute_end: u8;
+    static qian_user_invalid_opcode_start: u8;
+    static qian_user_invalid_opcode_end: u8;
 }
 
 pub enum Fault {
     SupervisorRead,
     ReadOnlyWrite,
     NonExecutableJump,
+    InvalidOpcode,
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub enum Outcome {
+    Exit {
+        status: u64,
+        output: Option<i64>,
+    },
+    Fault {
+        vector: u64,
+        error: u64,
+        rip: u64,
+        cr2: Option<u64>,
+    },
+}
+
+#[derive(Default)]
+struct RunState {
+    output: Option<i64>,
+    fault: Option<Outcome>,
 }
 
 pub fn init() {
@@ -78,29 +103,59 @@ pub fn init() {
 fn program(
     memory: &mut Memory,
     root: &UserRoot,
-    start: *const u8,
-    end: *const u8,
+    body: &[u8],
     value: u8,
 ) -> Result<(), &'static str> {
-    let size = (end as usize)
-        .checked_sub(start as usize)
-        .filter(|size| *size > 0 && *size <= PAGE)
-        .ok_or("user program does not fit in a page")?;
+    if !(1..=PAGE).contains(&body.len()) {
+        return Err("user program does not fit in a page");
+    }
     let code = memory.map_user_page(root, USER_CODE, false, true)?;
     memory.map_user_page(root, USER_STACK, true, false)?;
     let data = memory.map_user_page(root, USER_DATA, false, false)?;
     unsafe {
-        copy_nonoverlapping(start, code, size);
+        copy_nonoverlapping(body.as_ptr(), code, body.len());
         data.write(value);
     }
     Ok(())
 }
 
-fn run(memory: &Memory, root: &UserRoot) -> u64 {
+fn run(memory: &Memory, root: &UserRoot) -> Result<Outcome, &'static str> {
+    let mut state = RunState::default();
+    ACTIVE_RUN
+        .compare_exchange(
+            null_mut(),
+            addr_of_mut!(state),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        )
+        .map_err(|_| "a ring 3 program is already running")?;
     memory.activate_user_root(root);
-    let status = unsafe { qian_enter_user(USER_CODE, USER_STACK + PAGE as u64) };
-    memory.activate_kernel_root();
-    status
+    let status = unsafe { qian_enter_user(USER_CODE, USER_STACK + PAGE as u64, memory.root()) };
+    ACTIVE_RUN.store(null_mut(), Ordering::Release);
+    Ok(state.fault.unwrap_or(Outcome::Exit {
+        status,
+        output: state.output,
+    }))
+}
+
+fn built_in_body(start: *const u8, end: *const u8) -> Result<&'static [u8], &'static str> {
+    let size = (end as usize)
+        .checked_sub(start as usize)
+        .filter(|size| (1..=PAGE).contains(size))
+        .ok_or("user program does not fit in a page")?;
+    // The assembly labels bound one immutable built-in program in kernel rodata.
+    Ok(unsafe { core::slice::from_raw_parts(start, size) })
+}
+
+pub fn run_native(memory: &mut Memory, code: &[u8]) -> Result<Outcome, &'static str> {
+    let initial_pages = memory.available_pages();
+    let root = memory.create_user_root()?;
+    let result = program(memory, &root, code, 0).and_then(|()| run(memory, &root));
+    memory.release_user_root(root);
+    if memory.available_pages() != initial_pages {
+        return Err("user address-space teardown leaked a page");
+    }
+    result
 }
 
 pub fn verify_isolation(memory: &mut Memory) -> Result<(), &'static str> {
@@ -120,10 +175,15 @@ fn verify_pair(memory: &mut Memory, first: &UserRoot) -> Result<(), &'static str
     let result = (|| {
         let start = addr_of!(qian_user_program_start);
         let end = addr_of!(qian_user_program_end);
-        program(memory, first, start, end, b'A')?;
-        program(memory, &second, start, end, b'B')?;
-        if run(memory, first) != 7 || run(memory, &second) != 7 {
-            return Err("a user program returned an unexpected status");
+        let body = built_in_body(start, end)?;
+        program(memory, first, body, b'A')?;
+        program(memory, &second, body, b'B')?;
+        let expected = Outcome::Exit {
+            status: 7,
+            output: None,
+        };
+        if run(memory, first)? != expected || run(memory, &second)? != expected {
+            return Err("a user program returned an unexpected outcome");
         }
         Ok(())
     })();
@@ -139,7 +199,7 @@ fn verify_pair(memory: &mut Memory, first: &UserRoot) -> Result<(), &'static str
     Ok(())
 }
 
-pub fn probe_fault(memory: &mut Memory, fault: Fault) -> Result<(), &'static str> {
+pub fn probe_fault(memory: &mut Memory, fault: Fault) -> Result<Outcome, &'static str> {
     let (start, end, label) = match fault {
         Fault::SupervisorRead => (
             addr_of!(qian_user_fault_start),
@@ -156,20 +216,37 @@ pub fn probe_fault(memory: &mut Memory, fault: Fault) -> Result<(), &'static str
             addr_of!(qian_user_execute_end),
             "non-executable address 0x40004000",
         ),
+        Fault::InvalidOpcode => (
+            addr_of!(qian_user_invalid_opcode_start),
+            addr_of!(qian_user_invalid_opcode_end),
+            "invalid opcode",
+        ),
     };
-    let root = memory.create_user_root()?;
-    let result = program(memory, &root, start, end, 0).and_then(|()| {
-        writeln!(Serial, "user: probing {label}").ok();
-        run(memory, &root);
-        Err("ring 3 unexpectedly returned from a protected access")
-    });
-    memory.release_user_root(root);
-    result
+    writeln!(Serial, "user: probing {label}").ok();
+    run_native(memory, built_in_body(start, end)?)
+}
+
+pub(crate) fn record_fault(vector: u64, error: u64, rip: u64, cr2: Option<u64>) -> bool {
+    let state = ACTIVE_RUN.load(Ordering::Acquire);
+    if state.is_null() {
+        return false;
+    }
+    // The boot CPU owns the context, and its interrupt gate masks external interrupts.
+    unsafe {
+        (*state).fault = Some(Outcome::Fault {
+            vector,
+            error,
+            rip,
+            cr2,
+        })
+    };
+    true
 }
 
 #[no_mangle]
 extern "C" fn qian_user_dispatch(number: u64, argument: u64, cs: u64) -> i64 {
-    if cs & 3 != 3 {
+    let state = ACTIVE_RUN.load(Ordering::Acquire);
+    if cs & 3 != 3 || state.is_null() {
         return -1;
     }
     match number {
@@ -179,6 +256,10 @@ extern "C" fn qian_user_dispatch(number: u64, argument: u64, cs: u64) -> i64 {
         }
         0 => -22,
         1 => -4096,
+        2 => {
+            unsafe { (*state).output = Some(argument as i64) };
+            0
+        }
         _ => -38,
     }
 }

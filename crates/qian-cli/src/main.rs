@@ -9,7 +9,7 @@ mod native;
 mod replay;
 
 fn usage() {
-    eprintln!("qian run <file.qian> [--trace] [--json]\nqian debug <file.qian> [--json]\nqian compile <file.qian> -o <file.qbc>\nqian native <file.qian> -o <file.asm>\nqian replay <file.qbc> <mask,mask,...>\nqian disasm <file.qbc>\nqian repl");
+    eprintln!("qian run <file.qian> [--trace] [--json]\nqian debug <file.qian> [--json]\nqian compile <file.qian> -o <file.qbc>\n{}\nqian replay <file.qbc> <mask,mask,...>\nqian disasm <file.qbc>\nqian repl", native::USAGE);
 }
 
 fn main() {
@@ -55,12 +55,7 @@ fn main() {
             };
             disasm_file(&path)
         }
-        "native" => match (args.next(), args.next(), args.next(), args.next()) {
-            (Some(path), Some(flag), Some(out), None) if flag == "-o" => {
-                native::compile_file(&path, &out)
-            }
-            _ => Err((2, "usage: qian native <file.qian> -o <file.asm>".into())),
-        },
+        "native" => native::run(args),
         "debug" => match args.next() {
             Some(path) => match (args.next().as_deref(), args.next()) {
                 (None, None) => debug::run(&path, false),

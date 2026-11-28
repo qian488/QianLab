@@ -5,7 +5,7 @@
 ```text
 qian run <file.qian> [--trace] [--json]
 qian compile <file.qian> -o <file.qbc>
-qian native <file.qian> -o <file.asm>
+qian native <file.qian> -o <file.asm> [--target qian-os]
 qian disasm <file.qbc>
 qian replay <file.qbc> <mask,mask,...>
 qian repl
@@ -40,7 +40,10 @@ qian debug <file.qian> [--json]
 
 ## 原生编译
 
-`qian native` 输出面向 Linux x86-64 System V 的 NASM 汇编。支持 `i64` 常量和局部变量、带溢出检查的加减乘与取负、整数比较、条件分支和循环。每条执行路径最多输出一个整数。编译器检查分支合流的栈类型和局部变量初始化，并附源码位置。生成的 ELF 使用与 VM 一致的整数溢出和指令预算退出码。用 `nasm -f elf64` 汇编，再用 `cc` 链接。 [示例与命令](../README.md#继续探索底层)
+`qian native` 支持 `i64` 常量和局部变量、带溢出检查的加减乘与取负、整数比较、条件分支和循环。每条执行路径最多输出一个整数。编译器检查分支合流的栈类型和局部变量初始化，并附源码位置。两个目标都使用与 VM 一致的整数溢出和指令预算退出码。
+
+- 默认目标使用 Linux x86-64 System V 调用约定。用 `nasm -f elf64` 汇编，再用 `cc` 链接。
+- `qian-os` 用 `nasm -f bin` 生成可直接装载的机器码，代码与用户栈各限一页。`int 0x80` 调用编号放入 `RAX`。编号 `2` 从 `RDI` 读取一个 `i64` 结果，编号 `1` 从 `RDI` 读取退出状态。 [裸机运行命令](../os/README.md#裸机原生程序)
 
 ## 退出码
 

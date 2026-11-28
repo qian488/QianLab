@@ -13,6 +13,8 @@ mod memory;
 mod screen;
 mod user;
 
+const NATIVE_PROGRAMS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/native-programs.bin"));
+
 global_asm!(
     ".section .text.entry,\"ax\",@progbits",
     ".global _start",
@@ -61,13 +63,17 @@ extern "C" fn kernel_main() -> ! {
     allocator::init();
     interrupts::init();
     let mut memory = lab_result(memory::init());
-    if cfg!(memory_lab) {
+    if cfg!(memory_lab) || !NATIVE_PROGRAMS.is_empty() {
         user::init();
     }
     interrupts::enable();
 
     if cfg!(memory_lab) {
         memory_lab(&mut memory);
+    }
+    if !NATIVE_PROGRAMS.is_empty() {
+        lab_result(run_native_programs(&mut memory, NATIVE_PROGRAMS));
+        halt();
     }
 
     if let Err(error) = console::boot() {
@@ -141,12 +147,74 @@ fn memory_lab(memory: &mut memory::Memory) -> ! {
                 lab_result(memory.fault_alias());
                 lab_result(Err::<(), _>("unmapped read unexpectedly returned"));
             }
-            Some(0x3d) => lab_result(user::probe_fault(memory, user::Fault::SupervisorRead)),
-            Some(0x3e) => lab_result(user::probe_fault(memory, user::Fault::ReadOnlyWrite)),
-            Some(0x3f) => lab_result(user::probe_fault(memory, user::Fault::NonExecutableJump)),
+            Some(0x3d) => lab_result(memory_user_fault(memory, user::Fault::SupervisorRead)),
+            Some(0x3e) => lab_result(memory_user_fault(memory, user::Fault::ReadOnlyWrite)),
+            Some(0x3f) => lab_result(memory_user_fault(memory, user::Fault::NonExecutableJump)),
             _ => idle(),
         }
     }
+}
+
+fn recover_user_fault(memory: &mut memory::Memory, fault: user::Fault) -> Result<(), &'static str> {
+    let before = memory.available_pages();
+    let user::Outcome::Fault { vector, .. } = user::probe_fault(memory, fault)? else {
+        return Err("a user fault probe exited normally");
+    };
+    let after = memory.available_pages();
+    if before != after {
+        return Err("a faulting user program leaked a page");
+    }
+    writeln!(
+        Serial,
+        "user: recovered vector={vector} pages={before}->{after}"
+    )
+    .ok();
+    Ok(())
+}
+
+fn memory_user_fault(memory: &mut memory::Memory, fault: user::Fault) -> Result<(), &'static str> {
+    recover_user_fault(memory, fault)?;
+    user::verify_isolation(memory)?;
+    writeln!(Serial, "user: follow-up passed").ok();
+    Ok(())
+}
+
+fn run_native_programs(
+    memory: &mut memory::Memory,
+    mut programs: &[u8],
+) -> Result<(), &'static str> {
+    recover_user_fault(memory, user::Fault::SupervisorRead)?;
+    recover_user_fault(memory, user::Fault::InvalidOpcode)?;
+
+    let before = memory.available_pages();
+    let mut count = 0;
+    while !programs.is_empty() {
+        let (size, payload) = programs
+            .split_first_chunk::<2>()
+            .ok_or("missing native program size")?;
+        let size = usize::from(u16::from_le_bytes(*size));
+        let (code, remaining) = payload
+            .split_at_checked(size)
+            .ok_or("truncated native program")?;
+        let user::Outcome::Exit { status, output } = user::run_native(memory, code)? else {
+            return Err("compiled native program faulted");
+        };
+        if memory.available_pages() != before {
+            return Err("a native program leaked a page");
+        }
+        match output {
+            Some(value) => writeln!(
+                Serial,
+                "native: case={count} status={status} output={value}"
+            ),
+            None => writeln!(Serial, "native: case={count} status={status} output=none"),
+        }
+        .ok();
+        count += 1;
+        programs = remaining;
+    }
+    writeln!(Serial, "native: complete cases={count} pages={before}").ok();
+    Ok(())
 }
 
 fn idle() {

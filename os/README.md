@@ -77,3 +77,16 @@ python os/build.py memory-test --release
 同一个实验镜像在 32 MiB 和 64 MiB 的 QEMU 配置下启动。内核根据 E820 内存图分配页，切换到自己的页表，验证两个虚拟地址指向同一物理页，以及释放的页可以再次分配。两个 ring 3 程序使用相同的虚拟地址读取各自的字节 `A` 和 `B`，通过 `int 0x80` 输出，并以状态 `7` 退出。
 
 每次启动单独触发一种缺页，覆盖已撤销的映射、用户态读取内核页、写只读页和从不可执行页取指。测试核对缺页向量、错误码与 `CR2`。日志位于 `os/target/memory/debug/` 和 `os/target/memory/release/`。 [内存管理实施设计](../docs/17-kernel-memory-design.md) · [用户态实验路线](../docs/16-low-level-roadmap.md#用户态与系统调用)
+
+## 裸机原生程序
+
+```sh
+python os/build.py native-test --release
+python os/build.py native-test --release --source crates/qian-cli/tests/fixtures/native-sum.qian
+```
+
+`native-test` 用 `qian native --target qian-os` 和 NASM 把脚本编译为平坦二进制，再将其嵌入 `os/target/native.img`。内核为每个程序建立独立页表。代码放入只读可执行页，栈放入可写不可执行页，两者各占 4 KiB。原生程序按 QianOS 的 `int 0x80` 约定交付一个 `i64` 结果和退出状态。
+
+每次启动先让两个独立的 ring 3 程序分别触发 `#PF` 和 `#UD`。内核记录故障、切回内核页表并回收出错程序，再启动编译后的脚本。正常结束、溢出和指令预算耗尽分别用状态 `0`、`4` 和 `5` 验证，错误路径保留空输出。内核态异常进入停机路径。日志位于 `os/target/native/` 的对应构建配置子目录。
+
+在 Linux x86-64 上运行 `python os/build.py native-test --release --linux` 可同时链接并运行 Linux ELF，需要 `cc`。该命令比较 VM、裸机程序和 ELF 的整数结果及退出状态，并核对 VM 与 Linux ELF 的标准错误。 [原生编译命令](../spec/cli.md#原生编译)
