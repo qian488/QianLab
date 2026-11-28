@@ -25,7 +25,7 @@
 - 着色器编译和链接错误测试。
 - 固定场景事件快照测试。
 - 浏览器端冒烟测试和截图回归测试。
-- `npm run build --prefix web` 通过 Node 语法检查。
+- `npm run build --prefix web` 执行语法和协议测试。`npm run test:e2e --prefix web -- --project=chromium` 验证真实 CLI 会话、WebGL 回归截图和降级路径。
 
 ### QEMU
 
@@ -33,7 +33,7 @@
 - QEMU 冷启动冒烟测试。
 - 串口输出匹配测试。
 
-M5 的本地和 CI 入口是 `pwsh -File os/build.ps1 -Action Build` 与 `pwsh -File os/build.ps1 -Action Smoke -Count 5`。Smoke 为每次启动保存独立串口日志，并要求包含 `Hello OS`。
+M5 的本地和 CI 入口为 `python os/build.py smoke --count 5`。该命令构建镜像并验证五次独立启动，检查串口、VM 输出、定时器与键盘中断、VGA 像素和 CPU 异常。 [冷启动实验记录](experiments/qemu-boot.md)
 
 ## 阶段门禁
 

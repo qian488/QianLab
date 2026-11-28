@@ -19,7 +19,7 @@ Render API event
 
 ## Render API
 
-第一版提供 `cube(x, y, z, size)`、`rotate(id, x, y, z)`、`color(id, r, g, b, a)` 和 `clear(r, g, b, a)`。API 调用在 VM 中只产生数据事件，不直接触碰浏览器对象。
+`cube(x, y, z, size)` 创建方块，`move(id, x, y, z)` 和 `rotate(id, x, y, z)` 更新位置与旋转。`color(id, r, g, b, a)` 设置方块颜色，`clear(r, g, b, a)` 设置背景色。`present()` 提交逻辑帧。调用由 VM 编码为渲染事件，随后交给浏览器绘制。
 
 ## 着色器约定
 

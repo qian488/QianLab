@@ -1,77 +1,107 @@
 #![no_std]
 #![no_main]
 
+use core::arch::{asm, global_asm};
 use core::fmt::{self, Write};
+use core::panic::PanicInfo;
 
-use bootloader::{entry_point, BootInfo};
-use x86_64::instructions::hlt;
-use x86_64::instructions::port::Port;
+mod demo;
+mod interrupts;
+mod screen;
 
-entry_point!(kernel_main);
+global_asm!(
+    ".section .text.entry,\"ax\",@progbits",
+    ".global _start",
+    "_start:",
+    "    cld",
+    "    lea rdi, [rip + __bss_start]",
+    "    lea rcx, [rip + __bss_end]",
+    "    sub rcx, rdi",
+    "    xor eax, eax",
+    "    rep stosb",
+    "    call {main}",
+    main = sym kernel_main,
+);
 
-/// The first M5 milestone only needs a reliable serial line. QEMU's default
-/// emulated COM1 address is 0x3f8, so the same binary can be used by the
-/// interactive and smoke-test commands in `os/build.ps1`.
-struct SerialPort {
-    data: Port<u8>,
-    line_status: Port<u8>,
-}
+struct Serial;
 
-impl SerialPort {
-    fn new() -> Self {
-        // The 16550-compatible UART is configured for 115200 8N1. All port
-        // access is isolated here so the rest of the kernel stays safe Rust.
-        unsafe {
-            let mut interrupt_enable = Port::<u8>::new(0x3f9);
-            let mut line_control = Port::<u8>::new(0x3fb);
-            let mut fifo_control = Port::<u8>::new(0x3fa);
-            let mut modem_control = Port::<u8>::new(0x3fc);
-            let mut divisor_low = Port::<u8>::new(0x3f8);
-            let mut divisor_high = Port::<u8>::new(0x3f9);
+impl Serial {
+    const DATA: u16 = 0x3f8;
 
-            interrupt_enable.write(0);
-            line_control.write(0x80);
-            divisor_low.write(1);
-            divisor_high.write(0);
-            line_control.write(0x03);
-            fifo_control.write(0xc7);
-            modem_control.write(0x0b);
-        }
-
-        Self {
-            data: Port::new(0x3f8),
-            line_status: Port::new(0x3fd),
-        }
+    fn init() {
+        outb(Self::DATA + 1, 0);
+        outb(Self::DATA + 3, 0x80);
+        outb(Self::DATA, 1);
+        outb(Self::DATA + 1, 0);
+        outb(Self::DATA + 3, 0x03);
+        outb(Self::DATA + 2, 0xc7);
+        outb(Self::DATA + 4, 0x0b);
     }
 }
 
-impl Write for SerialPort {
+impl Write for Serial {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         for byte in text.bytes() {
-            // Wait until the transmit holding register can accept a byte. The
-            // check keeps the serial output deterministic on slower hosts.
-            while unsafe { self.line_status.read() } & 0x20 == 0 {
+            while inb(Self::DATA + 5) & 0x20 == 0 {
                 core::hint::spin_loop();
             }
-            unsafe { self.data.write(byte) };
+            outb(Self::DATA, byte);
         }
         Ok(())
     }
 }
 
-fn kernel_main(_boot_info: &'static BootInfo) -> ! {
-    let mut serial = SerialPort::new();
-    writeln!(serial, "Hello OS").expect("serial output must be available");
-    writeln!(serial, "qian-kernel-lab: booted").expect("serial output must be available");
+extern "C" fn kernel_main() -> ! {
+    Serial::init();
+    writeln!(Serial, "Hello OS\nqian-kernel-lab: booted").ok();
 
+    let mut cursor = screen::Cursor::draw();
+    interrupts::init();
+    demo::run();
+    writeln!(Serial, "framebuffer: 320x200 ready").ok();
+    writeln!(Serial, "keyboard: arrows or WASD move, space changes color").ok();
+
+    let mut reported_timer = false;
     loop {
-        hlt();
+        if !reported_timer && interrupts::ticks() != 0 {
+            writeln!(Serial, "interrupt: timer tick").ok();
+            reported_timer = true;
+        }
+        if let Some(code) = interrupts::key() {
+            if code == 0x3b {
+                // F1 enters the exception handler for the lab diagnostic.
+                unsafe { asm!("ud2", options(noreturn)) };
+            }
+            if cursor.handle_key(code) {
+                writeln!(
+                    Serial,
+                    "keyboard: x={} y={} color={}",
+                    cursor.x, cursor.y, cursor.color
+                )
+                .ok();
+            }
+        }
+        // The periodic timer also wakes the CPU if input arrives just before HLT.
+        unsafe { asm!("hlt", options(nomem, nostack)) };
     }
 }
 
+fn inb(port: u16) -> u8 {
+    let value;
+    unsafe { asm!("in al, dx", in("dx") port, out("al") value, options(nomem, nostack)) };
+    value
+}
+
+fn outb(port: u16, value: u8) {
+    unsafe { asm!("out dx, al", in("dx") port, in("al") value, options(nomem, nostack)) };
+}
+
+fn halt() -> ! {
+    unsafe { asm!("cli", "2:", "hlt", "jmp 2b", options(noreturn)) }
+}
+
 #[panic_handler]
-fn panic(_info: &core::panic::PanicInfo) -> ! {
-    loop {
-        hlt();
-    }
+fn panic(info: &PanicInfo) -> ! {
+    writeln!(Serial, "kernel panic: {info}").ok();
+    halt();
 }

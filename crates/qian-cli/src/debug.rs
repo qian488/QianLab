@@ -1,0 +1,200 @@
+use qian_vm::{escape_json, value_to_json, Bytecode, Execution, Instruction, Value, Vm, VmError};
+use std::collections::HashSet;
+use std::io::{self, BufRead, Write};
+
+pub fn run(path: &str, json: bool) -> Result<(), (i32, String)> {
+    let bytecode = super::load_source(path)?;
+    session(&bytecode, json, io::stdin().lock(), io::stdout().lock())
+        .map_err(|error| (2, error.to_string()))
+}
+
+pub fn run_events(bytecode: &Bytecode, mut writer: impl Write) -> Result<(), (i32, String)> {
+    let mut execution = Execution::start(bytecode).map_err(super::runtime_error)?;
+    let mut vm = Vm::default();
+    loop {
+        if step_and_write(&mut execution, &mut vm, &mut writer, true)
+            .map_err(|error| (2, error.to_string()))?
+            .map_err(super::runtime_error)?
+            .is_some()
+        {
+            return writer.flush().map_err(|error| (2, error.to_string()));
+        }
+    }
+}
+
+fn session(
+    bytecode: &Bytecode,
+    json: bool,
+    reader: impl BufRead,
+    mut writer: impl Write,
+) -> io::Result<()> {
+    let mut execution = Execution::start(bytecode).map_err(io::Error::other)?;
+    let mut vm = Vm::default();
+    let mut breakpoints = HashSet::new();
+    let mut status = "paused";
+    let mut error = None;
+    if !json {
+        writeln!(
+            writer,
+            "Commands: step, frame, continue, break <function>:<pc>, quit"
+        )?;
+    }
+    write_state(&mut writer, &execution, status, None, json)?;
+
+    for line in reader.lines() {
+        let line = line?;
+        let command = line.trim();
+        if command == "quit" {
+            break;
+        }
+        if status != "paused" {
+            write_state(&mut writer, &execution, status, error.as_deref(), json)?;
+            continue;
+        }
+
+        let mut command_error = None;
+        match command {
+            "step" | "frame" | "continue" => loop {
+                let present = matches!(execution.snapshot().instruction,
+                    Some(Instruction::Render(kind, _)) if kind == "present");
+                match step_and_write(&mut execution, &mut vm, &mut writer, json)? {
+                    Ok(Some(_)) => {
+                        status = "finished";
+                        break;
+                    }
+                    Err(problem) => {
+                        status = "error";
+                        error = Some(problem.to_string());
+                        break;
+                    }
+                    Ok(None) => {}
+                }
+                let state = execution.snapshot();
+                if command == "step"
+                    || (command == "frame" && present)
+                    || breakpoints.contains(&(state.function, state.pc))
+                {
+                    break;
+                }
+            },
+            _ => match command
+                .strip_prefix("break ")
+                .and_then(|target| target.rsplit_once(':'))
+            {
+                Some((name, pc)) => match pc.parse::<usize>().ok().and_then(|pc| {
+                    bytecode
+                        .functions
+                        .iter()
+                        .find(|function| function.name == name && pc < function.code.len())
+                        .map(|function| (function.name.as_str(), pc))
+                }) {
+                    Some(target) => {
+                        breakpoints.insert(target);
+                    }
+                    None => command_error = Some("unknown breakpoint location"),
+                },
+                None => command_error = Some("unknown debugger command"),
+            },
+        }
+        write_state(
+            &mut writer,
+            &execution,
+            status,
+            error.as_deref().or(command_error),
+            json,
+        )?;
+    }
+    Ok(())
+}
+
+fn step_and_write(
+    execution: &mut Execution<'_>,
+    vm: &mut Vm,
+    writer: &mut impl Write,
+    json: bool,
+) -> io::Result<Result<Option<Value>, VmError>> {
+    let render = matches!(
+        execution.snapshot().instruction,
+        Some(Instruction::Render(..))
+    );
+    let result = execution.step(vm);
+    for text in vm.output.drain(..) {
+        write_event(writer, "vm.output", &text, json)?;
+    }
+    for text in vm.events.drain(..) {
+        if json && render {
+            writeln!(writer, "{text}")?;
+        } else {
+            write_event(writer, "vm.emit", &text, json)?;
+        }
+    }
+    Ok(result)
+}
+
+fn write_event(writer: &mut impl Write, kind: &str, text: &str, json: bool) -> io::Result<()> {
+    if json {
+        writeln!(
+            writer,
+            r#"{{"type":"{}","text":"{}"}}"#,
+            kind,
+            escape_json(text)
+        )
+    } else {
+        writeln!(writer, "{text}")
+    }
+}
+
+fn write_state(
+    writer: &mut impl Write,
+    execution: &Execution<'_>,
+    status: &str,
+    message: Option<&str>,
+    json: bool,
+) -> io::Result<()> {
+    let state = execution.snapshot();
+    if json {
+        let instruction = state.instruction.map_or_else(
+            || "null".into(),
+            |instruction| format!(r#""{}""#, escape_json(&format!("{instruction:?}"))),
+        );
+        let values = |slice: &[Value]| {
+            slice
+                .iter()
+                .map(value_to_json)
+                .collect::<Vec<_>>()
+                .join(",")
+        };
+        let message = message.map_or_else(String::new, |message| {
+            format!(r#","message":"{}""#, escape_json(message))
+        });
+        writeln!(
+            writer,
+            concat!(
+                r#"{{"type":"vm.state","status":"{}","instructions":{},"stackDepth":{},"heapBytes":{},"#,
+                r#""callDepth":{},"function":"{}","pc":{},"instruction":{},"stack":[{}],"locals":[{}]{}}}"#
+            ),
+            status,
+            state.instructions,
+            state.stack.len(),
+            execution.heap_bytes(),
+            state.call_depth,
+            escape_json(state.function),
+            state.pc,
+            instruction,
+            values(state.stack),
+            values(state.locals),
+            message,
+        )?;
+    } else {
+        writeln!(
+            writer,
+            "{status} {}:{:04} {:?}",
+            state.function, state.pc, state.instruction
+        )?;
+        writeln!(writer, "stack {:?}  locals {:?}", state.stack, state.locals)?;
+        if let Some(message) = message {
+            writeln!(writer, "{message}")?;
+        }
+    }
+    writer.flush()
+}

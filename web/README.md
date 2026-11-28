@@ -1,44 +1,55 @@
 # Qian Web Playground
 
-这是 M3-M4 的最小浏览器演示。页面使用原生 WebGL 绘制彩色立方体，消费 `qian.events/v1` 的结构化事件。Rust CLI 尚未接入时，页面内置 `playground/scene.qian` 和等价事件数组作为兼容示例。
+在仓库根目录构建 Qian CLI 并启动本地服务。服务需要 Node.js 20 或更新版本。
 
-## 启动
-
-在仓库根目录执行：
-
-```text
-python -m http.server 5173 --directory .
+```sh
+cargo build -p qian-cli
+npm start --prefix web
 ```
 
-然后打开 <http://localhost:5173/web/playground/>。浏览器需要支持 WebGL。页面也可以通过“载入事件”读取 `.qian`、JSON 数组、`{"events":[...]}` 或 NDJSON 文件。
+打开 <http://127.0.0.1:5173/web/playground/>。标签页初次打开时运行示例到第一帧并暂停。编辑器可以输入完整的 Qian 程序，也可载入 `.qian` 文件。脚本由本机 `qian debug` 执行，页面使用原生 WebGL 绘制事件，并显示 VM 指令、栈、变量和输出。
 
-## 事件协议
+- **运行**从当前位置开始按帧执行。`present()` 结束一帧并更新画面。脚本可以省略 `present()`，此时运行至结束或发生错误。
+- **暂停**停在当前命令的边界。**单步**执行一条 VM 指令。**重置**清空 VM 与画面状态，下一次运行从第一条指令开始。
+- **载入文件**也支持 JSON 事件数组、`{"events":[...]}` 和 NDJSON。事件回放模式下，单步消费一条事件。运行会自动回放到结尾。
 
-事件是一个数组，或者带 `events` 数组的对象。事件可以使用字段形式，也可以直接使用 CLI `qian run --json` 输出的 `args` 形式。最小字段与架构文档一致：
+## 动手修改像素轨道
+
+在示例菜单选择**像素轨道**。`cube` 按创建顺序编号，蓝色方块为 `1`，黄色方块为 `2`，紫色方块为 `3`。函数 `draw_frame` 使用 `move(2, x, y, 0)` 移动黄色方块，并把紫色方块放在相反位置。`rotate(1, 0, angle, 0)` 让中心方块绕 Y 轴旋转，角度以弧度表示。
+
+1. 点击运行查看 16 帧的方形轨迹。末帧执行完毕后，输出区显示 `orbit complete`。
+2. 把 `move(3, -x, -y, 0)` 中的 `-y` 改为 `y`，查看两个像素如何沿同一高度移动。
+3. 重置并单步执行，展开「操作数栈和局部变量」查看值如何随指令变化。
+
+示例源码位于 [`playground/pixel-orbit.qian`](playground/pixel-orbit.qian)。
+
+## 事件回放
+
+直接导出 CLI 场景，再在浏览器中载入 `scene.ndjson`。Windows PowerShell 5.1 可用 `Set-Content -Encoding utf8` 将管道文本写入 UTF-8 文件。
+
+```sh
+cargo run -q -p qian-cli -- run examples/scene.qian --json > scene.ndjson
+```
+
+渲染事件可使用 CLI `args` 形式或命名字段。对于 `cube`，`args` 的顺序是 `[x, y, z, size]`。`rotate` 与 `move` 在三个坐标前包含立方体 ID。事件 `render.present` 推进逻辑帧。
 
 ```json
 [
-  {"type":"render.clear","frame":0,"color":[0.025,0.035,0.07,1]},
-  {"type":"render.cube","frame":1,"id":1,"position":[0,0,0],"rotation":[0.2,0.35,0.05],"color":[0.22,0.72,1,1],"size":2.4},
-  {"type":"vm.step","frame":1,"instructions":4,"stackDepth":0,"heapBytes":0}
+  {"type":"render.cube","args":[0,0,0,2]},
+  {"type":"render.color","id":1,"color":[0,1,1,1]},
+  {"type":"render.present","args":[]}
 ]
 ```
 
-渲染器处理 `render.clear`、`render.cube`、`render.rotate`、`render.color`，状态面板会展示 `vm.step` 的指令数、栈深度和堆大小。事件日志只显示最近 30 条事件。
+## 验证
 
-## 无浏览器验证
+`npm run build --prefix web` 检查 JavaScript 语法并执行无浏览器协议测试。端到端测试运行真实 CLI 和 Chromium，覆盖执行函数、编译错误、单步、重置、暂停、恢复、多方块与导入 CLI 事件。截图回归只比较 WebGL 画布，使用固定浏览器版本和软件 WebGL，减少显卡与字体差异。
 
-协议适配器可以在 Node.js 中独立验证，不需要 WebGL 或浏览器。测试覆盖 CLI `qian run --json` 产生的 `args` 事件、字段事件和短类型别名：
-
-```text
-npm test --prefix web
+```sh
+npm ci --prefix web
+cargo build -p qian-cli
+npm exec --prefix web -- playwright install chromium
+npm run test:e2e --prefix web -- --project=chromium
 ```
 
-构建检查会先执行两个 JavaScript 文件的语法检查，再运行协议测试：
-
-```text
-npm run build --prefix web
-```
-
-`web/renderer/index.js` 导出的 `normalizeRenderEvent` 是 CLI `args` 表示到渲染器字段表示的唯一适配入口。浏览器冒烟验证仍需按上面的启动方式打开 Playground，并确认立方体可见且事件进度递增。
-
+修改渲染效果后可运行 `npm run test:e2e --prefix web -- --update-snapshots` 并检查 `test/browser/snapshots/` 中的更新。

@@ -1,8 +1,18 @@
-use std::fmt;
-use std::io::{self, Read, Write};
+#![cfg_attr(not(feature = "std"), no_std)]
 
-const MAX_DECODE_ITEMS: usize = 1_000_000;
-const MAX_DECODE_STRING_BYTES: usize = 16 * 1024 * 1024;
+#[macro_use]
+extern crate alloc;
+
+use alloc::collections::{BTreeMap, BTreeSet};
+use alloc::string::{String, ToString};
+use alloc::sync::Arc;
+use alloc::vec::Vec;
+use core::fmt;
+
+mod builtins;
+pub use builtins::Builtin;
+
+mod codec;
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum Value {
@@ -10,6 +20,8 @@ pub enum Value {
     Bool(bool),
     Number(i64),
     String(String),
+    Array(Arc<Vec<Value>>),
+    Object(Arc<BTreeMap<String, Value>>),
 }
 
 impl Value {
@@ -19,6 +31,19 @@ impl Value {
             Value::Bool(v) => *v,
             Value::Number(v) => *v != 0,
             Value::String(v) => !v.is_empty(),
+            Value::Array(v) => !v.is_empty(),
+            Value::Object(v) => !v.is_empty(),
+        }
+    }
+
+    pub fn kind(&self) -> ValueType {
+        match self {
+            Self::Null => ValueType::Null,
+            Self::Bool(_) => ValueType::Bool,
+            Self::Number(_) => ValueType::Number,
+            Self::String(_) => ValueType::String,
+            Self::Array(_) => ValueType::Array,
+            Self::Object(_) => ValueType::Object,
         }
     }
 }
@@ -30,7 +55,32 @@ impl fmt::Display for Value {
             Value::Bool(v) => write!(f, "{}", v),
             Value::Number(v) => write!(f, "{}", v),
             Value::String(v) => write!(f, "{}", v),
+            Value::Array(_) | Value::Object(_) => f.write_str(&value_to_json(self)),
         }
+    }
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+#[repr(u8)]
+pub enum ValueType {
+    Null,
+    Bool,
+    Number,
+    String,
+    Array,
+    Object,
+}
+
+impl fmt::Display for ValueType {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.write_str(match self {
+            Self::Null => "null",
+            Self::Bool => "bool",
+            Self::Number => "number",
+            Self::String => "string",
+            Self::Array => "array",
+            Self::Object => "object",
+        })
     }
 }
 
@@ -61,6 +111,25 @@ pub enum Instruction {
     Render(String, usize),
     Return,
     Halt,
+    Array(usize),
+    Object(Vec<String>),
+    Index,
+    Builtin(Builtin),
+    CheckType(ValueType),
+}
+
+impl Instruction {
+    fn requires_isa_2(&self) -> bool {
+        matches!(
+            self,
+            Self::Array(_)
+                | Self::Object(_)
+                | Self::Index
+                | Self::Builtin(_)
+                | Self::CheckType(_)
+                | Self::Const(Value::Array(_) | Value::Object(_))
+        )
+    }
 }
 
 #[derive(Clone, Debug, PartialEq)]
@@ -82,10 +151,19 @@ pub struct Bytecode {
 
 impl Bytecode {
     pub fn new(functions: Vec<Function>) -> Self {
+        let isa_version = if functions
+            .iter()
+            .flat_map(|function| &function.code)
+            .any(Instruction::requires_isa_2)
+        {
+            2
+        } else {
+            1
+        };
         Self {
             magic: *b"QBC0",
             format_version: 1,
-            isa_version: 1,
+            isa_version,
             functions,
             entry: 0,
         }
@@ -119,14 +197,16 @@ impl fmt::Display for VmError {
         f.write_str(&self.0)
     }
 }
-impl std::error::Error for VmError {}
+impl core::error::Error for VmError {}
 
 impl VmError {
     /// Returns true when execution stopped because a configured VM budget was reached.
     pub fn is_resource_limit(&self) -> bool {
         matches!(
             self.0.as_str(),
-            "instruction budget exhausted" | "maximum call depth exceeded"
+            "instruction budget exhausted"
+                | "maximum call depth exceeded"
+                | "collection exceeds value budget"
         )
     }
 }
@@ -155,219 +235,411 @@ impl Default for Vm {
     }
 }
 
+/// In-flight execution of a single bytecode program.
+pub struct Execution<'a> {
+    bytecode: &'a Bytecode,
+    stack: Vec<Value>,
+    frames: Vec<Frame>,
+    instructions: usize,
+    stopped: bool,
+}
+
+/// State immediately before the next instruction.
+pub struct Snapshot<'a> {
+    pub function: &'a str,
+    pub pc: usize,
+    pub instruction: Option<&'a Instruction>,
+    pub instructions: usize,
+    pub stack: &'a [Value],
+    pub locals: &'a [Value],
+    pub call_depth: usize,
+}
+
 impl Vm {
     pub fn run(&mut self, bytecode: &Bytecode) -> Result<Value, VmError> {
+        let mut execution = Execution::start(bytecode)?;
+        loop {
+            if let Some(result) = execution.step(self)? {
+                return Ok(result);
+            }
+        }
+    }
+}
+
+impl<'a> Execution<'a> {
+    pub fn start(bytecode: &'a Bytecode) -> Result<Self, VmError> {
         if bytecode.magic != *b"QBC0" {
             return Err(VmError("invalid bytecode magic".into()));
         }
-        if bytecode.format_version != 1 || bytecode.isa_version != 1 {
+        if bytecode.format_version != 1 || !matches!(bytecode.isa_version, 1 | 2) {
             return Err(VmError("unsupported bytecode version".into()));
         }
         if bytecode.entry >= bytecode.functions.len() {
             return Err(VmError("invalid entry function".into()));
         }
-        let mut stack: Vec<Value> = Vec::new();
-        let main_locals = vec![Value::Null; bytecode.functions[bytecode.entry].locals];
-        let mut frames = vec![Frame {
-            function: bytecode.entry,
-            ip: 0,
-            locals: main_locals,
-        }];
-        let mut steps = 0usize;
-        loop {
-            steps += 1;
-            if steps > self.max_instructions {
-                return Err(VmError("instruction budget exhausted".into()));
+        let entry = &bytecode.functions[bytecode.entry];
+        Ok(Self {
+            bytecode,
+            stack: Vec::new(),
+            frames: vec![Frame {
+                function: bytecode.entry,
+                ip: 0,
+                locals: vec![Value::Null; entry.locals],
+            }],
+            instructions: 0,
+            stopped: false,
+        })
+    }
+
+    pub fn snapshot(&self) -> Snapshot<'_> {
+        let frame = self.frames.last();
+        let function = frame.map(|frame| &self.bytecode.functions[frame.function]);
+        let pc = frame.map_or(0, |frame| frame.ip);
+        Snapshot {
+            function: function.map_or("", |function| function.name.as_str()),
+            pc,
+            instruction: if self.stopped {
+                None
+            } else {
+                function.and_then(|function| function.code.get(pc))
+            },
+            instructions: self.instructions,
+            stack: &self.stack,
+            locals: frame.map_or(&[], |frame| frame.locals.as_slice()),
+            call_depth: self.frames.len(),
+        }
+    }
+
+    /// Estimate bytes in live string and collection payloads in the operand stack
+    /// and all frames. Shared collections count once. Spare capacity, allocator
+    /// overhead, bytecode, and host output are outside this estimate.
+    pub fn heap_bytes(&self) -> usize {
+        let mut seen = BTreeSet::new();
+        self.stack
+            .iter()
+            .chain(self.frames.iter().flat_map(|frame| &frame.locals))
+            .fold(0usize, |total, value| {
+                total.saturating_add(heap_bytes(value, &mut seen))
+            })
+    }
+
+    /// Execute one instruction, yielding the result when the program halts.
+    pub fn step(&mut self, vm: &mut Vm) -> Result<Option<Value>, VmError> {
+        if self.stopped {
+            return Err(VmError("execution has stopped".into()));
+        }
+        let result = self.step_instruction(vm);
+        self.stopped = !matches!(result, Ok(None));
+        result
+    }
+
+    fn step_instruction(&mut self, vm: &mut Vm) -> Result<Option<Value>, VmError> {
+        if self.instructions >= vm.max_instructions {
+            return Err(VmError("instruction budget exhausted".into()));
+        }
+        self.instructions += 1;
+        let bytecode = self.bytecode;
+        let frames = &mut self.frames;
+        let stack = &mut self.stack;
+        let frame_idx = frames.len() - 1;
+        let function_idx = frames[frame_idx].function;
+        let ip = frames[frame_idx].ip;
+        let function = bytecode
+            .functions
+            .get(function_idx)
+            .ok_or_else(|| VmError("invalid function index".into()))?;
+        let instruction = function
+            .code
+            .get(ip)
+            .cloned()
+            .ok_or_else(|| VmError("instruction pointer out of bounds".into()))?;
+        if bytecode.isa_version == 1 && instruction.requires_isa_2() {
+            return Err(VmError("instruction requires ISA 2".into()));
+        }
+        frames[frame_idx].ip += 1;
+        match instruction.clone() {
+            Instruction::Const(value) => push_checked(stack, value)?,
+            Instruction::Load(slot) => stack.push(
+                frames[frame_idx]
+                    .locals
+                    .get(slot)
+                    .cloned()
+                    .ok_or_else(|| VmError("local slot out of bounds".into()))?,
+            ),
+            Instruction::Store(slot) => {
+                let v = stack
+                    .pop()
+                    .ok_or_else(|| VmError("stack underflow".into()))?;
+                if slot >= frames[frame_idx].locals.len() {
+                    return Err(VmError("local slot out of bounds".into()));
+                }
+                frames[frame_idx].locals[slot] = v;
             }
-            let frame_idx = frames.len() - 1;
-            let function_idx = frames[frame_idx].function;
-            let ip = frames[frame_idx].ip;
-            let function = bytecode
-                .functions
-                .get(function_idx)
-                .ok_or_else(|| VmError("invalid function index".into()))?;
-            let instruction = function
-                .code
-                .get(ip)
-                .cloned()
-                .ok_or_else(|| VmError("instruction pointer out of bounds".into()))?;
-            frames[frame_idx].ip += 1;
-            match instruction.clone() {
-                Instruction::Const(v) => stack.push(v),
-                Instruction::Load(slot) => stack.push(
-                    frames[frame_idx]
-                        .locals
-                        .get(slot)
-                        .cloned()
-                        .ok_or_else(|| VmError("local slot out of bounds".into()))?,
-                ),
-                Instruction::Store(slot) => {
-                    let v = stack
-                        .pop()
-                        .ok_or_else(|| VmError("stack underflow".into()))?;
-                    if slot >= frames[frame_idx].locals.len() {
-                        return Err(VmError("local slot out of bounds".into()));
-                    }
-                    frames[frame_idx].locals[slot] = v;
-                }
-                Instruction::Pop => {
-                    stack
-                        .pop()
-                        .ok_or_else(|| VmError("stack underflow".into()))?;
-                }
-                Instruction::Add | Instruction::Sub | Instruction::Mul | Instruction::Div => {
-                    let b = pop_number(&mut stack)?;
-                    let a = pop_number(&mut stack)?;
-                    let value = match instruction {
-                        Instruction::Add => a.checked_add(b),
-                        Instruction::Sub => a.checked_sub(b),
-                        Instruction::Mul => a.checked_mul(b),
-                        Instruction::Div => {
-                            if b == 0 {
-                                return Err(VmError("division by zero".into()));
-                            } else {
-                                a.checked_div(b)
-                            }
+            Instruction::Pop => {
+                stack
+                    .pop()
+                    .ok_or_else(|| VmError("stack underflow".into()))?;
+            }
+            Instruction::Add | Instruction::Sub | Instruction::Mul | Instruction::Div => {
+                let b = pop_number(stack)?;
+                let a = pop_number(stack)?;
+                let value = match instruction {
+                    Instruction::Add => a.checked_add(b),
+                    Instruction::Sub => a.checked_sub(b),
+                    Instruction::Mul => a.checked_mul(b),
+                    Instruction::Div => {
+                        if b == 0 {
+                            return Err(VmError("division by zero".into()));
+                        } else {
+                            a.checked_div(b)
                         }
-                        _ => None,
-                    };
-                    stack.push(Value::Number(
-                        value.ok_or_else(|| VmError("integer overflow".into()))?,
-                    ));
+                    }
+                    _ => None,
+                };
+                stack.push(Value::Number(
+                    value.ok_or_else(|| VmError("integer overflow".into()))?,
+                ));
+            }
+            Instruction::Eq => {
+                let b = stack
+                    .pop()
+                    .ok_or_else(|| VmError("stack underflow".into()))?;
+                let a = stack
+                    .pop()
+                    .ok_or_else(|| VmError("stack underflow".into()))?;
+                stack.push(Value::Bool(a == b));
+            }
+            Instruction::Ne => {
+                let b = stack
+                    .pop()
+                    .ok_or_else(|| VmError("stack underflow".into()))?;
+                let a = stack
+                    .pop()
+                    .ok_or_else(|| VmError("stack underflow".into()))?;
+                stack.push(Value::Bool(a != b));
+            }
+            Instruction::Lt | Instruction::Le | Instruction::Gt | Instruction::Ge => {
+                let b = pop_number(stack)?;
+                let a = pop_number(stack)?;
+                let value = match instruction {
+                    Instruction::Lt => a < b,
+                    Instruction::Le => a <= b,
+                    Instruction::Gt => a > b,
+                    Instruction::Ge => a >= b,
+                    _ => false,
+                };
+                stack.push(Value::Bool(value));
+            }
+            Instruction::Not => {
+                let v = stack
+                    .pop()
+                    .ok_or_else(|| VmError("stack underflow".into()))?;
+                stack.push(Value::Bool(!v.is_truthy()));
+            }
+            Instruction::Neg => {
+                let v = pop_number(stack)?;
+                stack.push(Value::Number(
+                    v.checked_neg()
+                        .ok_or_else(|| VmError("integer overflow".into()))?,
+                ));
+            }
+            Instruction::Jump(target) => {
+                if target >= function.code.len() {
+                    return Err(VmError("jump target out of bounds".into()));
                 }
-                Instruction::Eq => {
-                    let b = stack
-                        .pop()
-                        .ok_or_else(|| VmError("stack underflow".into()))?;
-                    let a = stack
-                        .pop()
-                        .ok_or_else(|| VmError("stack underflow".into()))?;
-                    stack.push(Value::Bool(a == b));
-                }
-                Instruction::Ne => {
-                    let b = stack
-                        .pop()
-                        .ok_or_else(|| VmError("stack underflow".into()))?;
-                    let a = stack
-                        .pop()
-                        .ok_or_else(|| VmError("stack underflow".into()))?;
-                    stack.push(Value::Bool(a != b));
-                }
-                Instruction::Lt | Instruction::Le | Instruction::Gt | Instruction::Ge => {
-                    let b = pop_number(&mut stack)?;
-                    let a = pop_number(&mut stack)?;
-                    let value = match instruction {
-                        Instruction::Lt => a < b,
-                        Instruction::Le => a <= b,
-                        Instruction::Gt => a > b,
-                        Instruction::Ge => a >= b,
-                        _ => false,
-                    };
-                    stack.push(Value::Bool(value));
-                }
-                Instruction::Not => {
-                    let v = stack
-                        .pop()
-                        .ok_or_else(|| VmError("stack underflow".into()))?;
-                    stack.push(Value::Bool(!v.is_truthy()));
-                }
-                Instruction::Neg => {
-                    let v = pop_number(&mut stack)?;
-                    stack.push(Value::Number(
-                        v.checked_neg()
-                            .ok_or_else(|| VmError("integer overflow".into()))?,
-                    ));
-                }
-                Instruction::Jump(target) => {
+                frames[frame_idx].ip = target;
+            }
+            Instruction::JumpIfFalse(target) => {
+                let v = stack
+                    .pop()
+                    .ok_or_else(|| VmError("stack underflow".into()))?;
+                if !v.is_truthy() {
                     if target >= function.code.len() {
                         return Err(VmError("jump target out of bounds".into()));
                     }
                     frames[frame_idx].ip = target;
                 }
-                Instruction::JumpIfFalse(target) => {
-                    let v = stack
-                        .pop()
-                        .ok_or_else(|| VmError("stack underflow".into()))?;
-                    if !v.is_truthy() {
-                        if target >= function.code.len() {
-                            return Err(VmError("jump target out of bounds".into()));
-                        }
-                        frames[frame_idx].ip = target;
-                    }
+            }
+            Instruction::Call(name, argc) => {
+                let target = bytecode
+                    .functions
+                    .iter()
+                    .position(|f| f.name == name)
+                    .ok_or_else(|| VmError(format!("unknown function `{}`", name)))?;
+                if frames.len() >= vm.max_call_depth {
+                    return Err(VmError("maximum call depth exceeded".into()));
                 }
-                Instruction::Call(name, argc) => {
-                    let target = bytecode
-                        .functions
-                        .iter()
-                        .position(|f| f.name == name)
-                        .ok_or_else(|| VmError(format!("unknown function `{}`", name)))?;
-                    if frames.len() >= self.max_call_depth {
-                        return Err(VmError("maximum call depth exceeded".into()));
-                    }
-                    if argc > stack.len() {
-                        return Err(VmError("stack underflow on call".into()));
-                    }
-                    let args = stack.split_off(stack.len() - argc);
-                    let f = &bytecode.functions[target];
-                    if args.len() != f.params.len() {
-                        return Err(VmError(format!(
-                            "function `{}` expects {} arguments, got {}",
-                            name,
-                            f.params.len(),
-                            args.len()
-                        )));
-                    }
-                    let mut locals = vec![Value::Null; f.locals.max(f.params.len())];
-                    for (i, arg) in args.into_iter().enumerate() {
-                        locals[i] = arg;
-                    }
-                    frames.push(Frame {
-                        function: target,
-                        ip: 0,
-                        locals,
-                    });
+                if argc > stack.len() {
+                    return Err(VmError("stack underflow on call".into()));
                 }
-                Instruction::Print(argc) => {
-                    let args = take_args(&mut stack, argc)?;
-                    let text = args
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    self.output.push(text);
-                    stack.push(Value::Null);
+                let args = stack.split_off(stack.len() - argc);
+                let f = &bytecode.functions[target];
+                if args.len() != f.params.len() {
+                    return Err(VmError(format!(
+                        "function `{}` expects {} arguments, got {}",
+                        name,
+                        f.params.len(),
+                        args.len()
+                    )));
                 }
-                Instruction::Emit(argc) => {
-                    let args = take_args(&mut stack, argc)?;
-                    let text = args
-                        .iter()
-                        .map(ToString::to_string)
-                        .collect::<Vec<_>>()
-                        .join(" ");
-                    self.events.push(text.clone());
-                    stack.push(Value::Null);
+                let mut locals = vec![Value::Null; f.locals.max(f.params.len())];
+                for (i, arg) in args.into_iter().enumerate() {
+                    locals[i] = arg;
                 }
-                Instruction::Render(kind, argc) => {
-                    let args = take_args(&mut stack, argc)?;
-                    let encoded = args.iter().map(value_to_json).collect::<Vec<_>>().join(",");
-                    self.events.push(format!(
-                        "{{\"type\":\"render.{}\",\"args\":[{}]}}",
-                        escape_json(&kind),
-                        encoded
-                    ));
-                    stack.push(Value::Null);
+                frames.push(Frame {
+                    function: target,
+                    ip: 0,
+                    locals,
+                });
+            }
+            Instruction::Print(argc) => {
+                let args = take_args(stack, argc)?;
+                let text = args
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                vm.output.push(text);
+                stack.push(Value::Null);
+            }
+            Instruction::Emit(argc) => {
+                let args = take_args(stack, argc)?;
+                let text = args
+                    .iter()
+                    .map(ToString::to_string)
+                    .collect::<Vec<_>>()
+                    .join(" ");
+                vm.events.push(text);
+                stack.push(Value::Null);
+            }
+            Instruction::Render(kind, argc) => {
+                let args = take_args(stack, argc)?;
+                let encoded = args.iter().map(value_to_json).collect::<Vec<_>>().join(",");
+                vm.events.push(format!(
+                    "{{\"type\":\"render.{}\",\"args\":[{}]}}",
+                    escape_json(&kind),
+                    encoded
+                ));
+                stack.push(Value::Null);
+            }
+            Instruction::Array(count) => {
+                let values = take_args(stack, count)?;
+                push_checked(stack, Value::Array(Arc::new(values)))?;
+            }
+            Instruction::Object(keys) => {
+                let values = take_args(stack, keys.len())?;
+                push_checked(
+                    stack,
+                    Value::Object(Arc::new(keys.into_iter().zip(values).collect())),
+                )?;
+            }
+            Instruction::Index => {
+                let args = take_args(stack, 2)?;
+                stack.push(index_value(&args[0], &args[1])?);
+            }
+            Instruction::Builtin(function) => {
+                let args = take_args(stack, function.arguments().len())?;
+                push_checked(stack, function.run(args, self.instructions)?)?;
+            }
+            Instruction::CheckType(expected) => {
+                let value = stack
+                    .last()
+                    .ok_or_else(|| VmError("stack underflow".into()))?;
+                if value.kind() != expected {
+                    return Err(VmError(format!(
+                        "expected {expected}, got {}",
+                        value.kind()
+                    )));
                 }
-                Instruction::Return => {
-                    let value = stack.pop().unwrap_or(Value::Null);
-                    frames.pop();
-                    if frames.is_empty() {
-                        return Ok(value);
-                    }
-                    stack.push(value);
+            }
+            Instruction::Return => {
+                let value = stack.pop().unwrap_or(Value::Null);
+                frames.pop();
+                if frames.is_empty() {
+                    return Ok(Some(value));
                 }
-                Instruction::Halt => return Ok(stack.pop().unwrap_or(Value::Null)),
+                stack.push(value);
+            }
+            Instruction::Halt => {
+                frames.clear();
+                return Ok(Some(stack.pop().unwrap_or(Value::Null)));
             }
         }
+        Ok(None)
+    }
+}
+
+const MAX_VALUE_DEPTH: usize = 128;
+const MAX_VALUE_ITEMS: usize = 65_536;
+const MAX_VALUE_TEXT_BYTES: usize = 16 * 1024 * 1024;
+
+fn push_checked(stack: &mut Vec<Value>, value: Value) -> Result<(), VmError> {
+    let mut items = MAX_VALUE_ITEMS;
+    let mut bytes = MAX_VALUE_TEXT_BYTES;
+    if !fits_value_budget(&value, 0, &mut items, &mut bytes) {
+        return Err(VmError("collection exceeds value budget".into()));
+    }
+    stack.push(value);
+    Ok(())
+}
+
+fn fits_value_budget(value: &Value, depth: usize, items: &mut usize, bytes: &mut usize) -> bool {
+    if depth > MAX_VALUE_DEPTH || !consume_budget(items, 1) {
+        return false;
+    }
+    match value {
+        Value::String(text) => consume_budget(bytes, text.len()),
+        Value::Array(values) => values
+            .iter()
+            .all(|value| fits_value_budget(value, depth + 1, items, bytes)),
+        Value::Object(fields) => fields.iter().all(|(key, value)| {
+            consume_budget(bytes, key.len()) && fits_value_budget(value, depth + 1, items, bytes)
+        }),
+        Value::Null | Value::Bool(_) | Value::Number(_) => true,
+    }
+}
+
+fn consume_budget(remaining: &mut usize, amount: usize) -> bool {
+    if let Some(balance) = remaining.checked_sub(amount) {
+        *remaining = balance;
+        true
+    } else {
+        false
+    }
+}
+
+fn heap_bytes(value: &Value, seen: &mut BTreeSet<usize>) -> usize {
+    match value {
+        Value::String(text) => text.len(),
+        Value::Array(values) if seen.insert(Arc::as_ptr(values) as usize) => values
+            .iter()
+            .fold(core::mem::size_of_val(values.as_slice()), |bytes, value| {
+                bytes.saturating_add(heap_bytes(value, seen))
+            }),
+        Value::Object(fields) if seen.insert(Arc::as_ptr(fields) as usize) => {
+            fields.iter().fold(0usize, |bytes, (key, value)| {
+                bytes
+                    .saturating_add(core::mem::size_of::<(String, Value)>())
+                    .saturating_add(key.len())
+                    .saturating_add(heap_bytes(value, seen))
+            })
+        }
+        _ => 0,
+    }
+}
+
+fn index_value(value: &Value, index: &Value) -> Result<Value, VmError> {
+    match (value, index) {
+        (Value::Array(array), Value::Number(index)) => usize::try_from(*index)
+            .ok()
+            .and_then(|index| array.get(index).cloned())
+            .ok_or_else(|| VmError(format!("array index {index} out of bounds"))),
+        (Value::Object(object), Value::String(key)) => {
+            Ok(object.get(key).cloned().unwrap_or(Value::Null))
+        }
+        (Value::Array(_), _) => Err(VmError("array index must be a number".into())),
+        (Value::Object(_), _) => Err(VmError("object key must be a string".into())),
+        _ => Err(VmError(format!("cannot index {}", value.kind()))),
     }
 }
 
@@ -387,242 +659,96 @@ fn take_args(stack: &mut Vec<Value>, count: usize) -> Result<Vec<Value>, VmError
     Ok(stack.split_off(stack.len() - count))
 }
 
-// A compact, deterministic binary format for qian compile/disasm.
-impl Bytecode {
-    pub fn encode<W: Write>(&self, mut w: W) -> io::Result<()> {
-        w.write_all(&self.magic)?;
-        w.write_all(&[self.format_version, self.isa_version])?;
-        write_u32(&mut w, self.entry as u32)?;
-        write_u32(&mut w, self.functions.len() as u32)?;
-        for f in &self.functions {
-            write_str(&mut w, &f.name)?;
-            write_u32(&mut w, f.params.len() as u32)?;
-            for p in &f.params {
-                write_str(&mut w, p)?;
+pub fn escape_json(value: &str) -> String {
+    use core::fmt::Write;
+    let mut escaped = String::new();
+    for character in value.chars() {
+        match character {
+            '"' => escaped.push_str("\\\""),
+            '\\' => escaped.push_str("\\\\"),
+            '\n' => escaped.push_str("\\n"),
+            '\r' => escaped.push_str("\\r"),
+            '\t' => escaped.push_str("\\t"),
+            character if character <= '\u{1f}' => {
+                write!(escaped, "\\u{:04x}", u32::from(character)).unwrap();
             }
-            write_u32(&mut w, f.locals as u32)?;
-            write_u32(&mut w, f.code.len() as u32)?;
-            for ins in &f.code {
-                encode_instruction(&mut w, ins)?;
-            }
-        }
-        Ok(())
-    }
-    pub fn decode<R: Read>(mut r: R) -> io::Result<Self> {
-        let mut magic = [0u8; 4];
-        r.read_exact(&mut magic)?;
-        let format_version = read_u8(&mut r)?;
-        let isa_version = read_u8(&mut r)?;
-        let entry = read_u32(&mut r)? as usize;
-        let count = read_count(&mut r, "function count")?;
-        let mut functions = Vec::with_capacity(count);
-        for _ in 0..count {
-            let name = read_str(&mut r)?;
-            let pc = read_count(&mut r, "parameter count")?;
-            let mut params = Vec::with_capacity(pc);
-            for _ in 0..pc {
-                params.push(read_str(&mut r)?);
-            }
-            let locals = read_count(&mut r, "local count")?;
-            let ic = read_count(&mut r, "instruction count")?;
-            let mut code = Vec::with_capacity(ic);
-            for _ in 0..ic {
-                code.push(decode_instruction(&mut r)?);
-            }
-            functions.push(Function {
-                name,
-                params,
-                locals,
-                code,
-            });
-        }
-        Ok(Self {
-            magic,
-            format_version,
-            isa_version,
-            functions,
-            entry,
-        })
-    }
-}
-fn write_u32<W: Write>(w: &mut W, n: u32) -> io::Result<()> {
-    w.write_all(&n.to_le_bytes())
-}
-fn read_u32<R: Read>(r: &mut R) -> io::Result<u32> {
-    let mut b = [0; 4];
-    r.read_exact(&mut b)?;
-    Ok(u32::from_le_bytes(b))
-}
-fn read_u8<R: Read>(r: &mut R) -> io::Result<u8> {
-    let mut b = [0];
-    r.read_exact(&mut b)?;
-    Ok(b[0])
-}
-fn read_count<R: Read>(r: &mut R, label: &str) -> io::Result<usize> {
-    let count = read_u32(r)? as usize;
-    if count > MAX_DECODE_ITEMS {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            format!("{} exceeds decoder limit", label),
-        ));
-    }
-    Ok(count)
-}
-fn write_str<W: Write>(w: &mut W, s: &str) -> io::Result<()> {
-    write_u32(w, s.len() as u32)?;
-    w.write_all(s.as_bytes())
-}
-fn read_str<R: Read>(r: &mut R) -> io::Result<String> {
-    let n = read_u32(r)? as usize;
-    if n > MAX_DECODE_STRING_BYTES {
-        return Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "string exceeds decoder limit",
-        ));
-    }
-    let mut b = vec![0; n];
-    r.read_exact(&mut b)?;
-    String::from_utf8(b).map_err(|e| io::Error::new(io::ErrorKind::InvalidData, e))
-}
-fn encode_instruction<W: Write>(w: &mut W, i: &Instruction) -> io::Result<()> {
-    let tag = match i {
-        Instruction::Const(_) => 0,
-        Instruction::Load(_) => 1,
-        Instruction::Store(_) => 2,
-        Instruction::Pop => 3,
-        Instruction::Add => 4,
-        Instruction::Sub => 5,
-        Instruction::Mul => 6,
-        Instruction::Div => 7,
-        Instruction::Eq => 8,
-        Instruction::Ne => 9,
-        Instruction::Lt => 10,
-        Instruction::Le => 11,
-        Instruction::Gt => 12,
-        Instruction::Ge => 13,
-        Instruction::Not => 14,
-        Instruction::Neg => 15,
-        Instruction::Jump(_) => 16,
-        Instruction::JumpIfFalse(_) => 17,
-        Instruction::Call(_, _) => 18,
-        Instruction::Print(_) => 19,
-        Instruction::Emit(_) => 20,
-        Instruction::Render(_, _) => 23,
-        Instruction::Return => 21,
-        Instruction::Halt => 22,
-    };
-    w.write_all(&[tag])?;
-    match i {
-        Instruction::Const(v) => encode_value(w, v),
-        Instruction::Load(n)
-        | Instruction::Store(n)
-        | Instruction::Jump(n)
-        | Instruction::JumpIfFalse(n)
-        | Instruction::Print(n)
-        | Instruction::Emit(n) => write_u32(w, *n as u32),
-        Instruction::Call(name, n) | Instruction::Render(name, n) => {
-            write_str(w, name)?;
-            write_u32(w, *n as u32)
-        }
-        _ => Ok(()),
-    }
-}
-fn decode_instruction<R: Read>(r: &mut R) -> io::Result<Instruction> {
-    let t = read_u8(r)?;
-    let operand = |r: &mut R| read_u32(r).map(|v| v as usize);
-    match t {
-        0 => Ok(Instruction::Const(decode_value(r)?)),
-        1 => Ok(Instruction::Load(operand(r)?)),
-        2 => Ok(Instruction::Store(operand(r)?)),
-        3 => Ok(Instruction::Pop),
-        4 => Ok(Instruction::Add),
-        5 => Ok(Instruction::Sub),
-        6 => Ok(Instruction::Mul),
-        7 => Ok(Instruction::Div),
-        8 => Ok(Instruction::Eq),
-        9 => Ok(Instruction::Ne),
-        10 => Ok(Instruction::Lt),
-        11 => Ok(Instruction::Le),
-        12 => Ok(Instruction::Gt),
-        13 => Ok(Instruction::Ge),
-        14 => Ok(Instruction::Not),
-        15 => Ok(Instruction::Neg),
-        16 => Ok(Instruction::Jump(operand(r)?)),
-        17 => Ok(Instruction::JumpIfFalse(operand(r)?)),
-        18 => {
-            let name = read_str(r)?;
-            let argc = operand(r)?;
-            Ok(Instruction::Call(name, argc))
-        }
-        19 => Ok(Instruction::Print(operand(r)?)),
-        20 => Ok(Instruction::Emit(operand(r)?)),
-        21 => Ok(Instruction::Return),
-        22 => Ok(Instruction::Halt),
-        23 => {
-            let name = read_str(r)?;
-            let argc = operand(r)?;
-            Ok(Instruction::Render(name, argc))
-        }
-        _ => Err(io::Error::new(
-            io::ErrorKind::InvalidData,
-            "unknown instruction",
-        )),
-    }
-}
-fn encode_value<W: Write>(w: &mut W, v: &Value) -> io::Result<()> {
-    match v {
-        Value::Null => w.write_all(&[0]),
-        Value::Bool(b) => w.write_all(&[1, *b as u8]),
-        Value::Number(n) => {
-            w.write_all(&[2])?;
-            w.write_all(&n.to_le_bytes())
-        }
-        Value::String(s) => {
-            w.write_all(&[3])?;
-            write_str(w, s)
+            character => escaped.push(character),
         }
     }
-}
-fn decode_value<R: Read>(r: &mut R) -> io::Result<Value> {
-    match read_u8(r)? {
-        0 => Ok(Value::Null),
-        1 => Ok(Value::Bool(read_u8(r)? != 0)),
-        2 => {
-            let mut b = [0; 8];
-            r.read_exact(&mut b)?;
-            Ok(Value::Number(i64::from_le_bytes(b)))
-        }
-        3 => Ok(Value::String(read_str(r)?)),
-        _ => Err(io::Error::new(io::ErrorKind::InvalidData, "unknown value")),
-    }
+    escaped
 }
 
-fn escape_json(value: &str) -> String {
-    value
-        .chars()
-        .flat_map(|ch| match ch {
-            '"' => "\\\"".chars().collect::<Vec<_>>(),
-            '\\' => "\\\\".chars().collect(),
-            '\n' => "\\n".chars().collect(),
-            '\r' => "\\r".chars().collect(),
-            '\t' => "\\t".chars().collect(),
-            c => vec![c],
-        })
-        .collect()
-}
-
-fn value_to_json(value: &Value) -> String {
+pub fn value_to_json(value: &Value) -> String {
     match value {
         Value::Null => "null".into(),
         Value::Bool(v) => v.to_string(),
         Value::Number(v) => v.to_string(),
         Value::String(v) => format!("\"{}\"", escape_json(v)),
+        Value::Array(v) => {
+            let values = v.iter().map(value_to_json).collect::<Vec<_>>().join(",");
+            format!("[{values}]")
+        }
+        Value::Object(v) => {
+            let entries = v
+                .iter()
+                .map(|(key, value)| format!("\"{}\":{}", escape_json(key), value_to_json(value)))
+                .collect::<Vec<_>>()
+                .join(",");
+            format!("{{{entries}}}")
+        }
     }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+    #[cfg(feature = "std")]
+    use std::io;
+
+    #[test]
+    fn heap_estimate_counts_shared_collections_once() {
+        let array = Value::Array(Arc::new(vec![Value::String("abc".into())]));
+        let bytecode = Bytecode::new(vec![Function {
+            name: "main".into(),
+            params: Vec::new(),
+            locals: 1,
+            code: vec![
+                Instruction::Const(array),
+                Instruction::Store(0),
+                Instruction::Load(0),
+                Instruction::Halt,
+            ],
+        }]);
+        let mut vm = Vm::default();
+        let mut execution = Execution::start(&bytecode).unwrap();
+        assert_eq!(execution.heap_bytes(), 0);
+        for _ in 0..3 {
+            execution.step(&mut vm).unwrap();
+            assert_eq!(execution.heap_bytes(), core::mem::size_of::<Value>() + 3);
+        }
+    }
+
+    #[test]
+    fn resource_budget_rejects_deep_constants_and_expanded_collections() {
+        let mut deep = Value::Null;
+        for _ in 0..=MAX_VALUE_DEPTH {
+            deep = Value::Array(Arc::new(vec![deep]));
+        }
+        let mut wide = Value::Null;
+        for _ in 0..16 {
+            wide = Value::Array(Arc::new(vec![wide.clone(), wide]));
+        }
+        let mut vm = Vm::default();
+        for value in [deep, wide] {
+            let bytecode = Bytecode::new(vec![Function {
+                name: "main".into(),
+                params: Vec::new(),
+                locals: 0,
+                code: vec![Instruction::Const(value), Instruction::Halt],
+            }]);
+            assert!(vm.run(&bytecode).unwrap_err().is_resource_limit());
+        }
+    }
 
     #[test]
     fn arithmetic_and_encode() {
@@ -639,9 +765,12 @@ mod tests {
         }]);
         let mut vm = Vm::default();
         assert_eq!(vm.run(&bc).unwrap(), Value::Number(5));
-        let mut b = Vec::new();
-        bc.encode(&mut b).unwrap();
-        assert_eq!(Bytecode::decode(&b[..]).unwrap(), bc);
+        #[cfg(feature = "std")]
+        {
+            let mut b = Vec::new();
+            bc.encode(&mut b).unwrap();
+            assert_eq!(Bytecode::decode(&b[..]).unwrap(), bc);
+        }
     }
 
     #[test]
@@ -731,6 +860,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "std")]
     fn decode_rejects_unknown_instruction_tags() {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(b"QBC0");
@@ -748,6 +878,7 @@ mod tests {
     }
 
     #[test]
+    #[cfg(feature = "std")]
     fn decode_rejects_unreasonably_large_tables() {
         let mut bytes = Vec::new();
         bytes.extend_from_slice(b"QBC0");

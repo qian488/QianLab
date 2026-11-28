@@ -6,3 +6,7 @@ edition.workspace = true
 [lib]
 name = "qian_vm"
 
+[features]
+default = ["std"]
+std = []
+

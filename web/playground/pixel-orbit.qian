@@ -1,0 +1,35 @@
+// The blue beacon sits in the middle; the gold pixel follows a square orbit.
+clear(0, 0, 0, 1);
+cube(0, 0, 0, 1);
+color(1, 0, 1, 1, 1);
+cube(-2, 2, 0, 1);
+color(2, 1, 1, 0, 1);
+cube(2, -2, 0, 1);
+color(3, 1, 0, 1, 1);
+
+fn draw_frame(x, y, angle) {
+  move(2, x, y, 0);
+  move(3, -x, -y, 0);
+  rotate(1, 0, angle, 0);
+  present();
+}
+
+// Counterpart pixels stay opposite each other at every step.
+let tick = 0;
+while tick < 16 {
+  if tick < 4 {
+    draw_frame(tick - 2, 2, tick);
+  } else {
+    if tick < 8 {
+      draw_frame(2, 6 - tick, tick);
+    } else {
+      if tick < 12 {
+        draw_frame(10 - tick, -2, tick);
+      } else {
+        draw_frame(-2, tick - 14, tick);
+      }
+    }
+  }
+  tick = tick + 1;
+}
+print("orbit complete");

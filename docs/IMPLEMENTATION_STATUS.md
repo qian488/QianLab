@@ -1,24 +1,10 @@
-# 实现状态
+# 实现与验证状态
 
-本文件记录从规划进入实现后的可验证状态。每个阶段以命令和产物为准。
-
-| 阶段 | 状态 | 当前验证 |
+| 范围 | 实现 | Windows 本地验证 |
 | --- | --- | --- |
-| M0 规范与基线 | complete | 文档、workspace 和目录已建立 |
-| M1 VM 核心 | complete | 字节码、栈机、资源预算和编码解码已实现 |
-| M2 编译器与 CLI | complete* | lexer、parser、编译器、CLI 和示例已实现 |
-| M3 WebGL 与观测 | complete | 原生 WebGL、事件协议和状态面板已实现 |
-| M4 集成演示 | complete* | CLI Render API 与 Playground 协议已对齐 |
-| M5 QEMU 实验 | scaffolded | QEMU 脚手架已实现，需 Rust/QEMU 环境执行 Build/Smoke |
+| 编译器与 CLI | 数组、对象、可选类型标注、标准库、源位置诊断 | 工作区测试、Clippy、格式检查和原有示例 |
+| 虚拟机与调试 | ISA 1 兼容、ISA 2 集合指令、执行预算、单步、断点、栈和局部变量快照 | 指令与资源边界测试、调试会话端到端测试、no_std 构建与测试 |
+| Web Playground | 真实 CLI 会话、NDJSON 回放、多个方块及像素动画 | 8 项协议测试和 6 项 Chromium 测试，含 WebGL 画布截图回归 |
+| QEMU 裸机 | BIOS 启动、串口、定时器及键盘中断、VGA、异常处理、同源 VM | Debug 和 Release 各五次冷启动，串口、按键、截图像素和异常均通过 |
 
-* 当前机器未安装 `cargo`/`rustc`，Rust 编译和测试尚未在本机执行。完成条件是命令在干净目录执行成功，并将输出和限制补入发布手册。
-
-
-## QEMU verification update
-
-QEMU validation is now wired into CI. The `qemu-check` job installs the Linux
-QEMU package, builds `os/target/os.img`, and executes five cold-start serial
-smoke checks. The local environment used for this implementation lacked a
-stable Rust installation and QEMU, so the local Build and Smoke actions remain
-pending. CI is the required execution environment for this milestone until
-those tools are restored locally.
+浏览器自动化覆盖 Chromium 的软件 WebGL。跨平台 CI 和发布入口见 [测试计划](09-test-plan.md) 和 [发布手册](10-release-runbook.md)。QEMU 操作与本地日志位置见 [裸机实验说明](../os/README.md)。

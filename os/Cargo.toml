@@ -4,12 +4,15 @@ version = "0.1.0"
 edition = "2021"
 publish = false
 
+[build-dependencies]
+qian-frontend = { path = "../crates/qian-frontend" }
+
 [dependencies]
-bootloader = "=0.9.29"
-x86_64 = "=0.14.13"
+qian-vm = { path = "../crates/qian-vm", default-features = false }
 
 [profile.dev]
 panic = "abort"
+opt-level = 1
 
 [profile.release]
 panic = "abort"

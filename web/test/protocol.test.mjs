@@ -1,6 +1,7 @@
 import assert from "node:assert/strict";
 import test from "node:test";
 
+import { parseEvents } from "../playground/events.js";
 import { normalizeRenderEvent } from "../renderer/index.js";
 
 test("normalizes qian run --json clear args", () => {
@@ -44,4 +45,29 @@ test("supports short event aliases and preserves named fields", () => {
 test("ignores unknown event types without changing them", () => {
   const event = { type: "vm.step", args: [4, 0, 0] };
   assert.strictEqual(normalizeRenderEvent(event), event);
+});
+
+test("normalizes movement for an existing cube", () => {
+  assert.deepEqual(
+    normalizeRenderEvent({ type: "render.move", args: [2, -2, 0, 1] }),
+    { type: "render.move", args: [2, -2, 0, 1], id: 2, position: [-2, 0, 1] },
+  );
+});
+
+test("parses CLI NDJSON, including a response with only one event", () => {
+  const first = { type: "render.present", args: [] };
+  const state = { type: "vm.state", status: "paused", instructions: 1 };
+  assert.deepEqual(parseEvents(`${JSON.stringify(first)}\r\n\r\n${JSON.stringify(state)}\r\n`), [first, state]);
+  assert.deepEqual(parseEvents(JSON.stringify(state)), [state]);
+});
+
+test("parses JSON arrays and event envelopes", () => {
+  const events = [{ type: "render.cube", position: [0, 0, 0] }];
+  assert.deepEqual(parseEvents(JSON.stringify(events)), events);
+  assert.deepEqual(parseEvents(JSON.stringify({ events })), events);
+});
+
+test("reports malformed input instead of replaying a partial scene", () => {
+  assert.throws(() => parseEvents('{"type":"render.present"}\nhello\n'), /第 2 条/);
+  assert.throws(() => parseEvents('[{"type":"render.present"}, null]'), /请输入事件数组/);
 });

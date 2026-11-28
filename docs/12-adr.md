@@ -14,7 +14,7 @@ M3 使用原生 WebGL 作为教学主路径。Three.js 可以作为对照或工�
 
 ## ADR-004 QEMU 与统一 ISA
 
-QEMU 内核和 Qian ISA 在第一版保持独立。它们通过概念映射和实验文档关联。合并执行环境需要新的性能、安全和启动协议评估。
+QEMU 内核通过 `no_std` 复用 Qian VM。宿主编译器在构建镜像时生成脚本字节码，裸机启动后通过同一 VM 解释执行。引导扇区由 NASM 构建，内核使用 stable Rust。 [冷启动实验记录](experiments/qemu-boot.md)
 
 ## ADR 模板
 

@@ -1,6 +1,13 @@
-// Qian Render API minimal example
-clear(0.025, 0.035, 0.07, 1);
-cube(0, 0, 0, 2.4);
-rotate(1, 0.2, 0.35, 0.05);
-color(1, 0.22, 0.72, 1.0, 1.0);
+// Run generates a drawing every time present() executes.
+clear(0, 0, 0, 1);
+cube(0, 0, 0, 2);
+color(1, 0, 1, 1, 1);
+present();
 
+let angle = 1;
+while angle < 9 {
+  rotate(1, 0, angle, 0);
+  present();
+  angle = angle + 1;
+}
+print("rotation complete");

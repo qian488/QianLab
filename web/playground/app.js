@@ -1,225 +1,277 @@
 import { createRenderer } from "../renderer/index.js";
+import { parseEvents } from "./events.js";
 
-const EXAMPLE_SOURCE = `// scene.qian · Render API 示例
-clear(0.025, 0.035, 0.07, 1);
-cube(0, 0, 0, 2.4);
-rotate(1, 0.2, 0.35, 0.05);
-color(1, 0.22, 0.72, 1.0, 1.0);`;
+const ui = Object.fromEntries([
+  "glCanvas", "sourceInput", "runButton", "pauseButton", "stepButton", "resetButton", "fileInput",
+  "exampleSelect", "clearLogButton", "eventLog", "runStatus", "statusDot", "sceneLabel", "eventProgress",
+  "errorBanner", "webglError", "frameValue", "drawValue", "instructionValue", "stackValue", "callValue",
+  "heapValue", "locationValue", "operationValue", "stackContents", "localsContents", "outputLog",
+].map((id) => [id, document.getElementById(id)]));
 
-const EXAMPLE_EVENTS = [
-  { type: "render.clear", frame: 0, color: [0.025, 0.035, 0.07, 1] },
-  { type: "render.cube", frame: 1, id: 1, position: [0, 0, 0], rotation: [0.2, 0.35, 0.05], color: [0.22, 0.72, 1, 1], size: 2.4, spin: [0, 0.65, 0] },
-  { type: "vm.step", frame: 1, instructions: 4, stackDepth: 0, heapBytes: 0 },
-];
-
-const ui = {
-  canvas: document.querySelector("#glCanvas"),
-  source: document.querySelector("#sourceInput"),
-  run: document.querySelector("#runButton"),
-  pause: document.querySelector("#pauseButton"),
-  reset: document.querySelector("#resetButton"),
-  file: document.querySelector("#fileInput"),
-  loadExample: document.querySelector("#loadExampleButton"),
-  clearLog: document.querySelector("#clearLogButton"),
-  log: document.querySelector("#eventLog"),
-  status: document.querySelector("#runStatus"),
-  dot: document.querySelector("#statusDot"),
-  sceneLabel: document.querySelector("#sceneLabel"),
-  progress: document.querySelector("#eventProgress"),
-  error: document.querySelector("#errorBanner"),
-  frame: document.querySelector("#frameValue"),
-  events: document.querySelector("#eventValue"),
-  draws: document.querySelector("#drawValue"),
-  instructions: document.querySelector("#instructionValue"),
-  stack: document.querySelector("#stackValue"),
-  heap: document.querySelector("#heapValue"),
-};
-
+const frameDelay = 140;
+const examples = new Map([
+  ["scene.qian", "旋转立方体"],
+  ["pixel-orbit.qian", "像素轨道"],
+]);
 let renderer;
-let events = EXAMPLE_EVENTS.slice();
-let cursor = events.length;
-let running = false;
-let frame = 1;
-let instructionCount = 4;
-let stackDepth = 0;
-let heapBytes = 0;
-let sourceName = "内置 scene.qian";
-let frameTimer = 0;
-let lastEventTime = 0;
+let session;
+let state;
+let recording = null;
+let frame = 0;
+let cursor = 0;
+let generation = 0;
+let timer;
+let playing = false;
+let busy = false;
+let finished = false;
 
-function setError(message = "") {
-  ui.error.textContent = message;
-  ui.error.hidden = !message;
+function showError(message = "") {
+  ui.errorBanner.textContent = message;
+  ui.errorBanner.hidden = !message;
 }
 
-function setRunning(next) {
-  running = next;
-  ui.status.textContent = running ? "运行中" : "已暂停";
-  ui.dot.classList.toggle("running", running);
+function showStatus(status) {
+  ui.runStatus.textContent = status;
+  ui.statusDot.classList.toggle("running", playing);
+  const invalidRecording = ui.sourceInput.dataset.mode === "events" && !recording;
+  ui.runButton.disabled = playing || busy || invalidRecording;
+  ui.pauseButton.disabled = !playing;
+  ui.stepButton.disabled = playing || busy || finished || invalidRecording;
+}
+
+function draw() {
+  renderer?.render();
+  ui.drawValue.textContent = String(renderer?.drawCalls ?? 0);
 }
 
 function updateMetrics() {
-  ui.progress.textContent = `${cursor} / ${events.length}`;
-  ui.frame.textContent = String(frame);
-  ui.events.textContent = String(cursor);
-  ui.draws.textContent = String(renderer?.drawCalls || 0);
-  ui.instructions.textContent = String(instructionCount);
-  ui.stack.textContent = String(stackDepth);
-  ui.heap.textContent = `${heapBytes} B`;
+  ui.eventProgress.textContent = recording ? `${cursor} / ${recording.length}` : String(cursor);
+  ui.frameValue.textContent = String(frame);
+  ui.instructionValue.textContent = state?.instructions ?? "—";
+  ui.stackValue.textContent = state?.stackDepth ?? "—";
+  ui.callValue.textContent = state?.callDepth ?? "—";
+  ui.heapValue.textContent = state?.heapBytes === undefined ? "—" : `${state.heapBytes} B`;
+  ui.locationValue.textContent = state?.function ? `${state.function}:${state.pc}` : "—";
+  ui.operationValue.textContent = state?.instruction ?? "—";
+  ui.stackContents.textContent = `操作数栈 ${JSON.stringify(state?.stack ?? [])}`;
+  ui.localsContents.textContent = `局部变量 ${JSON.stringify(state?.locals ?? [])}`;
 }
 
 function clearLog() {
-  ui.log.innerHTML = "<li class=\"empty\">等待事件…</li>";
+  const item = document.createElement("li");
+  item.className = "empty";
+  item.textContent = "等待事件…";
+  ui.eventLog.replaceChildren(item);
 }
 
 function appendLog(event) {
-  if (ui.log.querySelector(".empty")) ui.log.innerHTML = "";
+  ui.eventLog.querySelector(".empty")?.remove();
   const item = document.createElement("li");
   const type = document.createElement("span");
   const details = document.createElement("span");
   type.textContent = event.type;
-  details.textContent = `frame ${event.frame ?? frame}`;
+  details.textContent = `帧 ${event.frame ?? frame}`;
   item.append(type, details);
-  ui.log.prepend(item);
-  while (ui.log.children.length > 30) ui.log.lastElementChild.remove();
+  ui.eventLog.prepend(item);
+  while (ui.eventLog.children.length > 30) ui.eventLog.lastElementChild.remove();
 }
 
-function applyNextEvent() {
-  const event = events[cursor];
-  if (!event) return false;
-  renderer.applyEvent(event);
-  cursor += 1;
-  frame = Number(event.frame) || frame;
-  if (event.type === "vm.step") {
-    instructionCount += Number(event.instructions) || 0;
-    stackDepth = Number(event.stackDepth) || 0;
-    heapBytes = Number(event.heapBytes) || 0;
+function applyEvents(events) {
+  for (const event of events) {
+    if (event.type === "vm.state") {
+      state = event;
+      finished = event.status === "finished" || event.status === "error";
+      if (event.status === "error") showError(event.message);
+      continue;
+    }
+    if (event.type === "vm.step") {
+      state = { ...state, ...event, instructions: (state?.instructions ?? 0) + (event.instructions ?? 0) };
+    }
+    if (Number.isFinite(event.frame)) frame = event.frame;
+    if (event.type === "render.present") frame += 1;
+    if (event.type === "vm.output") {
+      const output = `${ui.outputLog.textContent}${event.text}\n`;
+      const retained = output.slice(-16000);
+      ui.outputLog.textContent = retained.length < output.length ? `…\n${retained}` : retained;
+    }
+    renderer?.applyEvent(event);
+    if (!recording) cursor += 1;
+    appendLog(event);
   }
-  appendLog(event);
   updateMetrics();
-  return true;
+  draw();
+}
+
+async function closeSession(id) {
+  if (id) {
+    await fetch(`/api/session/${id}`, { method: "DELETE", keepalive: true }).catch(() => {});
+  }
 }
 
 function resetScene() {
-  setRunning(false);
+  generation += 1;
+  clearTimeout(timer);
+  void closeSession(session);
+  session = undefined;
+  state = undefined;
+  playing = false;
+  busy = false;
+  finished = false;
   cursor = 0;
   frame = 0;
-  instructionCount = 0;
-  stackDepth = 0;
-  heapBytes = 0;
-  renderer.reset();
+  renderer?.reset();
+  ui.outputLog.textContent = "";
   clearLog();
+  showError();
+  showStatus("就绪");
   updateMetrics();
+  draw();
 }
 
-function previewScene() {
-  resetScene();
-  while (applyNextEvent()) { /* preview every event while paused */ }
-  setRunning(false);
-}
-
-function runScene() {
-  try {
-    events = parseEvents(ui.source.value, sourceName);
-  } catch (error) {
-    setRunning(false);
-    setError(error.message);
-    return;
+async function requestEvents(url, options) {
+  const response = await fetch(url, { method: "POST", ...options });
+  if (!response.ok) {
+    const diagnostic = await response.json().catch(() => ({}));
+    throw new Error(diagnostic.message ?? `Playground 请求失败（${response.status}）。`);
   }
-  setError("");
-  resetScene();
-  setRunning(true);
+  const id = response.headers.get("X-Qian-Session");
+  try {
+    return { id, events: parseEvents(await response.text()) };
+  } catch (error) {
+    void closeSession(id);
+    throw error;
+  }
 }
 
-function parseNumberList(raw) {
-  return raw.split(",").map((value) => Number(value.trim()));
-}
-
-function parseQian(source) {
-  const parsed = [];
-  let nextId = 1;
-  source.split(/\r?\n/).forEach((line, index) => {
-    const clean = line.replace(/\/\/.*$/, "").trim();
-    if (!clean) return;
-    const match = clean.match(/^(clear|cube|rotate|color)\s*\(([^)]*)\)\s*;?$/i);
-    if (!match) return;
-    const numbers = parseNumberList(match[2]);
-    const command = match[1].toLowerCase();
-    if (command === "clear") parsed.push({ type: "render.clear", frame: index, color: [...numbers, 1].slice(0, 4) });
-    if (command === "cube") {
-      const id = nextId;
-      nextId += 1;
-      parsed.push({ type: "render.cube", frame: index, id, position: numbers.slice(0, 3), size: numbers[3] || 2, color: [0.22, 0.72, 1, 1], spin: [0, 0.65, 0] });
+async function advance(command = "step") {
+  const activeGeneration = generation;
+  busy = true;
+  showStatus(playing ? "运行中" : "执行中");
+  try {
+    if (recording) {
+      cursor += 1;
+      applyEvents([recording[cursor - 1]]);
+      finished = cursor === recording.length;
+    } else {
+      if (!session) {
+        const initial = await requestEvents("/api/session", {
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({ source: ui.sourceInput.value }),
+        });
+        if (activeGeneration !== generation) {
+          void closeSession(initial.id);
+          return;
+        }
+        session = initial.id;
+        applyEvents(initial.events);
+      }
+      if (session && !finished) {
+        const result = await requestEvents(`/api/session/${session}/${command}`);
+        if (activeGeneration !== generation) return;
+        applyEvents(result.events);
+        if (finished) session = undefined;
+      }
     }
-    if (command === "rotate") parsed.push({ type: "render.rotate", frame: index, id: numbers[0] || 1, rotation: numbers.slice(1, 4) });
-    if (command === "color") parsed.push({ type: "render.color", frame: index, id: numbers[0] || 1, color: [...numbers.slice(1, 5), 1].slice(0, 4) });
-  });
-  if (!parsed.length) throw new Error("没有找到可识别的 scene.qian 调用。支持 clear、cube、rotate、color。");
-  return parsed;
-}
-
-function parseEvents(text, filename = "scene.json") {
-  const trimmed = text.trim();
-  if (!trimmed) throw new Error("事件文件为空。");
-  if (filename.toLowerCase().endsWith(".qian") || trimmed.includes("cube(") || trimmed.includes("clear(")) return parseQian(trimmed);
-  let value;
-  try {
-    value = JSON.parse(trimmed);
-  } catch {
-    const lines = trimmed.split(/\r?\n/).filter(Boolean);
-    value = lines.map((line) => JSON.parse(line));
-  }
-  const parsed = Array.isArray(value) ? value : value.events;
-  if (!Array.isArray(parsed)) throw new Error("JSON 事件需要数组，或使用 { events: [...] } 包装。");
-  const valid = parsed.filter((event) => event && typeof event.type === "string");
-  if (!valid.length) throw new Error("没有可渲染事件。");
-  return valid;
-}
-
-function loadEvents(nextEvents, label) {
-  events = nextEvents;
-  sourceName = label;
-  ui.sceneLabel.textContent = label;
-  ui.source.value = label.endsWith("scene.qian") ? EXAMPLE_SOURCE : JSON.stringify(events, null, 2);
-  previewScene();
-  setError("");
-}
-
-function animationLoop(time) {
-  if (running && time - lastEventTime > 260) {
-    lastEventTime = time;
-    if (!applyNextEvent()) setRunning(false);
-  }
-  renderer.render(time, running);
-  updateMetrics();
-  window.requestAnimationFrame(animationLoop);
-}
-
-ui.run.addEventListener("click", runScene);
-ui.pause.addEventListener("click", () => setRunning(false));
-ui.reset.addEventListener("click", resetScene);
-ui.clearLog.addEventListener("click", clearLog);
-ui.loadExample.addEventListener("click", () => loadEvents(EXAMPLE_EVENTS.slice(), "内置 scene.qian"));
-ui.file.addEventListener("change", async () => {
-  const file = ui.file.files?.[0];
-  if (!file) return;
-  try {
-    loadEvents(parseEvents(await file.text(), file.name), file.name);
   } catch (error) {
-    setError(error.message);
+    if (activeGeneration !== generation) return;
+    void closeSession(session);
+    session = undefined;
+    playing = false;
+    finished = true;
+    showError(error.message);
+  } finally {
+    if (activeGeneration === generation) {
+      busy = false;
+      if (finished) playing = false;
+      showStatus(!ui.errorBanner.hidden ? "执行出错" : finished ? "执行完成" : playing ? "运行中" : "已暂停");
+      if (playing) timer = setTimeout(() => void advance("frame"), frameDelay);
+    }
+  }
+}
+
+function setSource(source, label, mode = "qian") {
+  recording = mode === "events" ? parseEvents(source) : null;
+  ui.sourceInput.value = source;
+  ui.sourceInput.dataset.mode = mode;
+  ui.sceneLabel.textContent = label;
+  resetScene();
+}
+
+async function loadExample(filename) {
+  resetScene();
+  busy = true;
+  showStatus("载入示例中");
+  const activeGeneration = generation;
+  try {
+    const response = await fetch(`./${filename}`);
+    if (!response.ok) throw new Error("无法载入示例。");
+    const source = await response.text();
+    if (activeGeneration === generation) {
+      setSource(source, examples.get(filename));
+      await advance("frame");
+    }
+  } catch (error) {
+    if (activeGeneration === generation) {
+      busy = false;
+      showError(error.message);
+      showStatus("载入失败");
+    }
+  }
+}
+
+ui.runButton.addEventListener("click", () => {
+  if (finished) resetScene();
+  playing = true;
+  void advance("frame");
+});
+ui.pauseButton.addEventListener("click", () => {
+  playing = false;
+  clearTimeout(timer);
+  showStatus(busy ? "正在暂停" : "已暂停");
+});
+ui.stepButton.addEventListener("click", () => void advance());
+ui.resetButton.addEventListener("click", resetScene);
+ui.clearLogButton.addEventListener("click", clearLog);
+ui.exampleSelect.addEventListener("change", () => {
+  const { value } = ui.exampleSelect;
+  if (examples.has(value)) void loadExample(value);
+  ui.exampleSelect.value = "";
+});
+ui.sourceInput.addEventListener("input", () => {
+  resetScene();
+  if (ui.sourceInput.dataset.mode === "events") {
+    try {
+      recording = parseEvents(ui.sourceInput.value);
+      updateMetrics();
+    } catch (error) {
+      recording = null;
+      finished = true;
+      showError(error.message);
+      showStatus("事件格式错误");
+    }
+  }
+});
+ui.fileInput.addEventListener("change", async () => {
+  const file = ui.fileInput.files?.[0];
+  if (!file) return;
+  const activeGeneration = generation;
+  ui.fileInput.value = "";
+  try {
+    const source = await file.text();
+    if (activeGeneration === generation) {
+      setSource(source, file.name, file.name.toLowerCase().endsWith(".qian") ? "qian" : "events");
+    }
+  } catch (error) {
+    if (activeGeneration === generation) showError(error.message);
   }
 });
 
-ui.source.value = EXAMPLE_SOURCE;
 try {
-  renderer = createRenderer(ui.canvas);
-  clearLog();
-  previewScene();
-  window.requestAnimationFrame(animationLoop);
+  renderer = createRenderer(ui.glCanvas);
+  new ResizeObserver(draw).observe(ui.glCanvas);
 } catch (error) {
-  setError(`${error.message} 可先使用 cargo run -p qian-cli -- run examples/hello.qian --json 检查事件输出。`);
-  ui.run.disabled = true;
-  ui.pause.disabled = true;
-  ui.reset.disabled = true;
+  ui.webglError.textContent = error.message;
+  ui.webglError.hidden = false;
 }
-
+window.addEventListener("pagehide", resetScene);
+void loadExample("scene.qian");

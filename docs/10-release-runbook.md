@@ -2,33 +2,31 @@
 
 ## 当前本地验证
 
-```powershell
-cargo fmt --manifest-path os/Cargo.toml -- --check
-pwsh -File os/build.ps1 -Action Check
-pwsh -File os/build.ps1 -Action Build
-pwsh -File os/build.ps1 -Action Smoke -Count 5
-```
-
-`Check` 和 `Build` 适用于没有 QEMU 的构建 runner，Smoke 需要安装 QEMU。发布前必须在干净目录执行一次，并保留版本和串口日志。
-
-M1-M4 实现完成后，再增加下面的 workspace、CLI 和 Web 验证：
-
-```text
-cargo fmt --check
+```sh
+cargo fmt --all -- --check
 cargo clippy --workspace --all-targets -- -D warnings
-cargo test --workspace
-qian run examples/hello.qian
-qian disasm examples/hello.qbc
+cargo test --workspace --locked
+cargo test -p qian-vm --no-default-features --locked
+cargo build -p qian-cli --locked
+cargo run -p qian-cli -- run examples/hello.qian
+cargo run -p qian-cli -- compile examples/hello.qian -o target/hello.qbc
+cargo run -p qian-cli -- disasm target/hello.qbc
+npm ci --prefix web
 npm run build --prefix web
+npm exec --prefix web -- playwright install chromium
+npm run test:e2e --prefix web -- --project=chromium
+cargo fmt --manifest-path os/Cargo.toml -- --check
+python os/build.py smoke --count 5
+python os/build.py smoke --count 5 --release
 ```
 
-命令按实际实现调整，并同步到 `spec/cli.md`。
+发布前在干净目录执行，并保留 Rust 和 QEMU 版本、串口日志及浏览器测试结果。 [裸机依赖](../os/README.md)
 
 ## 产物
 
 - Windows、Linux、macOS 的 CLI 二进制。
 - 版本化的示例 `.qian` 和字节码文件。
-- Web Playground 静态资源。
+- Web Playground 本地服务及其资源，运行时使用同版本 Qian CLI。
 - 可选 QEMU 镜像和启动说明。
 
 ## 版本规则

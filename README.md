@@ -24,15 +24,32 @@ examples/             .qian 示例脚本
 os/                   可选的 QEMU 裸机实验
 ```
 
-当前仓库包含产品和开发文档，以及 M0-M2 的 Rust CLI 闭环和 M5 的独立 QEMU 裸机实验脚手架。安装 Rust 后可运行 `cargo test`，并用 `cargo run -p qian-cli -- run examples/hello.qian` 执行示例。`compile` 会生成带 `QBC0` 头部的字节码，`disasm` 输出可读指令，`repl` 提供交互式执行。
+## 运行脚本和调试
+
+```sh
+cargo run -p qian-cli -- run examples/hello.qian
+cargo run -p qian-cli -- debug examples/scene.qian
+```
+
+示例输出 `hello 42`。在调试器中输入 `step` 执行一条指令，输入 `continue` 继续，输入 `break main:0` 注册指令地址断点。调试器显示操作数栈和局部变量。脚本支持数组、对象、可选类型标注和内置函数。 [CLI 契约](spec/cli.md) · [语言规范](docs/04-language-spec.md)
 
 ## 运行 Web Playground
 
-M3-M4 的原生 WebGL 演示位于 [web/playground](web/playground/)，渲染器与事件协议适配位于 [web/renderer](web/renderer/)。Rust CLI 接入前，页面内置 `scene.qian` 示例并支持 JSON、NDJSON 事件文件。
+本地服务使用 Rust CLI 执行编辑器中的完整 Qian 脚本。页面可以逐帧运行、暂停、单步和回放 CLI 导出的事件。
 
 ```text
-python -m http.server 5173 --directory .
+cargo build -p qian-cli
+npm start --prefix web
 ```
 
-打开 <http://localhost:5173/web/playground/> 查看旋转彩色立方体。更多协议字段和浏览器操作见 [web/README.md](web/README.md)。
+打开 [Playground](http://127.0.0.1:5173/web/playground/)，在示例菜单选择「像素轨道」查看三个方块参与的 16 帧动画。 [Web 使用说明](web/README.md)
+
+## 启动 QEMU 裸机实验
+
+```sh
+python os/build.py run
+python os/build.py smoke --count 5
+```
+
+内核从 BIOS 镜像启动，运行同源 Qian VM 并串口输出 `42`。方向键或 WASD 移动 VGA 方块，空格换色，F1 演示 CPU 异常。 [安装与操作](os/README.md) · [实现和验证状态](docs/IMPLEMENTATION_STATUS.md)
 

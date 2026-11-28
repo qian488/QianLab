@@ -24,9 +24,10 @@ print(answer);
 - `bool`
 - `number`，第一版使用有符号 64 位整数
 - `string`
-- `function`
+- `array`，元素可以是任意 Qian 值
+- `object`，使用字符串作为键
 
-类型错误在运行前尽量报告。第一版允许动态值，但编译器必须拒绝明确不可能的操作。
+函数通过名称调用。编译器检查字面量和带标注的值，拒绝可确定的类型错误。无标注变量可以在赋值时改变类型。动态值进入带标注的变量、参数或返回值时，由虚拟机检查其实际类型。数组和对象的标注检查集合类型，元素和字段的类型由各次取值决定。
 
 ## 词法规则
 
@@ -41,8 +42,11 @@ print(answer);
 ```ebnf
 program      = declaration* ;
 declaration  = let_decl | fn_decl | statement ;
-let_decl     = "let" , identifier , "=" , expression , ";" ;
-fn_decl      = "fn" , identifier , "(" , parameters? , ")" , block ;
+let_decl     = "let" , identifier , type_annotation? , "=" , expression , ";" ;
+fn_decl      = "fn" , identifier , "(" , parameters? , ")" , type_annotation? , block ;
+parameters   = parameter , ("," , parameter)* ;
+parameter    = identifier , type_annotation? ;
+type_annotation = ":" , ("null" | "bool" | "number" | "string" | "array" | "object") ;
 statement    = block | if_stmt | while_stmt | return_stmt | expression_stmt ;
 block        = "{" , declaration* , "}" ;
 if_stmt      = "if" , expression , block , ("else" , block)? ;
@@ -56,19 +60,46 @@ comparison   = term , (("<" | "<=" | ">" | ">=") , term)* ;
 term         = factor , (("+" | "-") , factor)* ;
 factor       = unary , (("*" | "/") , unary)* ;
 unary        = ("!" | "-")? , call ;
-call         = primary , ("(" , arguments? , ")")* ;
-primary      = number | string | "true" | "false" | "null" | identifier | "(" , expression , ")" ;
+call         = primary , ("(" , arguments? , ")" | "[" , expression , "]" | "." , identifier)* ;
+primary      = number | string | "true" | "false" | "null" | identifier
+             | "(" , expression , ")" | array | object ;
+array        = "[" , arguments? , "]" ;
+arguments    = expression , ("," , expression)* , ","? ;
+object       = "{" , (field , ("," , field)* , ","?)? , "}" ;
+field        = (identifier | string) , ":" , expression ;
 ```
 
 ## 作用域与函数
 
 块创建词法作用域。名称解析从当前作用域向外查找。重复声明、读取未声明名称和不可调用值都必须产生稳定诊断。函数调用建立新调用帧，参数按值传递，递归受最大深度限制。
 
-## 标准库最小集
+## 数组和对象
 
-`print(value)` 输出文本，`emit(event)` 产生结构化事件，`clock()` 返回单调递增的逻辑时间。标准库调用属于 VM 宿主能力，必须在沙箱策略中显式启用。
+下标从零开始，数组下标越界时执行报错。用 `obj.name` 或 `obj["name"]` 读取对象字段，缺失的字段返回 `null`。对象字段值按照源码顺序求值，`keys` 按字符串顺序返回键。数组和对象按内容比较，更新函数返回新的集合。语句开头的花括号标记语句块，独立的对象表达式可写成 `({name: "Qian"});`。
+
+```qian
+fn total(values: array): number {
+  return values[0] + values[1];
+}
+
+let demo: object = {values: push([19], 23)};
+print(total(demo.values));
+```
+
+## 标准库
+
+| 函数 | 用途 |
+| --- | --- |
+| `print(...)`、`emit(...)` | 写入宿主的文本输出和事件列表 |
+| `clock()` | 返回当前程序已执行的指令数，含本次调用指令 |
+| `len(value)` | 返回字符串的 Unicode 标量数、数组长度或对象的键数 |
+| `push(array, value)`、`set_at(array, index, value)` | 返回追加元素或替换指定下标元素后的数组 |
+| `keys(object)`、`has(object, key)` | 返回排序后的键数组或检查键是否存在 |
+| `set(object, key, value)` | 返回写入该字段后的对象 |
+| `str(value)`、`type(value)` | 返回值的文本表示或类型名称 |
+| `abs(number)`、`min(a, b)`、`max(a, b)` | 返回绝对值、较小值和较大值 |
 
 ## 兼容性规则
 
-语言版本写入字节码头。语法扩展必须有新版本或向后兼容证明。任何改变求值顺序的修改都必须新增语义测试。
+字节码格式版本仍为 1。集合指令、类型检查指令和新内置函数使用 ISA 2。虚拟机仍可执行现有的 ISA 1 文件，编译器也会为仅使用原有指令的脚本生成 ISA 1。
 

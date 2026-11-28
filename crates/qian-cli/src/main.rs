@@ -1,11 +1,13 @@
 use qian_frontend::compile;
-use qian_vm::{Bytecode, Vm};
+use qian_vm::{Bytecode, Vm, VmError};
 use std::env;
 use std::fs;
 use std::io::{self, Write};
 
+mod debug;
+
 fn usage() {
-    eprintln!("qian run <file.qian> [--trace] [--json]\nqian compile <file.qian> -o <file.qbc>\nqian disasm <file.qbc>\nqian repl");
+    eprintln!("qian run <file.qian> [--trace] [--json]\nqian debug <file.qian> [--json]\nqian compile <file.qian> -o <file.qbc>\nqian disasm <file.qbc>\nqian repl");
 }
 
 fn main() {
@@ -51,6 +53,14 @@ fn main() {
             };
             disasm_file(&path)
         }
+        "debug" => match args.next() {
+            Some(path) => match (args.next().as_deref(), args.next()) {
+                (None, None) => debug::run(&path, false),
+                (Some("--json"), None) => debug::run(&path, true),
+                _ => Err((2, "usage: qian debug <file.qian> [--json]".into())),
+            },
+            None => Err((2, "usage: qian debug <file.qian> [--json]".into())),
+        },
         "repl" => repl(),
         _ => {
             usage();
@@ -63,43 +73,43 @@ fn main() {
     }
 }
 
-fn run_file(path: &str, trace: bool, json: bool) -> Result<(), (i32, String)> {
+fn load_source(path: &str) -> Result<Bytecode, (i32, String)> {
     let source = fs::read_to_string(path).map_err(|e| (2, format!("{}: {}", path, e)))?;
-    let bc = compile(&source).map_err(|e| {
+    compile(&source).map_err(|e| {
         (
             3,
             format!("{}:{}:{}: {}", path, e.span.line, e.span.column, e.message),
         )
-    })?;
+    })
+}
+
+fn run_file(path: &str, trace: bool, json: bool) -> Result<(), (i32, String)> {
+    let bc = load_source(path)?;
+    if trace {
+        eprint!("{}", bc.disassemble());
+    }
+    if json {
+        return debug::run_events(&bc, io::BufWriter::new(io::stdout().lock()));
+    }
     let mut vm = Vm::default();
-    let value = vm.run(&bc).map_err(|e| {
-        let code = if e.is_resource_limit() { 5 } else { 4 };
-        (code, e.to_string())
-    })?;
+    vm.run(&bc).map_err(runtime_error)?;
     for line in vm.output {
         println!("{}", line);
     }
     for event in vm.events {
-        if json {
-            println!("{}", event);
-        } else {
-            println!("event {}", event);
-        }
+        println!("event {}", event);
     }
-    if trace {
-        eprintln!("{}", bc.disassemble());
-    }
-    let _ = value;
     Ok(())
 }
+
+fn runtime_error(error: VmError) -> (i32, String) {
+    (
+        if error.is_resource_limit() { 5 } else { 4 },
+        error.to_string(),
+    )
+}
 fn compile_file(path: &str, out: &str) -> Result<(), (i32, String)> {
-    let source = fs::read_to_string(path).map_err(|e| (2, format!("{}: {}", path, e)))?;
-    let bc = compile(&source).map_err(|e| {
-        (
-            3,
-            format!("{}:{}:{}: {}", path, e.span.line, e.span.column, e.message),
-        )
-    })?;
+    let bc = load_source(path)?;
     let mut file = fs::File::create(out).map_err(|e| (2, e.to_string()))?;
     bc.encode(&mut file).map_err(|e| (2, e.to_string()))?;
     Ok(())

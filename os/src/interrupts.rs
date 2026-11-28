@@ -1,0 +1,152 @@
+use core::arch::{asm, global_asm};
+use core::fmt::Write;
+use core::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+
+use crate::{halt, inb, outb, Serial};
+
+global_asm!(include_str!("interrupts.S"));
+
+const IRQ_BASE: u8 = 32;
+const PIC_MASTER_COMMAND: u16 = 0x20;
+const PIC_SLAVE_COMMAND: u16 = 0xa0;
+const KEY_QUEUE_SIZE: usize = 16;
+static TICKS: AtomicU64 = AtomicU64::new(0);
+static KEY_QUEUE: [AtomicU8; KEY_QUEUE_SIZE] = [const { AtomicU8::new(0) }; KEY_QUEUE_SIZE];
+static KEY_HEAD: AtomicUsize = AtomicUsize::new(0);
+static KEY_TAIL: AtomicUsize = AtomicUsize::new(0);
+
+extern "C" {
+    static qian_interrupt_handlers: [usize; IRQ_BASE as usize + 2];
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct Gate {
+    offset_low: u16,
+    code_segment: u16,
+    options: u16,
+    offset_middle: u16,
+    offset_high: u32,
+    reserved: u32,
+}
+
+impl Gate {
+    const EMPTY: Self = Self {
+        offset_low: 0,
+        code_segment: 0,
+        options: 0,
+        offset_middle: 0,
+        offset_high: 0,
+        reserved: 0,
+    };
+
+    fn interrupt(handler: usize) -> Self {
+        Self {
+            offset_low: handler as u16,
+            code_segment: 0x08,
+            options: 0x8e00, // Present ring-0 interrupt gate.
+            offset_middle: (handler >> 16) as u16,
+            offset_high: (handler >> 32) as u32,
+            reserved: 0,
+        }
+    }
+}
+
+#[repr(C, packed)]
+struct IdtPointer {
+    limit: u16,
+    address: u64,
+}
+
+static mut IDT: [Gate; 256] = [Gate::EMPTY; 256];
+
+pub fn init() {
+    // Only the boot CPU initializes the IDT, with interrupts still disabled.
+    unsafe {
+        let table = (&raw mut IDT).cast::<Gate>();
+        for (index, handler) in qian_interrupt_handlers.iter().copied().enumerate() {
+            table.add(index).write(Gate::interrupt(handler));
+        }
+        let pointer = IdtPointer {
+            limit: (core::mem::size_of::<[Gate; 256]>() - 1) as u16,
+            address: table as u64,
+        };
+        asm!("lidt [{}]", in(reg) &pointer, options(readonly, nostack, preserves_flags));
+    }
+
+    // Remap the paired 8259 controllers outside the CPU exception vectors.
+    for (port, value) in [
+        (PIC_MASTER_COMMAND, 0x11),
+        (PIC_SLAVE_COMMAND, 0x11),
+        (PIC_MASTER_COMMAND + 1, IRQ_BASE),
+        (PIC_SLAVE_COMMAND + 1, IRQ_BASE + 8),
+        (PIC_MASTER_COMMAND + 1, 4),
+        (PIC_SLAVE_COMMAND + 1, 2),
+        (PIC_MASTER_COMMAND + 1, 1),
+        (PIC_SLAVE_COMMAND + 1, 1),
+        (PIC_MASTER_COMMAND + 1, 0xfc), // Unmask timer (IRQ0) and keyboard (IRQ1).
+        (PIC_SLAVE_COMMAND + 1, 0xff),
+    ] {
+        outb(port, value);
+        outb(0x80, 0);
+    }
+
+    let divisor = 11_932u16; // 1.193182 MHz / divisor ≈ 100 Hz.
+    outb(0x43, 0x34);
+    outb(0x40, divisor as u8);
+    outb(0x40, (divisor >> 8) as u8);
+
+    while inb(0x64) & 1 != 0 {
+        inb(0x60);
+    }
+    unsafe { asm!("sti", options(nomem, nostack)) };
+}
+
+pub fn ticks() -> u64 {
+    TICKS.load(Ordering::Relaxed)
+}
+
+pub fn key() -> Option<u8> {
+    let tail = KEY_TAIL.load(Ordering::Relaxed);
+    if tail == KEY_HEAD.load(Ordering::Acquire) {
+        return None;
+    }
+    let code = KEY_QUEUE[tail].load(Ordering::Relaxed);
+    KEY_TAIL.store((tail + 1) % KEY_QUEUE_SIZE, Ordering::Release);
+    Some(code)
+}
+
+fn enqueue_key(code: u8) {
+    let head = KEY_HEAD.load(Ordering::Relaxed);
+    let next = (head + 1) % KEY_QUEUE_SIZE;
+    if next != KEY_TAIL.load(Ordering::Acquire) {
+        KEY_QUEUE[head].store(code, Ordering::Relaxed);
+        KEY_HEAD.store(next, Ordering::Release);
+    }
+}
+
+#[no_mangle]
+extern "C" fn qian_interrupt_dispatch(vector: u64, error: u64, instruction: u64) {
+    match vector {
+        32 => {
+            TICKS.fetch_add(1, Ordering::Relaxed);
+        }
+        33 => {
+            let code = inb(0x60);
+            // Set-1 releases and extended prefixes have the high bit set.
+            // Movement accepts the make byte shared by arrows and the keypad.
+            if code & 0x80 == 0 {
+                enqueue_key(code);
+            }
+        }
+        _ => {
+            writeln!(
+                Serial,
+                "exception: vector={vector} error={error:#x} rip={instruction:#x}"
+            )
+            .ok();
+            halt();
+        }
+    }
+    outb(PIC_MASTER_COMMAND, 0x20);
+}

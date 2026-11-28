@@ -6,7 +6,10 @@ on:
 
 jobs:
   rust:
-    runs-on: ubuntu-latest
+    strategy:
+      matrix:
+        os: [ubuntu-latest, windows-latest, macos-latest]
+    runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
@@ -15,6 +18,16 @@ jobs:
       - run: cargo fmt --all -- --check
       - run: cargo clippy --workspace --all-targets -- -D warnings
       - run: cargo test --workspace
+      - run: cargo test -p qian-vm --no-default-features --locked
+      - run: cargo build -p qian-cli --release --locked
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qian-cli-${{ matrix.os }}
+          path: |
+            target/release/qian
+            target/release/qian.exe
+            examples/*.qian
+          if-no-files-found: error
 
   web:
     runs-on: ubuntu-latest
@@ -23,28 +36,45 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
+      - uses: dtolnay/rust-toolchain@stable
+      - run: cargo build --locked -p qian-cli
+      - run: npm ci --prefix web
       - run: npm run build --prefix web
+      - run: npm exec --prefix web -- playwright install --with-deps chromium
+      - run: npm run test:e2e --prefix web -- --project=chromium
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: browser-test-results
+          path: web/test-results/
+          if-no-files-found: ignore
 
   qemu-check:
     runs-on: ubuntu-latest
-    env:
-      RUSTUP_TOOLCHAIN: nightly
     steps:
       - uses: actions/checkout@v4
-      - uses: dtolnay/rust-toolchain@nightly
+      - uses: dtolnay/rust-toolchain@stable
         with:
-          components: rustfmt, llvm-tools-preview, rust-src
-      - run: rustup target add x86_64-unknown-none
-      - run: cargo install bootimage --version 0.10.3 --locked
-      - name: Install QEMU
+          targets: x86_64-unknown-none
+          components: rustfmt, clippy, llvm-tools
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install NASM and QEMU
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends qemu-system-x86
+          sudo apt-get install -y --no-install-recommends nasm qemu-system-x86
       - run: qemu-system-x86_64 --version
       - run: cargo fmt --manifest-path os/Cargo.toml -- --check
-      - shell: pwsh
-        run: ./os/build.ps1 -Action Check
-      - shell: pwsh
-        run: ./os/build.ps1 -Action Build
-      - shell: pwsh
-        run: ./os/build.ps1 -Action Smoke -Count 5
+      - run: cargo clippy --manifest-path os/Cargo.toml --target x86_64-unknown-none --locked -- -D warnings
+      - run: python os/build.py check
+      - run: python os/build.py smoke --count 5
+      - run: python os/build.py smoke --count 5 --release
+      - uses: actions/upload-artifact@v4
+        if: always()
+        with:
+          name: qemu-smoke
+          path: |
+            os/target/os.img
+            os/target/smoke/
+          if-no-files-found: ignore

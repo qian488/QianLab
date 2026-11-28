@@ -262,6 +262,9 @@ export function normalizeRenderEvent(event) {
   if (event.type === "render.rotate" || event.type === "rotate") {
     return { ...event, id: args[0] ?? event.id, rotation: args.slice(1, 4) };
   }
+  if (event.type === "render.move" || event.type === "move") {
+    return { ...event, id: args[0] ?? event.id, position: args.slice(1, 4) };
+  }
   if (event.type === "render.color" || event.type === "color") {
     return { ...event, id: args[0] ?? event.id, color: args.slice(1, 5) };
   }
@@ -283,6 +286,7 @@ export function createRenderer(canvas) {
   const projectionLocation = gl.getUniformLocation(program, "u_projection");
   const colorBuffer = gl.createBuffer();
   const cubes = new Map();
+  let nextId = 1;
   let clearColor = [0.025, 0.035, 0.07, 1];
   let lastDrawCount = 0;
 
@@ -315,7 +319,8 @@ export function createRenderer(canvas) {
       return;
     }
     if (event.type === "render.cube" || event.type === "cube") {
-      const id = String(event.id ?? cubes.size + 1);
+      while (cubes.has(String(nextId))) nextId += 1;
+      const id = String(event.id ?? nextId);
       const existing = cubes.get(id);
       cubes.set(id, {
         id,
@@ -325,6 +330,11 @@ export function createRenderer(canvas) {
         size: Number(event.size) > 0 ? Number(event.size) : existing?.size || 2,
         spin: vec3(event.spin, existing?.spin || [0, 0.65, 0]),
       });
+      return;
+    }
+    if (event.type === "render.move" || event.type === "move") {
+      const cube = cubes.get(String(event.id));
+      if (cube) cube.position = vec3(event.position || [event.x, event.y, event.z], cube.position);
       return;
     }
     if (event.type === "render.rotate" || event.type === "rotate") {
@@ -340,6 +350,7 @@ export function createRenderer(canvas) {
 
   function reset() {
     cubes.clear();
+    nextId = 1;
     clearColor = [0.025, 0.035, 0.07, 1];
     lastDrawCount = 0;
   }

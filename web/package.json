@@ -4,8 +4,13 @@
   "version": "0.1.0",
   "type": "module",
   "scripts": {
-    "check": "node --check playground/app.js && node --check renderer/index.js",
+    "start": "node server.mjs",
+    "check": "node --check server.mjs && node --check debug-session.mjs && node --check playground/app.js && node --check playground/events.js && node --check renderer/index.js",
     "test": "node --test test/protocol.test.mjs",
+    "test:e2e": "playwright test",
     "build": "npm run check && npm test"
+  },
+  "devDependencies": {
+    "@playwright/test": "1.65.1"
   }
 }

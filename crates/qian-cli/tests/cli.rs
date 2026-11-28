@@ -43,7 +43,9 @@ fn run_emits_program_output_and_json_events() {
 
     assert!(output.status.success(), "stderr: {:?}", output.stderr);
     let stdout = String::from_utf8_lossy(&output.stdout);
-    assert!(stdout.lines().any(|line| line == "answer 42"));
+    assert!(stdout
+        .lines()
+        .any(|line| line == r#"{"type":"vm.output","text":"answer 42"}"#));
     assert!(stdout
         .lines()
         .any(|line| line == r#"{"type":"render.clear","args":[0,0,0,1]}"#));
@@ -109,4 +111,35 @@ fn missing_input_file_uses_exit_code_two() {
 
     assert_eq!(output.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&output.stderr).contains(&path_string));
+}
+
+#[test]
+fn run_supports_typed_collection_scripts() {
+    let source = write_source(
+        "fn total(values: array): number { return values[0] + values[1]; }\n\
+         let sample: object = {values: push([19], 23)};\n\
+         print(total(sample.values));\n",
+    );
+    let path = source.to_string_lossy().into_owned();
+    let output = run_cli(&["run", &path]);
+    remove(source);
+
+    assert!(output.status.success(), "{:?}", output.stderr);
+    assert_eq!(String::from_utf8_lossy(&output.stdout).trim(), "42");
+}
+
+#[test]
+fn type_errors_are_reported_before_execution() {
+    let source = write_source("print(42);\nlet value: array = false;\n");
+    let path = source.to_string_lossy().into_owned();
+    let output = run_cli(&["run", &path]);
+    remove(source);
+
+    assert_eq!(output.status.code(), Some(3));
+    assert!(output.stdout.is_empty());
+    let stderr = String::from_utf8_lossy(&output.stderr);
+    assert!(
+        stderr.contains(":2:20: expected array, got bool"),
+        "{stderr}"
+    );
 }

@@ -1,5 +1,5 @@
-use qian_vm::{Bytecode, Function, Instruction, Value};
-use std::collections::HashMap;
+use qian_vm::{Builtin, Bytecode, Function, Instruction, Value, ValueType};
+use std::collections::{HashMap, HashSet};
 use std::fmt;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
@@ -54,7 +54,11 @@ enum TokenKind {
     RightParen,
     LeftBrace,
     RightBrace,
+    LeftBracket,
+    RightBracket,
     Comma,
+    Colon,
+    Dot,
     Semicolon,
     Eof,
 }
@@ -191,7 +195,11 @@ fn lex(source: &str) -> Result<Vec<Token>, FrontendError> {
             ')' => (TokenKind::RightParen, 1),
             '{' => (TokenKind::LeftBrace, 1),
             '}' => (TokenKind::RightBrace, 1),
+            '[' => (TokenKind::LeftBracket, 1),
+            ']' => (TokenKind::RightBracket, 1),
             ',' => (TokenKind::Comma, 1),
+            ':' => (TokenKind::Colon, 1),
+            '.' => (TokenKind::Dot, 1),
             ';' => (TokenKind::Semicolon, 1),
             '+' => (TokenKind::Plus, 1),
             '-' => (TokenKind::Minus, 1),
@@ -231,6 +239,7 @@ pub struct Program {
 pub enum Declaration {
     Let {
         name: String,
+        annotation: Option<ValueType>,
         value: Expr,
         span: Span,
     },
@@ -241,6 +250,8 @@ pub enum Declaration {
 pub struct FunctionDecl {
     pub name: String,
     pub params: Vec<String>,
+    pub param_types: Vec<Option<ValueType>>,
+    pub result_type: Option<ValueType>,
     pub body: Vec<Declaration>,
     pub span: Span,
 }
@@ -256,7 +267,10 @@ pub enum Stmt {
         condition: Expr,
         body: Vec<Declaration>,
     },
-    Return(Option<Expr>),
+    Return {
+        expression: Option<Expr>,
+        span: Span,
+    },
     Expr(Expr),
 }
 #[derive(Clone, Debug, PartialEq)]
@@ -290,6 +304,19 @@ pub enum Expr {
         arguments: Vec<Expr>,
         span: Span,
     },
+    Array {
+        items: Vec<Expr>,
+        span: Span,
+    },
+    Object {
+        fields: Vec<(String, Expr)>,
+        span: Span,
+    },
+    Index {
+        value: Box<Expr>,
+        index: Box<Expr>,
+        span: Span,
+    },
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
 pub enum UnaryOp {
@@ -317,7 +344,10 @@ fn expr_span(expression: &Expr) -> Span {
         | Expr::Assign { span, .. }
         | Expr::Unary { span, .. }
         | Expr::Binary { span, .. }
-        | Expr::Call { span, .. } => *span,
+        | Expr::Call { span, .. }
+        | Expr::Array { span, .. }
+        | Expr::Object { span, .. }
+        | Expr::Index { span, .. } => *span,
     }
 }
 
@@ -352,11 +382,17 @@ impl Parser {
         } else {
             return self.error(tok.span, "expected identifier after let");
         };
+        let annotation = self.type_annotation()?;
         self.consume(&TokenKind::Equal, "expected `=` after variable name")?;
         let value = self.expression()?;
         let span = tok.span;
         self.consume(&TokenKind::Semicolon, "expected `;` after declaration")?;
-        Ok(Declaration::Let { name, value, span })
+        Ok(Declaration::Let {
+            name,
+            annotation,
+            value,
+            span,
+        })
     }
     fn fn_decl(&mut self) -> Result<Declaration, FrontendError> {
         let tok = self.advance().clone();
@@ -367,11 +403,17 @@ impl Parser {
         };
         self.consume(&TokenKind::LeftParen, "expected `(` after function name")?;
         let mut params = Vec::new();
+        let mut param_types = Vec::new();
+        let mut seen = HashSet::new();
         if !self.check(&TokenKind::RightParen) {
             loop {
                 let t = self.advance().clone();
                 if let TokenKind::Ident(v) = t.kind {
-                    params.push(v)
+                    if !seen.insert(v.clone()) {
+                        return self.error(t.span, &format!("duplicate parameter `{v}`"));
+                    }
+                    params.push(v);
+                    param_types.push(self.type_annotation()?);
                 } else {
                     return self.error(t.span, "expected parameter name");
                 };
@@ -381,13 +423,36 @@ impl Parser {
             }
         }
         self.consume(&TokenKind::RightParen, "expected `)` after parameters")?;
+        let result_type = self.type_annotation()?;
         let body = self.block()?;
         Ok(Declaration::Function(FunctionDecl {
             name,
             params,
+            param_types,
+            result_type,
             body,
             span: tok.span,
         }))
+    }
+
+    fn type_annotation(&mut self) -> Result<Option<ValueType>, FrontendError> {
+        if !self.match_kind(&TokenKind::Colon) {
+            return Ok(None);
+        }
+        let token = self.advance().clone();
+        let kind = match token.kind {
+            TokenKind::Null => ValueType::Null,
+            TokenKind::Ident(name) => match name.as_str() {
+                "bool" => ValueType::Bool,
+                "number" => ValueType::Number,
+                "string" => ValueType::String,
+                "array" => ValueType::Array,
+                "object" => ValueType::Object,
+                _ => return self.error(token.span, &format!("unknown type `{name}`")),
+            },
+            _ => return self.error(token.span, "expected a type name"),
+        };
+        Ok(Some(kind))
     }
     fn statement(&mut self) -> Result<Stmt, FrontendError> {
         if self.match_kind(&TokenKind::LeftBrace) {
@@ -413,13 +478,17 @@ impl Parser {
             return Ok(Stmt::While { condition, body });
         }
         if self.match_kind(&TokenKind::Return) {
+            let span = self.previous().span;
             let value = if self.check(&TokenKind::Semicolon) {
                 None
             } else {
                 Some(self.expression()?)
             };
             self.consume(&TokenKind::Semicolon, "expected `;` after return")?;
-            return Ok(Stmt::Return(value));
+            return Ok(Stmt::Return {
+                expression: value,
+                span,
+            });
         }
         let e = self.expression()?;
         self.consume(&TokenKind::Semicolon, "expected `;` after expression")?;
@@ -443,6 +512,7 @@ impl Parser {
     fn assignment(&mut self) -> Result<Expr, FrontendError> {
         let expr = self.equality()?;
         if self.match_kind(&TokenKind::Equal) {
+            let target_span = expr_span(&expr);
             let value = self.assignment()?;
             if let Expr::Variable { name, span } = expr {
                 return Ok(Expr::Assign {
@@ -451,7 +521,7 @@ impl Parser {
                     span,
                 });
             }
-            return self.error(self.previous().span, "invalid assignment target");
+            return self.error(target_span, "invalid assignment target");
         }
         Ok(expr)
     }
@@ -557,25 +627,75 @@ impl Parser {
     }
     fn call(&mut self) -> Result<Expr, FrontendError> {
         let mut e = self.primary()?;
-        while self.match_kind(&TokenKind::LeftParen) {
+        loop {
             let span = expr_span(&e);
-            let mut args = Vec::new();
-            if !self.check(&TokenKind::RightParen) {
-                loop {
-                    args.push(self.expression()?);
-                    if !self.match_kind(&TokenKind::Comma) {
-                        break;
-                    }
-                }
+            if self.match_kind(&TokenKind::LeftParen) {
+                let arguments = self.expressions_until(&TokenKind::RightParen)?;
+                self.consume(&TokenKind::RightParen, "expected `)` after arguments")?;
+                e = Expr::Call {
+                    callee: Box::new(e),
+                    arguments,
+                    span,
+                };
+            } else if self.match_kind(&TokenKind::LeftBracket) {
+                let index = self.expression()?;
+                self.consume(&TokenKind::RightBracket, "expected `]` after index")?;
+                e = Expr::Index {
+                    value: Box::new(e),
+                    index: Box::new(index),
+                    span,
+                };
+            } else if self.match_kind(&TokenKind::Dot) {
+                let token = self.advance().clone();
+                let TokenKind::Ident(name) = token.kind else {
+                    return self.error(token.span, "expected property name");
+                };
+                e = Expr::Index {
+                    value: Box::new(e),
+                    index: Box::new(Expr::Literal {
+                        value: Value::String(name),
+                        span: token.span,
+                    }),
+                    span,
+                };
+            } else {
+                break;
             }
-            self.consume(&TokenKind::RightParen, "expected `)` after arguments")?;
-            e = Expr::Call {
-                callee: Box::new(e),
-                arguments: args,
-                span,
-            };
         }
         Ok(e)
+    }
+
+    fn expressions_until(&mut self, end: &TokenKind) -> Result<Vec<Expr>, FrontendError> {
+        let mut items = Vec::new();
+        while !self.check(end) {
+            items.push(self.expression()?);
+            if !self.match_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        Ok(items)
+    }
+
+    fn object(&mut self, span: Span) -> Result<Expr, FrontendError> {
+        let mut fields = Vec::new();
+        let mut seen = HashSet::new();
+        while !self.check(&TokenKind::RightBrace) {
+            let token = self.advance().clone();
+            let key = match token.kind {
+                TokenKind::Ident(name) | TokenKind::String(name) => name,
+                _ => return self.error(token.span, "expected an object key"),
+            };
+            if !seen.insert(key.clone()) {
+                return self.error(token.span, &format!("duplicate object key `{key}`"));
+            }
+            self.consume(&TokenKind::Colon, "expected `:` after object key")?;
+            fields.push((key, self.expression()?));
+            if !self.match_kind(&TokenKind::Comma) {
+                break;
+            }
+        }
+        self.consume(&TokenKind::RightBrace, "expected `}` after object fields")?;
+        Ok(Expr::Object { fields, span })
     }
     fn primary(&mut self) -> Result<Expr, FrontendError> {
         let t = self.advance().clone();
@@ -604,6 +724,15 @@ impl Parser {
                 name: n,
                 span: t.span,
             }),
+            TokenKind::LeftBracket => {
+                let items = self.expressions_until(&TokenKind::RightBracket)?;
+                self.consume(&TokenKind::RightBracket, "expected `]` after array items")?;
+                Ok(Expr::Array {
+                    items,
+                    span: t.span,
+                })
+            }
+            TokenKind::LeftBrace => self.object(t.span),
             TokenKind::LeftParen => {
                 let e = self.expression()?;
                 self.consume(&TokenKind::RightParen, "expected `)` after expression")?;
@@ -640,10 +769,11 @@ impl Parser {
         }
     }
     fn advance(&mut self) -> &Token {
+        let current = self.current;
         if !self.check(&TokenKind::Eof) {
             self.current += 1;
         }
-        self.previous()
+        &self.tokens[current]
     }
     fn previous(&self) -> &Token {
         &self.tokens[self.current.saturating_sub(1)]
@@ -667,30 +797,38 @@ struct Builder {
     name: String,
     params: Vec<String>,
     code: Vec<Instruction>,
-    scopes: Vec<HashMap<String, usize>>,
+    scopes: Vec<HashMap<String, Binding>>,
     next_slot: usize,
+    result_type: Option<ValueType>,
 }
+
+#[derive(Clone, Copy)]
+struct Binding {
+    slot: usize,
+    annotation: Option<ValueType>,
+}
+
 impl Builder {
-    fn new(name: String, params: Vec<String>) -> Self {
-        let mut b = Self {
+    fn new(name: String, params: Vec<String>, result_type: Option<ValueType>) -> Self {
+        Self {
             name,
-            params: params.clone(),
+            params,
             code: Vec::new(),
             scopes: vec![HashMap::new()],
             next_slot: 0,
-        };
-        for p in params {
-            b.define(p);
+            result_type,
         }
-        b
     }
-    fn define(&mut self, n: String) -> usize {
-        let s = self.next_slot;
+    fn define(&mut self, name: String, annotation: Option<ValueType>) -> usize {
+        let slot = self.next_slot;
         self.next_slot += 1;
-        self.scopes.last_mut().unwrap().insert(n, s);
-        s
+        self.scopes
+            .last_mut()
+            .unwrap()
+            .insert(name, Binding { slot, annotation });
+        slot
     }
-    fn resolve(&self, n: &str) -> Option<usize> {
+    fn resolve(&self, n: &str) -> Option<Binding> {
         self.scopes.iter().rev().find_map(|s| s.get(n).copied())
     }
     fn enter(&mut self) {
@@ -699,10 +837,31 @@ impl Builder {
     fn leave(&mut self) {
         self.scopes.pop();
     }
+
+    fn enforce_type(
+        &mut self,
+        actual: Option<ValueType>,
+        expected: Option<ValueType>,
+        span: Span,
+    ) -> Result<(), FrontendError> {
+        if let Some(expected) = expected {
+            require_type(actual, &[expected], span)?;
+            if actual.is_none() {
+                self.code.push(Instruction::CheckType(expected));
+            }
+        }
+        Ok(())
+    }
 }
+
+struct Signature {
+    params: Vec<Option<ValueType>>,
+    result: Option<ValueType>,
+}
+
 struct Compiler {
     functions: Vec<Function>,
-    names: HashMap<String, usize>,
+    names: HashMap<String, Signature>,
 }
 
 impl Compiler {
@@ -723,13 +882,23 @@ impl Compiler {
                         span: function.span,
                     });
                 }
-                self.names
-                    .insert(function.name.clone(), self.functions.len() + 1);
-                function_declarations.push(function.clone());
+                self.names.insert(
+                    function.name.clone(),
+                    Signature {
+                        params: function.param_types.clone(),
+                        result: function.result_type,
+                    },
+                );
+                function_declarations.push(function);
             }
         }
 
-        let mut main = Builder::new("main".into(), Vec::new());
+        let entry_name = if self.names.contains_key("main") {
+            "<entry>"
+        } else {
+            "main"
+        };
+        let mut main = Builder::new(entry_name.into(), Vec::new(), None);
         self.compile_declarations(&mut main, &program.declarations, true)?;
         main.code.push(Instruction::Halt);
         self.functions.push(Function {
@@ -740,9 +909,26 @@ impl Compiler {
         });
 
         for function in function_declarations {
-            let mut builder = Builder::new(function.name.clone(), function.params.clone());
+            let mut builder = Builder::new(
+                function.name.clone(),
+                function.params.clone(),
+                function.result_type,
+            );
+            for (parameter, &annotation) in function.params.iter().zip(&function.param_types) {
+                let slot = builder.define(parameter.clone(), annotation);
+                if let Some(expected) = annotation {
+                    builder.code.extend([
+                        Instruction::Load(slot),
+                        Instruction::CheckType(expected),
+                        Instruction::Pop,
+                    ]);
+                }
+            }
             self.compile_declarations(&mut builder, &function.body, false)?;
             builder.code.push(Instruction::Const(Value::Null));
+            if let Some(expected) = function.result_type {
+                builder.code.push(Instruction::CheckType(expected));
+            }
             builder.code.push(Instruction::Return);
             self.functions.push(Function {
                 name: builder.name,
@@ -756,16 +942,28 @@ impl Compiler {
     }
 
     fn compile_declarations(
-        &mut self,
+        &self,
         builder: &mut Builder,
         declarations: &[Declaration],
         top_level: bool,
     ) -> Result<(), FrontendError> {
         for declaration in declarations {
             match declaration {
-                Declaration::Let { name, value, .. } => {
-                    self.compile_expression(builder, value)?;
-                    let slot = builder.define(name.clone());
+                Declaration::Let {
+                    name,
+                    value,
+                    span,
+                    annotation,
+                } => {
+                    if builder.scopes.last().unwrap().contains_key(name) {
+                        return Err(FrontendError {
+                            message: format!("duplicate variable `{name}`"),
+                            span: *span,
+                        });
+                    }
+                    let actual = self.compile_expression(builder, value)?;
+                    builder.enforce_type(actual, *annotation, expr_span(value))?;
+                    let slot = builder.define(name.clone(), *annotation);
                     builder.code.push(Instruction::Store(slot));
                 }
                 Declaration::Function(function) => {
@@ -783,26 +981,29 @@ impl Compiler {
     }
 
     fn compile_statement(
-        &mut self,
+        &self,
         builder: &mut Builder,
         statement: &Stmt,
     ) -> Result<(), FrontendError> {
         match statement {
             Stmt::Block(declarations) => {
-                builder.enter();
-                self.compile_declarations(builder, declarations, false)?;
-                builder.leave();
+                self.compile_block(builder, declarations)?;
             }
             Stmt::Expr(expression) => {
                 self.compile_expression(builder, expression)?;
                 builder.code.push(Instruction::Pop);
             }
-            Stmt::Return(expression) => {
-                if let Some(expression) = expression {
-                    self.compile_expression(builder, expression)?;
+            Stmt::Return { expression, span } => {
+                let (actual, span) = if let Some(expression) = expression {
+                    (
+                        self.compile_expression(builder, expression)?,
+                        expr_span(expression),
+                    )
                 } else {
                     builder.code.push(Instruction::Const(Value::Null));
-                }
+                    (Some(ValueType::Null), *span)
+                };
+                builder.enforce_type(actual, builder.result_type, span)?;
                 builder.code.push(Instruction::Return);
             }
             Stmt::If {
@@ -813,13 +1014,13 @@ impl Compiler {
                 self.compile_expression(builder, condition)?;
                 let jump_if_false = builder.code.len();
                 builder.code.push(Instruction::JumpIfFalse(usize::MAX));
-                self.compile_statement(builder, &Stmt::Block(then_branch.clone()))?;
+                self.compile_block(builder, then_branch)?;
                 if let Some(else_branch) = else_branch {
                     let jump_to_end = builder.code.len();
                     builder.code.push(Instruction::Jump(usize::MAX));
                     let else_start = builder.code.len();
                     builder.code[jump_if_false] = Instruction::JumpIfFalse(else_start);
-                    self.compile_statement(builder, &Stmt::Block(else_branch.clone()))?;
+                    self.compile_block(builder, else_branch)?;
                     let end = builder.code.len();
                     builder.code[jump_to_end] = Instruction::Jump(end);
                 } else {
@@ -832,7 +1033,7 @@ impl Compiler {
                 self.compile_expression(builder, condition)?;
                 let jump_if_false = builder.code.len();
                 builder.code.push(Instruction::JumpIfFalse(usize::MAX));
-                self.compile_statement(builder, &Stmt::Block(body.clone()))?;
+                self.compile_block(builder, body)?;
                 builder.code.push(Instruction::Jump(start));
                 let end = builder.code.len();
                 builder.code[jump_if_false] = Instruction::JumpIfFalse(end);
@@ -841,101 +1042,229 @@ impl Compiler {
         Ok(())
     }
 
+    fn compile_block(
+        &self,
+        builder: &mut Builder,
+        declarations: &[Declaration],
+    ) -> Result<(), FrontendError> {
+        builder.enter();
+        self.compile_declarations(builder, declarations, false)?;
+        builder.leave();
+        Ok(())
+    }
+
     fn compile_expression(
-        &mut self,
+        &self,
         builder: &mut Builder,
         expression: &Expr,
-    ) -> Result<(), FrontendError> {
-        match expression {
-            Expr::Literal { value, .. } => builder.code.push(Instruction::Const(value.clone())),
+    ) -> Result<Option<ValueType>, FrontendError> {
+        use ValueType::*;
+        let kind = match expression {
+            Expr::Literal { value, .. } => {
+                builder.code.push(Instruction::Const(value.clone()));
+                Some(value.kind())
+            }
             Expr::Variable { name, span } => {
-                let slot = builder.resolve(name).ok_or_else(|| FrontendError {
+                let binding = builder.resolve(name).ok_or_else(|| FrontendError {
                     message: format!("undefined variable `{}`", name),
                     span: *span,
                 })?;
-                builder.code.push(Instruction::Load(slot));
+                builder.code.push(Instruction::Load(binding.slot));
+                binding.annotation
             }
             Expr::Assign { name, value, span } => {
-                self.compile_expression(builder, value)?;
-                let slot = builder.resolve(name).ok_or_else(|| FrontendError {
+                let binding = builder.resolve(name).ok_or_else(|| FrontendError {
                     message: format!("undefined variable `{}`", name),
                     span: *span,
                 })?;
-                builder.code.push(Instruction::Store(slot));
-                builder.code.push(Instruction::Load(slot));
+                let kind = self.compile_expression(builder, value)?;
+                builder.enforce_type(kind, binding.annotation, expr_span(value))?;
+                builder.code.push(Instruction::Store(binding.slot));
+                builder.code.push(Instruction::Load(binding.slot));
+                binding.annotation.or(kind)
             }
             Expr::Unary { op, right, .. } => {
-                self.compile_expression(builder, right)?;
-                builder.code.push(match op {
-                    UnaryOp::Neg => Instruction::Neg,
-                    UnaryOp::Not => Instruction::Not,
-                });
+                let kind = self.compile_expression(builder, right)?;
+                let (instruction, result) = match op {
+                    UnaryOp::Neg => {
+                        require_type(kind, &[Number], expr_span(right))?;
+                        (Instruction::Neg, Number)
+                    }
+                    UnaryOp::Not => (Instruction::Not, Bool),
+                };
+                builder.code.push(instruction);
+                Some(result)
             }
             Expr::Binary {
                 left, op, right, ..
             } => {
-                self.compile_expression(builder, left)?;
-                self.compile_expression(builder, right)?;
-                builder.code.push(match op {
-                    BinaryOp::Add => Instruction::Add,
-                    BinaryOp::Sub => Instruction::Sub,
-                    BinaryOp::Mul => Instruction::Mul,
-                    BinaryOp::Div => Instruction::Div,
-                    BinaryOp::Eq => Instruction::Eq,
-                    BinaryOp::Ne => Instruction::Ne,
-                    BinaryOp::Lt => Instruction::Lt,
-                    BinaryOp::Le => Instruction::Le,
-                    BinaryOp::Gt => Instruction::Gt,
-                    BinaryOp::Ge => Instruction::Ge,
-                });
+                let left_kind = self.compile_expression(builder, left)?;
+                let right_kind = self.compile_expression(builder, right)?;
+                if !matches!(op, BinaryOp::Eq | BinaryOp::Ne) {
+                    require_type(left_kind, &[Number], expr_span(left))?;
+                    require_type(right_kind, &[Number], expr_span(right))?;
+                }
+                let (instruction, result) = match op {
+                    BinaryOp::Add => (Instruction::Add, Number),
+                    BinaryOp::Sub => (Instruction::Sub, Number),
+                    BinaryOp::Mul => (Instruction::Mul, Number),
+                    BinaryOp::Div => (Instruction::Div, Number),
+                    BinaryOp::Eq => (Instruction::Eq, Bool),
+                    BinaryOp::Ne => (Instruction::Ne, Bool),
+                    BinaryOp::Lt => (Instruction::Lt, Bool),
+                    BinaryOp::Le => (Instruction::Le, Bool),
+                    BinaryOp::Gt => (Instruction::Gt, Bool),
+                    BinaryOp::Ge => (Instruction::Ge, Bool),
+                };
+                builder.code.push(instruction);
+                Some(result)
             }
             Expr::Call {
                 callee,
                 arguments,
                 span,
             } => {
-                let name = if let Expr::Variable { name, .. } = callee.as_ref() {
-                    name.clone()
-                } else {
+                let Expr::Variable { name, .. } = callee.as_ref() else {
                     return Err(FrontendError {
                         message: "only named functions are callable".into(),
                         span: *span,
                     });
                 };
-                for argument in arguments {
-                    self.compile_expression(builder, argument)?;
+                self.compile_call(builder, name, arguments, *span)?
+            }
+            Expr::Array { items, .. } => {
+                for item in items {
+                    self.compile_expression(builder, item)?;
                 }
-                match name.as_str() {
-                    "print" => builder.code.push(Instruction::Print(arguments.len())),
-                    "emit" => builder.code.push(Instruction::Emit(arguments.len())),
-                    "clock" => {
-                        if !arguments.is_empty() {
-                            return Err(FrontendError {
-                                message: "clock expects no arguments".into(),
-                                span: *span,
-                            });
+                builder.code.push(Instruction::Array(items.len()));
+                Some(Array)
+            }
+            Expr::Object { fields, .. } => {
+                for (_, value) in fields {
+                    self.compile_expression(builder, value)?;
+                }
+                builder.code.push(Instruction::Object(
+                    fields.iter().map(|(name, _)| name.clone()).collect(),
+                ));
+                Some(Object)
+            }
+            Expr::Index { value, index, .. } => {
+                let receiver = self.compile_expression(builder, value)?;
+                require_type(receiver, &[Array, Object], expr_span(value))?;
+                let key = self.compile_expression(builder, index)?;
+                let expected: &[ValueType] = match receiver {
+                    Some(Array) => &[Number],
+                    Some(Object) => &[String],
+                    _ => &[Number, String],
+                };
+                require_type(key, expected, expr_span(index))?;
+                builder.code.push(Instruction::Index);
+                None
+            }
+        };
+        Ok(kind)
+    }
+
+    fn compile_call(
+        &self,
+        builder: &mut Builder,
+        name: &str,
+        arguments: &[Expr],
+        span: Span,
+    ) -> Result<Option<ValueType>, FrontendError> {
+        let kinds = arguments
+            .iter()
+            .map(|argument| self.compile_expression(builder, argument))
+            .collect::<Result<Vec<_>, _>>()?;
+        let argc = arguments.len();
+        let (instruction, result) = match name {
+            "print" => (Instruction::Print(argc), Some(ValueType::Null)),
+            "emit" => (Instruction::Emit(argc), Some(ValueType::Null)),
+            "clock" => {
+                require_arity(name, argc, 0, span)?;
+                (
+                    Instruction::Builtin(Builtin::Clock),
+                    Some(ValueType::Number),
+                )
+            }
+            "clear" | "cube" | "rotate" | "color" => (
+                Instruction::Render(name.into(), argc),
+                Some(ValueType::Null),
+            ),
+            _ => {
+                if let Some(signature) = self.names.get(name) {
+                    require_arity(name, argc, signature.params.len(), span)?;
+                    for ((argument, kind), expected) in
+                        arguments.iter().zip(kinds).zip(&signature.params)
+                    {
+                        if let Some(expected) = expected {
+                            require_type(kind, &[*expected], expr_span(argument))?;
                         }
-                        builder.code.push(Instruction::Const(Value::Number(0)));
                     }
-                    "clear" | "cube" | "rotate" | "color" => {
-                        builder
-                            .code
-                            .push(Instruction::Render(name, arguments.len()));
+                    (Instruction::Call(name.into(), argc), signature.result)
+                } else if let Some(function) = Builtin::named(name) {
+                    let expected = function.arguments();
+                    require_arity(name, argc, expected.len(), span)?;
+                    for ((argument, kind), expected) in arguments.iter().zip(kinds).zip(expected) {
+                        require_type(kind, expected, expr_span(argument))?;
                     }
-                    _ => {
-                        if !self.names.contains_key(&name) {
-                            return Err(FrontendError {
-                                message: format!("undefined function `{}`", name),
-                                span: *span,
-                            });
-                        }
-                        builder.code.push(Instruction::Call(name, arguments.len()));
+                    (Instruction::Builtin(function), Some(function.result()))
+                } else if matches!(name, "move" | "present") {
+                    require_arity(name, argc, if name == "move" { 4 } else { 0 }, span)?;
+                    for (argument, kind) in arguments.iter().zip(kinds) {
+                        require_type(kind, &[ValueType::Number], expr_span(argument))?;
                     }
+                    (
+                        Instruction::Render(name.into(), argc),
+                        Some(ValueType::Null),
+                    )
+                } else {
+                    return Err(FrontendError {
+                        message: format!("undefined function `{name}`"),
+                        span,
+                    });
                 }
             }
-        }
-        Ok(())
+        };
+        builder.code.push(instruction);
+        Ok(result)
     }
+}
+
+fn require_arity(
+    name: &str,
+    actual: usize,
+    expected: usize,
+    span: Span,
+) -> Result<(), FrontendError> {
+    if actual == expected {
+        return Ok(());
+    }
+    Err(FrontendError {
+        message: format!("function `{name}` expects {expected} arguments, got {actual}"),
+        span,
+    })
+}
+
+fn require_type(
+    actual: Option<ValueType>,
+    expected: &[ValueType],
+    span: Span,
+) -> Result<(), FrontendError> {
+    if let Some(actual) = actual {
+        if !expected.is_empty() && !expected.contains(&actual) {
+            let expected = expected
+                .iter()
+                .map(ToString::to_string)
+                .collect::<Vec<_>>()
+                .join(" or ");
+            return Err(FrontendError {
+                message: format!("expected {expected}, got {actual}"),
+                span,
+            });
+        }
+    }
+    Ok(())
 }
 
 pub fn compile(source: &str) -> Result<Bytecode, FrontendError> {
@@ -946,6 +1275,18 @@ pub fn compile(source: &str) -> Result<Bytecode, FrontendError> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn run(source: &str) -> Result<qian_vm::Vm, qian_vm::VmError> {
+        let bytecode = compile(source).unwrap();
+        let mut encoded = Vec::new();
+        bytecode.encode(&mut encoded).unwrap();
+        let decoded = Bytecode::decode_bytes(&encoded).unwrap();
+        assert_eq!(decoded, bytecode);
+        let mut vm = qian_vm::Vm::default();
+        vm.run(&decoded)?;
+        Ok(vm)
+    }
+
     #[test]
     fn parse_and_compile() {
         let b=compile("fn fib(n) { if n <= 1 { return n; } return fib(n-1)+fib(n-2); } let x=fib(6); print(x);").unwrap();
@@ -996,5 +1337,125 @@ mod tests {
         let mut vm = qian_vm::Vm::default();
         vm.run(&bytecode).unwrap();
         assert_eq!(vm.output, vec!["20", "3 10"]);
+    }
+
+    #[test]
+    fn collections_round_trip_with_preserved_evaluation_order_and_value_semantics() {
+        let vm = run(r#"
+            fn field(name) { print(name); return name; }
+            let original = {z: field("first"), a: field("second"), "nested": [10, {x: 3}, true]};
+            let updated = set(original, "nested", push(original.nested, 42));
+            print(original["nested"][1].x);
+            print(len(original.nested), len(updated.nested), updated.nested[3]);
+            print(keys(original), has(original, "a"), original.missing);
+            print(type(updated), str([1, false]), len("é"), abs(-9), min(2, 6), max(3, 1));
+            print({a: [true, 1]} == {a: [true, 1]});
+            let replacement = set_at(updated.nested, 0, 99);
+            print(replacement[0], updated.nested[0]);
+            print(clock() < clock());
+        "#)
+        .unwrap();
+        assert_eq!(
+            vm.output,
+            [
+                "first",
+                "second",
+                "3",
+                "3 4 42",
+                "[\"a\",\"nested\",\"z\"] true null",
+                "object [1,false] 1 9 2 3",
+                "true",
+                "99 10",
+                "true",
+            ]
+        );
+    }
+
+    #[test]
+    fn static_type_errors_report_operand_or_argument_span() {
+        for (source, line, column, message) in [
+            (
+                "let x: number = \"wrong\";",
+                1,
+                17,
+                "expected number, got string",
+            ),
+            (
+                "let value: string = \"x\";\nprint(value + 2);",
+                2,
+                7,
+                "expected number, got string",
+            ),
+            (
+                "fn f(x: number): number { return x; }\nf(true);",
+                2,
+                3,
+                "expected number, got bool",
+            ),
+            (
+                "fn f(): bool { return 1; }",
+                1,
+                23,
+                "expected bool, got number",
+            ),
+            ("[1][\"key\"];", 1, 5, "expected number, got string"),
+            ("[1][true];", 1, 5, "expected number, got bool"),
+            (
+                "len(1);",
+                1,
+                5,
+                "expected string or array or object, got number",
+            ),
+        ] {
+            let error = compile(source).unwrap_err();
+            assert_eq!(error.span, Span { line, column }, "{source}");
+            assert_eq!(error.message, message, "{source}");
+        }
+    }
+
+    #[test]
+    fn dynamic_values_are_checked_at_typed_boundaries() {
+        let vm = run(r#"
+            fn echo(x) { return x; }
+            fn double(n: number): number { return n * 2; }
+            let changing = 42;
+            changing = "text";
+            let typed: number = echo(21);
+            print(changing, double(typed));
+        "#)
+        .unwrap();
+        assert_eq!(vm.output, ["text 42"]);
+
+        for source in [
+            "fn echo(x) { return x; } let v: number = echo(false);",
+            "fn echo(x) { return x; } let v: number = 1; v = echo(false);",
+            "fn f(x: number) { return x; } let dynamic = false; f(dynamic);",
+            "fn echo(x) { return x; } fn f(): number { return echo(false); } f();",
+        ] {
+            assert_eq!(run(source).err().unwrap().0, "expected number, got bool");
+        }
+        assert_eq!(
+            run("print([10][-1]);").err().unwrap().0,
+            "array index -1 out of bounds"
+        );
+        assert_eq!(
+            run("let dynamic = 1; print(len(dynamic));")
+                .err()
+                .unwrap()
+                .0,
+            "len expects (string or array or object)"
+        );
+    }
+
+    #[test]
+    fn new_render_calls_keep_the_existing_event_format() {
+        let vm = run("move(1, 2, 3, 4); present();").unwrap();
+        assert_eq!(
+            vm.events,
+            [
+                r#"{"type":"render.move","args":[1,2,3,4]}"#,
+                r#"{"type":"render.present","args":[]}"#,
+            ]
+        );
     }
 }
