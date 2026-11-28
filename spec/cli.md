@@ -6,6 +6,7 @@
 qian run <file.qian> [--trace] [--json]
 qian compile <file.qian> -o <file.qbc>
 qian disasm <file.qbc>
+qian replay <file.qbc> <mask,mask,...>
 qian repl
 qian debug <file.qian> [--json]
 ```
@@ -21,12 +22,16 @@ qian debug <file.qian> [--json]
 | 命令 | 行为 |
 | --- | --- |
 | `step` | 执行一条指令 |
-| `frame` | 执行到 `present()`、断点或程序结束 |
+| `frame [mask]` | 设置当前按键值并执行到 `present()`、断点或程序结束。省略掩码时使用 0。 |
 | `continue` | 执行到断点或程序结束 |
 | `break <function>:<pc>` | 添加函数内指令序号断点 |
 | `quit` | 结束会话 |
 
-`debug --json` 在会话打开和每条命令结束后发送 `vm.state`。状态包括 `status`、`function`、`pc`、`instruction`、`instructions`、`stackDepth`、`callDepth`、`heapBytes`、`stack` 和 `locals`。`status` 为 `paused`、`finished` 或 `error`，会话级错误附有 `message`。
+`debug --json` 在会话打开和每条命令结束后发送 `vm.state`。状态包括 `status`、`function`、`pc`、`instruction`、`instructions`、`stackDepth`、`callDepth`、`heapBytes`、`stack`、`locals`、已提交的 `frame` 数和布尔值 `console`。`status` 为 `paused`、`finished` 或 `error`，错误信息附在 `message` 中。`step` 和 `continue` 沿用最近一次设置的掩码。游戏机调试器的单条命令最多推进 1,000,000 条指令，达到此上限时暂停并允许继续。
+
+## 卡带回放
+
+`qian replay` 对同一份字节码依次应用最多 4096 个十进制按键掩码，每个取值 0–31。每次 `present()` 后输出从 1 开始的帧编号、按键掩码与画面哈希。如果程序在输入序列用完前终止，回放返回运行时错误。 [游戏机规范](console.md)
 
 ## 退出码
 

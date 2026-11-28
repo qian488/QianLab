@@ -1209,8 +1209,20 @@ impl Compiler {
                         require_type(kind, expected, expr_span(argument))?;
                     }
                     (Instruction::Builtin(function), Some(function.result()))
-                } else if matches!(name, "move" | "present") {
-                    require_arity(name, argc, if name == "move" { 4 } else { 0 }, span)?;
+                } else {
+                    let expected = match name {
+                        "move" => 4,
+                        "pixel" => 3,
+                        "screen" => 1,
+                        "present" => 0,
+                        _ => {
+                            return Err(FrontendError {
+                                message: format!("undefined function `{name}`"),
+                                span,
+                            });
+                        }
+                    };
+                    require_arity(name, argc, expected, span)?;
                     for (argument, kind) in arguments.iter().zip(kinds) {
                         require_type(kind, &[ValueType::Number], expr_span(argument))?;
                     }
@@ -1218,11 +1230,6 @@ impl Compiler {
                         Instruction::Render(name.into(), argc),
                         Some(ValueType::Null),
                     )
-                } else {
-                    return Err(FrontendError {
-                        message: format!("undefined function `{name}`"),
-                        span,
-                    });
                 }
             }
         };
@@ -1457,5 +1464,83 @@ mod tests {
                 r#"{"type":"render.present","args":[]}"#,
             ]
         );
+    }
+
+    #[test]
+    fn console_calls_round_trip_with_frame_order_and_held_buttons() {
+        use qian_vm::{DisplayCommand, Execution, Vm};
+
+        let bytecode = compile(
+            "print(buttons(), frame()); screen(0); pixel(31, 19, 15); present();
+             print(buttons(), frame()); present(); print(buttons(), frame());",
+        )
+        .unwrap();
+        let mut encoded = Vec::new();
+        bytecode.encode(&mut encoded).unwrap();
+        let bytecode = Bytecode::decode_bytes(&encoded).unwrap();
+        let mut vm = Vm::default();
+        vm.set_display_capture(true);
+        let mut execution = Execution::start(&bytecode).unwrap();
+
+        while execution.frame() == 0 {
+            assert!(execution.step(&mut vm).unwrap().is_none());
+        }
+        assert_eq!(
+            vm.drain_display().collect::<Vec<_>>(),
+            [
+                DisplayCommand::Screen(0),
+                DisplayCommand::Pixel {
+                    x: 31,
+                    y: 19,
+                    color: 15,
+                },
+                DisplayCommand::Present,
+            ]
+        );
+        execution.set_buttons(0b1111_0001);
+        vm.capture_render_events = false;
+        while execution.step(&mut vm).unwrap().is_none() {}
+        assert_eq!(execution.frame(), 2);
+        assert_eq!(vm.output, ["0 0", "17 1", "17 2"]);
+        assert_eq!(vm.take_display(), [DisplayCommand::Present]);
+        assert_eq!(
+            vm.events,
+            [
+                r#"{"type":"render.screen","args":[0]}"#,
+                r#"{"type":"render.pixel","args":[31,19,15]}"#,
+                r#"{"type":"render.present","args":[]}"#,
+            ]
+        );
+    }
+
+    #[test]
+    fn console_calls_reject_invalid_arguments() {
+        for (source, message) in [
+            ("frame(1);", "function `frame` expects 0 arguments, got 1"),
+            (
+                "pixel(1, 2);",
+                "function `pixel` expects 3 arguments, got 2",
+            ),
+            ("screen(true);", "expected number, got bool"),
+        ] {
+            assert_eq!(compile(source).unwrap_err().message, message);
+        }
+
+        for (source, message) in [
+            ("pixel(-1, 0, 1);", "pixel x must be an integer in 0..31"),
+            ("pixel(32, 0, 1);", "pixel x must be an integer in 0..31"),
+            ("pixel(0, 20, 1);", "pixel y must be an integer in 0..19"),
+            (
+                "pixel(0, 0, 16);",
+                "pixel color must be an integer in 0..15",
+            ),
+            ("screen(16);", "screen color must be an integer in 0..15"),
+            (
+                "fn color_value(c) { return c; } screen(color_value(false));",
+                "screen color must be an integer in 0..15",
+            ),
+        ] {
+            assert_eq!(run(source).err().unwrap().0, message);
+        }
     }
 }

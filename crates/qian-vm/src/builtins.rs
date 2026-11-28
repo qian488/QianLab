@@ -18,10 +18,12 @@ pub enum Builtin {
     Max,
     SetAt,
     Clock,
+    Buttons,
+    Frame,
 }
 
 impl Builtin {
-    const ALL: [Self; 12] = [
+    const ALL: [Self; 14] = [
         Self::Len,
         Self::Push,
         Self::Keys,
@@ -34,6 +36,8 @@ impl Builtin {
         Self::Max,
         Self::SetAt,
         Self::Clock,
+        Self::Buttons,
+        Self::Frame,
     ];
 
     pub fn named(name: &str) -> Option<Self> {
@@ -60,6 +64,8 @@ impl Builtin {
             Self::Max => "max",
             Self::SetAt => "set_at",
             Self::Clock => "clock",
+            Self::Buttons => "buttons",
+            Self::Frame => "frame",
         }
     }
 
@@ -75,14 +81,20 @@ impl Builtin {
             Self::Str | Self::Type => &[&[]],
             Self::Abs => &[&[Number]],
             Self::Min | Self::Max => &[&[Number], &[Number]],
-            Self::Clock => &[],
+            Self::Clock | Self::Buttons | Self::Frame => &[],
         }
     }
 
     pub fn result(self) -> ValueType {
         use ValueType::*;
         match self {
-            Self::Len | Self::Abs | Self::Min | Self::Max | Self::Clock => Number,
+            Self::Len
+            | Self::Abs
+            | Self::Min
+            | Self::Max
+            | Self::Clock
+            | Self::Buttons
+            | Self::Frame => Number,
             Self::Push | Self::Keys | Self::SetAt => Array,
             Self::Has => Bool,
             Self::Set => Object,
@@ -94,6 +106,8 @@ impl Builtin {
         self,
         mut arguments: Vec<Value>,
         instructions: usize,
+        buttons: u8,
+        frame: i64,
     ) -> Result<Value, VmError> {
         match (self, arguments.as_mut_slice()) {
             (Self::Len, [value]) => {
@@ -144,6 +158,8 @@ impl Builtin {
             (Self::Clock, []) => Ok(Value::Number(
                 i64::try_from(instructions).unwrap_or(i64::MAX),
             )),
+            (Self::Buttons, []) => Ok(Value::Number(i64::from(buttons))),
+            (Self::Frame, []) => Ok(Value::Number(frame)),
             _ => Err(self.type_error()),
         }
     }

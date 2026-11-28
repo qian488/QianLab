@@ -1,4 +1,5 @@
 import { createRenderer } from "../renderer/index.js";
+import { createConsoleControls, createConsoleDisplay } from "./console.js";
 import { parseEvents } from "./events.js";
 
 const ui = Object.fromEntries([
@@ -6,13 +7,16 @@ const ui = Object.fromEntries([
   "exampleSelect", "clearLogButton", "eventLog", "runStatus", "statusDot", "sceneLabel", "eventProgress",
   "errorBanner", "webglError", "frameValue", "drawValue", "instructionValue", "stackValue", "callValue",
   "heapValue", "locationValue", "operationValue", "stackContents", "localsContents", "outputLog",
+  "consoleCanvas", "consoleStage", "consoleControls", "frameButton", "downloadButton",
 ].map((id) => [id, document.getElementById(id)]));
 
-const frameDelay = 140;
 const examples = new Map([
+  ["lantern.qian", "灯径 · Lantern"],
   ["scene.qian", "旋转立方体"],
   ["pixel-orbit.qian", "像素轨道"],
 ]);
+const consoleDisplay = createConsoleDisplay(ui.consoleCanvas);
+const controls = createConsoleControls(ui.consoleCanvas, ui.consoleControls);
 let renderer;
 let session;
 let state;
@@ -24,6 +28,8 @@ let timer;
 let playing = false;
 let busy = false;
 let finished = false;
+let consoleMode = false;
+let sourceName = "cartridge.qian";
 
 function showError(message = "") {
   ui.errorBanner.textContent = message;
@@ -37,11 +43,35 @@ function showStatus(status) {
   ui.runButton.disabled = playing || busy || invalidRecording;
   ui.pauseButton.disabled = !playing;
   ui.stepButton.disabled = playing || busy || finished || invalidRecording;
+  ui.frameButton.disabled = ui.stepButton.disabled;
+  ui.downloadButton.disabled = ui.sourceInput.dataset.mode !== "qian" || !ui.sourceInput.value.trim();
 }
 
 function draw() {
+  if (consoleMode) {
+    ui.drawValue.textContent = String(consoleDisplay.drawCalls);
+    return;
+  }
   renderer?.render();
   ui.drawValue.textContent = String(renderer?.drawCalls ?? 0);
+}
+
+function showConsole(visible) {
+  consoleMode = visible;
+  ui.consoleStage.hidden = !visible;
+  ui.frameButton.hidden = !visible;
+  ui.glCanvas.hidden = visible;
+  ui.webglError.hidden = visible || !ui.webglError.textContent;
+}
+
+function activateConsole() {
+  if (consoleMode) return;
+  showConsole(true);
+  if (playing && [ui.runButton, document.body].includes(document.activeElement)) ui.consoleCanvas.focus();
+}
+
+function isConsoleEvent(event) {
+  return event.type === "render.screen" || event.type === "render.pixel";
 }
 
 function updateMetrics() {
@@ -64,22 +94,22 @@ function clearLog() {
   ui.eventLog.replaceChildren(item);
 }
 
-function appendLog(event) {
-  ui.eventLog.querySelector(".empty")?.remove();
+function logItem(event) {
   const item = document.createElement("li");
   const type = document.createElement("span");
   const details = document.createElement("span");
   type.textContent = event.type;
   details.textContent = `帧 ${event.frame ?? frame}`;
   item.append(type, details);
-  ui.eventLog.prepend(item);
-  while (ui.eventLog.children.length > 30) ui.eventLog.lastElementChild.remove();
+  return item;
 }
 
 function applyEvents(events) {
+  const logEvents = [];
   for (const event of events) {
     if (event.type === "vm.state") {
       state = event;
+      if (event.console === true) activateConsole();
       finished = event.status === "finished" || event.status === "error";
       if (event.status === "error") showError(event.message);
       continue;
@@ -94,9 +124,17 @@ function applyEvents(events) {
       const retained = output.slice(-16000);
       ui.outputLog.textContent = retained.length < output.length ? `…\n${retained}` : retained;
     }
+    if (isConsoleEvent(event)) activateConsole();
+    if (consoleMode) consoleDisplay.applyEvent(event);
     renderer?.applyEvent(event);
     if (!recording) cursor += 1;
-    appendLog(event);
+    logEvents.push(event.frame == null ? { ...event, frame } : event);
+  }
+  if (logEvents.length) {
+    ui.eventLog.querySelector(".empty")?.remove();
+    const recent = logEvents.slice(-30).reverse().map(logItem);
+    ui.eventLog.prepend(...recent);
+    while (ui.eventLog.children.length > 30) ui.eventLog.lastElementChild.remove();
   }
   updateMetrics();
   draw();
@@ -120,6 +158,8 @@ function resetScene() {
   cursor = 0;
   frame = 0;
   renderer?.reset();
+  consoleDisplay.reset();
+  controls.reset();
   ui.outputLog.textContent = "";
   clearLog();
   showError();
@@ -149,8 +189,12 @@ async function advance(command = "step") {
   showStatus(playing ? "运行中" : "执行中");
   try {
     if (recording) {
-      cursor += 1;
-      applyEvents([recording[cursor - 1]]);
+      const start = cursor;
+      do {
+        cursor += 1;
+      } while (consoleMode && command === "frame" && cursor < recording.length &&
+        recording[cursor - 1].type !== "render.present");
+      applyEvents(recording.slice(start, cursor));
       finished = cursor === recording.length;
     } else {
       if (!session) {
@@ -166,7 +210,8 @@ async function advance(command = "step") {
         applyEvents(initial.events);
       }
       if (session && !finished) {
-        const result = await requestEvents(`/api/session/${session}/${command}`);
+        const input = consoleMode && command === "frame" ? `?buttons=${controls.sample()}` : "";
+        const result = await requestEvents(`/api/session/${session}/${command}${input}`);
         if (activeGeneration !== generation) return;
         applyEvents(result.events);
         if (finished) session = undefined;
@@ -184,16 +229,18 @@ async function advance(command = "step") {
       busy = false;
       if (finished) playing = false;
       showStatus(!ui.errorBanner.hidden ? "执行出错" : finished ? "执行完成" : playing ? "运行中" : "已暂停");
-      if (playing) timer = setTimeout(() => void advance("frame"), frameDelay);
+      if (playing) timer = setTimeout(() => void advance("frame"), consoleMode ? 100 : 140);
     }
   }
 }
 
-function setSource(source, label, mode = "qian") {
+function setSource(source, label, mode = "qian", filename = label) {
   recording = mode === "events" ? parseEvents(source) : null;
+  sourceName = filename;
   ui.sourceInput.value = source;
   ui.sourceInput.dataset.mode = mode;
   ui.sceneLabel.textContent = label;
+  showConsole(Boolean(recording?.some(isConsoleEvent)));
   resetScene();
 }
 
@@ -207,7 +254,7 @@ async function loadExample(filename) {
     if (!response.ok) throw new Error("无法载入示例。");
     const source = await response.text();
     if (activeGeneration === generation) {
-      setSource(source, examples.get(filename));
+      setSource(source, examples.get(filename), "qian", filename);
       await advance("frame");
     }
   } catch (error) {
@@ -221,6 +268,7 @@ async function loadExample(filename) {
 
 ui.runButton.addEventListener("click", () => {
   if (finished) resetScene();
+  if (consoleMode) ui.consoleCanvas.focus();
   playing = true;
   void advance("frame");
 });
@@ -230,19 +278,35 @@ ui.pauseButton.addEventListener("click", () => {
   showStatus(busy ? "正在暂停" : "已暂停");
 });
 ui.stepButton.addEventListener("click", () => void advance());
+ui.frameButton.addEventListener("click", () => {
+  ui.consoleCanvas.focus();
+  void advance("frame");
+});
 ui.resetButton.addEventListener("click", resetScene);
 ui.clearLogButton.addEventListener("click", clearLog);
+ui.downloadButton.addEventListener("click", () => {
+  const file = new Blob([ui.sourceInput.value], { type: "text/plain;charset=utf-8" });
+  const url = URL.createObjectURL(file);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = sourceName;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
 ui.exampleSelect.addEventListener("change", () => {
   const { value } = ui.exampleSelect;
   if (examples.has(value)) void loadExample(value);
   ui.exampleSelect.value = "";
 });
 ui.sourceInput.addEventListener("input", () => {
+  showConsole(false);
   resetScene();
   if (ui.sourceInput.dataset.mode === "events") {
     try {
       recording = parseEvents(ui.sourceInput.value);
+      showConsole(recording.some(isConsoleEvent));
       updateMetrics();
+      showStatus("就绪");
     } catch (error) {
       recording = null;
       finished = true;
@@ -254,15 +318,22 @@ ui.sourceInput.addEventListener("input", () => {
 ui.fileInput.addEventListener("change", async () => {
   const file = ui.fileInput.files?.[0];
   if (!file) return;
-  const activeGeneration = generation;
   ui.fileInput.value = "";
+  resetScene();
+  busy = true;
+  showStatus("载入文件中");
+  const activeGeneration = generation;
   try {
     const source = await file.text();
     if (activeGeneration === generation) {
       setSource(source, file.name, file.name.toLowerCase().endsWith(".qian") ? "qian" : "events");
     }
   } catch (error) {
-    if (activeGeneration === generation) showError(error.message);
+    if (activeGeneration === generation) {
+      busy = false;
+      showError(error.message);
+      showStatus("载入失败");
+    }
   }
 });
 
@@ -274,4 +345,5 @@ try {
   ui.webglError.hidden = false;
 }
 window.addEventListener("pagehide", resetScene);
-void loadExample("scene.qian");
+const example = new URLSearchParams(location.search).get("example");
+void loadExample(example === "lantern" ? "lantern.qian" : "scene.qian");

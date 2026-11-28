@@ -5,9 +5,10 @@ use std::fs;
 use std::io::{self, Write};
 
 mod debug;
+mod replay;
 
 fn usage() {
-    eprintln!("qian run <file.qian> [--trace] [--json]\nqian debug <file.qian> [--json]\nqian compile <file.qian> -o <file.qbc>\nqian disasm <file.qbc>\nqian repl");
+    eprintln!("qian run <file.qian> [--trace] [--json]\nqian debug <file.qian> [--json]\nqian compile <file.qian> -o <file.qbc>\nqian replay <file.qbc> <mask,mask,...>\nqian disasm <file.qbc>\nqian repl");
 }
 
 fn main() {
@@ -60,6 +61,10 @@ fn main() {
                 _ => Err((2, "usage: qian debug <file.qian> [--json]".into())),
             },
             None => Err((2, "usage: qian debug <file.qian> [--json]".into())),
+        },
+        "replay" => match (args.next(), args.next(), args.next()) {
+            (Some(path), Some(masks), None) => replay::run(&path, &masks),
+            _ => Err((2, "usage: qian replay <file.qbc> <mask,mask,...>".into())),
         },
         "repl" => repl(),
         _ => {
@@ -114,9 +119,13 @@ fn compile_file(path: &str, out: &str) -> Result<(), (i32, String)> {
     bc.encode(&mut file).map_err(|e| (2, e.to_string()))?;
     Ok(())
 }
-fn disasm_file(path: &str) -> Result<(), (i32, String)> {
+fn load_bytecode(path: &str) -> Result<Bytecode, (i32, String)> {
     let data = fs::read(path).map_err(|e| (2, e.to_string()))?;
-    let bc = Bytecode::decode(&data[..]).map_err(|e| (3, format!("invalid bytecode: {}", e)))?;
+    Bytecode::decode_bytes(&data).map_err(|e| (3, format!("invalid bytecode: {}", e)))
+}
+
+fn disasm_file(path: &str) -> Result<(), (i32, String)> {
+    let bc = load_bytecode(path)?;
     print!("{}", bc.disassemble());
     Ok(())
 }

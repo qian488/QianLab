@@ -1,6 +1,6 @@
 # Qian Lab 千言实验室
 
-Qian Lab 是一个用 AI 辅助探索底层技术的渐进式实验产品。用户编写 `.qian` 脚本，脚本经过词法分析、递归下降解析和字节码编译后运行在自研虚拟机中。虚拟机的执行状态可以被浏览器中的原生 WebGL 渲染管线观察。后续实验把相同的底层概念延伸到 C 或 Rust 编写的极简内核，并在 QEMU 中启动。
+Qian Lab 是一台用 `.qian` 编写游戏的虚拟游戏机，也是一个底层技术实验项目。Playground 可以试玩、编辑和分享卡带，并查看脚本的执行过程。QEMU 中的 Rust 内核复用同一套 Qian VM，通过 VGA 显示卡带画面。 [游戏机路线图](docs/14-console-roadmap.md)
 
 ## 先读什么
 
@@ -33,7 +33,7 @@ cargo run -p qian-cli -- debug examples/scene.qian
 
 示例输出 `hello 42`。在调试器中输入 `step` 执行一条指令，输入 `continue` 继续，输入 `break main:0` 注册指令地址断点。调试器显示操作数栈和局部变量。脚本支持数组、对象、可选类型标注和内置函数。 [CLI 契约](spec/cli.md) · [语言规范](docs/04-language-spec.md)
 
-## 运行 Web Playground
+## 玩和编辑《灯径》
 
 本地服务使用 Rust CLI 执行编辑器中的完整 Qian 脚本。页面可以逐帧运行、暂停、单步和回放 CLI 导出的事件。
 
@@ -42,14 +42,23 @@ cargo build -p qian-cli
 npm start --prefix web
 ```
 
-打开 [Playground](http://127.0.0.1:5173/web/playground/)，在示例菜单选择「像素轨道」查看三个方块参与的 16 帧动画。 [Web 使用说明](web/README.md)
+在 [Playground](http://127.0.0.1:5173/) 打开原创迷宫《灯径》，点击运行，按空格开始。用方向键或 WASD 收集三盏灯并走到出口。点击「下载 .qian」可分享编辑后的卡带。示例菜单也可以打开原有 WebGL 动画。 [Web 使用说明](web/README.md) · [游戏源码](examples/lantern.qian)
+
+## 分发独立播放器
+
+```sh
+rustup target add wasm32-unknown-unknown
+python tools/build_player.py
+python -m http.server 5180 --bind 127.0.0.1 --directory web/dist
+```
+
+[独立播放器](http://127.0.0.1:5180/player/) 可打开 .qian、.qbc 和 .qcart。编译与执行都在浏览器内完成。看到「可离线游玩」后，可以断网刷新并载入本地卡带。生成的 `web/dist/player/` 可直接放到静态 HTTPS 站点。 [卡带规范](spec/console.md)
 
 ## 启动 QEMU 裸机实验
 
 ```sh
-python os/build.py run
-python os/build.py smoke --count 5
+python os/build.py run --cartridge
 ```
 
-内核从 BIOS 镜像启动，运行同源 Qian VM 并串口输出 `42`。方向键或 WASD 移动 VGA 方块，空格换色，F1 演示 CPU 异常。 [安装与操作](os/README.md) · [实现和验证状态](docs/IMPLEMENTATION_STATUS.md)
+内核从 BIOS 镜像启动，用同一套 Qian VM 运行《灯径》，画面输出到 VGA。可指定自己的 `.qian` 或预编译的 `.qbc`。 [安装与操作](os/README.md) · [游戏机规范](spec/console.md) · [产品路线图](docs/14-console-roadmap.md)
 

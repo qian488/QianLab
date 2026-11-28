@@ -18,9 +18,11 @@ const routes = new Map([
   ["/web/playground/", ["playground/index.html", "text/html"]],
   ["/web/playground/styles.css", ["playground/styles.css", "text/css"]],
   ["/web/playground/app.js", ["playground/app.js", "text/javascript"]],
+  ["/web/playground/console.js", ["playground/console.js", "text/javascript"]],
   ["/web/playground/events.js", ["playground/events.js", "text/javascript"]],
   ["/web/playground/scene.qian", ["playground/scene.qian", "text/plain"]],
   ["/web/playground/pixel-orbit.qian", ["playground/pixel-orbit.qian", "text/plain"]],
+  ["/web/playground/lantern.qian", ["../examples/lantern.qian", "text/plain"]],
   ["/web/renderer/index.js", ["renderer/index.js", "text/javascript"]],
   ["/web/README.md", ["README.md", "text/plain"]],
 ]);
@@ -112,6 +114,11 @@ async function runCommand(id, command, response) {
   startExpiration(id, entry);
   try {
     const { data, state } = await entry.debugger.exchange(command);
+    if (state.status === "paused" && state.message) {
+      closeSession(id);
+      sendJson(response, 422, { message: state.message });
+      return;
+    }
     if (state.status !== "paused") closeSession(id);
     send(response, 200, "application/x-ndjson", data);
   } catch (error) {
@@ -127,9 +134,9 @@ async function route(request, response) {
     return;
   }
 
-  const pathname = new URL(request.url, origin).pathname;
+  const { pathname, searchParams } = new URL(request.url, origin);
   if (request.method === "GET" && pathname === "/") {
-    response.writeHead(302, { Location: "/web/playground/" }).end();
+    response.writeHead(302, { Location: "/web/playground/?example=lantern" }).end();
     return;
   }
   if (request.method === "GET" && routes.has(pathname)) {
@@ -172,7 +179,16 @@ async function route(request, response) {
       sendJson(response, 403, { message: "请通过 Playground 页面发送调试命令。" });
       return;
     }
-    await runCommand(sessionPath[1], sessionPath[2], response);
+    let command = sessionPath[2];
+    const buttons = searchParams.get("buttons");
+    if (buttons !== null) {
+      if (command !== "frame" || !/^(?:[0-9]|[12][0-9]|3[01])$/.test(buttons)) {
+        sendJson(response, 400, { message: "按键掩码必须是 0 到 31 的整数，仅用于逐帧执行。" });
+        return;
+      }
+      command = `frame ${buttons}`;
+    }
+    await runCommand(sessionPath[1], command, response);
     return;
   }
   sendJson(response, 404, { message: "页面或 API 路径不存在。" });

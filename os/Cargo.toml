@@ -6,6 +6,7 @@ publish = false
 
 [build-dependencies]
 qian-frontend = { path = "../crates/qian-frontend" }
+qian-vm = { path = "../crates/qian-vm" }
 
 [dependencies]
 qian-vm = { path = "../crates/qian-vm", default-features = false }

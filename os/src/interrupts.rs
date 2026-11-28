@@ -1,6 +1,6 @@
 use core::arch::{asm, global_asm};
 use core::fmt::Write;
-use core::sync::atomic::{AtomicU64, AtomicU8, AtomicUsize, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
 use crate::{halt, inb, outb, Serial};
 
@@ -14,6 +14,8 @@ static TICKS: AtomicU64 = AtomicU64::new(0);
 static KEY_QUEUE: [AtomicU8; KEY_QUEUE_SIZE] = [const { AtomicU8::new(0) }; KEY_QUEUE_SIZE];
 static KEY_HEAD: AtomicUsize = AtomicUsize::new(0);
 static KEY_TAIL: AtomicUsize = AtomicUsize::new(0);
+static KEY_EXTENDED: AtomicBool = AtomicBool::new(false);
+static KEYS_HELD: AtomicU16 = AtomicU16::new(0);
 
 extern "C" {
     static qian_interrupt_handlers: [usize; IRQ_BASE as usize + 2];
@@ -106,6 +108,36 @@ pub fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed)
 }
 
+pub fn buttons() -> u8 {
+    let keys = KEYS_HELD.load(Ordering::Relaxed);
+    // Arrows and their WASD aliases have separate held-key slots.
+    ((keys | (keys >> 5)) & 0x1f) as u8
+}
+
+fn track_key(code: u8) {
+    if code == 0xe0 {
+        KEY_EXTENDED.store(true, Ordering::Relaxed);
+        return;
+    }
+    let held = match (KEY_EXTENDED.swap(false, Ordering::Relaxed), code & 0x7f) {
+        (true, 0x48) => 1,
+        (true, 0x50) => 2,
+        (true, 0x4b) => 4,
+        (true, 0x4d) => 8,
+        (false, 0x39) => 16,
+        (false, 0x11) => 1 << 5,
+        (false, 0x1f) => 2 << 5,
+        (false, 0x1e) => 4 << 5,
+        (false, 0x20) => 8 << 5,
+        _ => return,
+    };
+    if code & 0x80 == 0 {
+        KEYS_HELD.fetch_or(held, Ordering::Relaxed);
+    } else {
+        KEYS_HELD.fetch_and(!held, Ordering::Relaxed);
+    }
+}
+
 pub fn key() -> Option<u8> {
     let tail = KEY_TAIL.load(Ordering::Relaxed);
     if tail == KEY_HEAD.load(Ordering::Acquire) {
@@ -133,6 +165,7 @@ extern "C" fn qian_interrupt_dispatch(vector: u64, error: u64, instruction: u64)
         }
         33 => {
             let code = inb(0x60);
+            track_key(code);
             // Set-1 releases and extended prefixes have the high bit set.
             // Movement accepts the make byte shared by arrows and the keypad.
             if code & 0x80 == 0 {

@@ -1,0 +1,67 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>Qian Game Player</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="heading">
+        <h1>Qian Game Player</h1>
+        <span>32 × 20 <span aria-hidden="true">·</span> 16 色
+          <span id="offlineStatus" role="status" hidden><span aria-hidden="true">·</span> 可离线游玩</span>
+        </span>
+      </header>
+
+      <div class="workspace">
+        <section class="stage" aria-label="游戏画面">
+          <div class="screen">
+            <canvas id="gameCanvas" width="32" height="20" tabindex="0" aria-label="虚拟游戏机画面"
+              aria-describedby="controlsHint"></canvas>
+          </div>
+          <div class="game-controls" id="gameControls">
+            <div class="direction-buttons" role="group" aria-label="方向">
+              <button data-button="4" aria-label="向左">←</button>
+              <button data-button="1" aria-label="向上">↑</button>
+              <button data-button="2" aria-label="向下">↓</button>
+              <button data-button="8" aria-label="向右">→</button>
+            </div>
+            <button class="action" data-button="16">动作</button>
+          </div>
+          <p class="hint" id="controlsHint">点击运行后，用方向键或 WASD 移动，空格或回车执行动作。也可点按屏幕按键。</p>
+        </section>
+
+        <section class="panel" aria-label="游戏与运行控制">
+          <div class="cartridge">
+            <h2 id="gameTitle">灯径 · Lantern</h2>
+            <p id="gameDescription">收集三盏灯，再穿过出口。</p>
+          </div>
+          <div class="metrics">
+            <output id="gameStatus" aria-live="polite">正在载入游戏</output>
+            <span>第 <output id="gameFrame" aria-live="off">0</output> 帧</span>
+          </div>
+          <div class="toolbar" aria-label="运行控制">
+            <button class="primary" id="runButton" disabled>运行</button>
+            <button id="pauseButton" disabled>暂停</button>
+            <button id="frameButton" disabled>下一帧</button>
+            <button id="resetButton" disabled>重置</button>
+          </div>
+          <div id="gameError" class="error" role="alert" hidden></div>
+
+          <div class="files">
+            <label class="file-button">载入游戏
+              <input id="fileInput" type="file" accept=".qian,.qbc,.qcart" />
+            </label>
+            <button id="downloadButton" disabled>下载卡带</button>
+            <button id="lanternButton">打开《灯径》</button>
+          </div>
+          <p class="hint formats"><code>.qian</code> <code>.qbc</code> <code>.qcart</code></p>
+          <pre id="gameOutput" aria-label="游戏输出" hidden></pre>
+        </section>
+      </div>
+    </main>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

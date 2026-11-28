@@ -6,9 +6,40 @@ fn main() {
     for path in ["demo.qian", "kernel.ld"] {
         println!("cargo:rerun-if-changed={path}");
     }
-    let source = fs::read_to_string("demo.qian").expect("read the bare-metal demo");
-    let bytecode = qian_frontend::compile(&source).expect("compile the bare-metal demo");
     let out = PathBuf::from(env::var_os("OUT_DIR").expect("Cargo build output directory"));
-    let file = File::create(out.join("demo.qbc")).expect("create embedded bytecode");
+    compile("demo.qian".into(), out.join("demo.qbc"));
+
+    println!("cargo:rerun-if-env-changed=QIAN_OS_CARTRIDGE");
+    let embedded = out.join("cartridge.qbc");
+    if let Some(path) = env::var_os("QIAN_OS_CARTRIDGE").map(PathBuf::from) {
+        println!("cargo:rerun-if-changed={}", path.display());
+        if path.extension().is_some_and(|extension| extension == "qbc") {
+            let bytes = fs::read(&path).expect("read cartridge bytecode");
+            qian_vm::Bytecode::decode_bytes(&bytes).expect("validate cartridge bytecode");
+            fs::write(embedded, bytes).expect("embed cartridge bytecode");
+        } else {
+            compile(path, embedded);
+        }
+    } else {
+        fs::write(embedded, []).expect("create empty cartridge placeholder");
+    }
+
+    println!("cargo:rerun-if-env-changed=QIAN_OS_REPLAY");
+    let masks: Vec<u8> = match env::var("QIAN_OS_REPLAY") {
+        Ok(masks) => masks
+            .split(',')
+            .map(|mask| mask.parse().expect("parse replay button mask"))
+            .collect(),
+        Err(_) => Vec::new(),
+    };
+    fs::write(out.join("replay.bin"), masks).expect("embed replay buttons");
+}
+
+fn compile(path: PathBuf, output: PathBuf) {
+    let source =
+        fs::read_to_string(&path).unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let bytecode = qian_frontend::compile(&source)
+        .unwrap_or_else(|error| panic!("{}: {error}", path.display()));
+    let file = File::create(output).expect("create embedded bytecode");
     bytecode.encode(file).expect("write embedded bytecode");
 }

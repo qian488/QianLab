@@ -1,0 +1,48 @@
+:root {
+  color-scheme: dark;
+  font-family: "DM Sans", "Segoe UI", sans-serif;
+  color: #eef1ff;
+  background: #0b0e17;
+  --muted: #a6b0c7;
+  --accent: #ffdc74;
+  --panel: #141a2a;
+  --line: #35405c;
+}
+
+* { box-sizing: border-box; }
+[hidden] { display: none !important; }
+body { margin: 0; min-width: 280px; }
+button, input { font: inherit; }
+button, .file-button { display: inline-grid; place-items: center; min-height: 42px; border: 1px solid var(--line); border-radius: 8px; padding: 8px 12px; color: inherit; background: #202942; cursor: pointer; }
+button:disabled { opacity: .42; cursor: default; }
+button:not(:disabled):hover, .file-button:hover { border-color: var(--accent); }
+.primary { background: var(--accent); border-color: var(--accent); color: #1b170b; font-weight: 700; }
+:focus-visible, .file-button:focus-within { outline: 2px solid var(--accent); outline-offset: 4px; }
+.shell { max-width: 1120px; margin: 0 auto; padding: clamp(22px, 5vw, 58px) clamp(13px, 3.8vw, 40px); }
+.heading { display: flex; align-items: baseline; justify-content: space-between; gap: 12px; margin-bottom: 20px; flex-wrap: wrap; }
+h1 { margin: 0; font: 700 clamp(26px, 5.5vw, 48px)/1.05 "Archivo", "Segoe UI", sans-serif; letter-spacing: -.04em; }
+.heading span, .metrics { color: var(--muted); font: 12px/1.5 "IBM Plex Mono", Consolas, monospace; }
+.workspace { display: grid; grid-template-columns: minmax(0, 1fr) minmax(252px, 310px); gap: 18px; align-items: start; }
+.stage, .panel { border: 1px solid var(--line); border-radius: 14px; background: var(--panel); }
+.stage { padding: clamp(12px, 2.8vw, 24px); }
+.screen { border: 1px solid #414e73; border-radius: 8px; background: #000; padding: 3px; }
+canvas { display: block; width: 100%; height: auto; aspect-ratio: 8 / 5; image-rendering: pixelated; }
+.game-controls { display: flex; justify-content: space-between; align-items: center; gap: 8px; margin-top: 16px; flex-wrap: wrap; }
+.direction-buttons { display: flex; gap: 5px; }
+.game-controls button { min-width: 43px; min-height: 44px; padding: 6px 10px; font-weight: 700; touch-action: none; user-select: none; }
+.direction-buttons button { font-size: 19px; }
+.action { color: var(--accent); }
+.hint { color: var(--muted); font-size: 12px; margin: 10px 0 0; line-height: 1.6; }
+.panel { min-width: 0; padding: 20px; overflow-wrap: anywhere; }
+.cartridge h2 { margin: 0 0 7px; font-size: 23px; }
+.cartridge p { margin: 0; color: var(--muted); font-size: 14px; line-height: 1.5; }
+.metrics { margin-top: 17px; display: flex; gap: 6px; justify-content: space-between; }
+.toolbar { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 7px; margin-top: 10px; }
+.files { display: flex; flex-wrap: wrap; gap: 7px; border-top: 1px solid var(--line); margin-top: 18px; padding-top: 15px; }
+.file-button { position: relative; }
+.file-button input { position: absolute; width: 1px; height: 1px; opacity: 0; }
+.formats code { display: inline-block; margin-right: 4px; }
+pre, .error { margin: 12px 0 0; padding: 10px; border-radius: 7px; max-height: 150px; overflow: auto; white-space: pre-wrap; font: 12px/1.5 "IBM Plex Mono", Consolas, monospace; }
+pre { background: #0d1321; color: #d7e0f7; }
+.error { background: #391d2c; color: #ffbdc7; border: 1px solid #8a4f65; }
+@media (max-width: 720px) { .workspace { grid-template-columns: minmax(0, 1fr); } }

@@ -7,11 +7,24 @@ cargo build -p qian-cli
 npm start --prefix web
 ```
 
-打开 <http://127.0.0.1:5173/web/playground/>。标签页初次打开时运行示例到第一帧并暂停。编辑器可以输入完整的 Qian 程序，也可载入 `.qian` 文件。脚本由本机 `qian debug` 执行，页面使用原生 WebGL 绘制事件，并显示 VM 指令、栈、变量和输出。
+打开 <http://127.0.0.1:5173/> 进入《灯径》（Lantern）。也可直接访问 <http://127.0.0.1:5173/web/playground/> 打开旋转立方体示例。标签页初次打开时运行示例到第一帧并暂停。脚本由本机 `qian debug` 执行，页面显示虚拟游戏机或 WebGL 画面，以及 VM 指令、栈、变量和输出。
 
 - **运行**从当前位置开始按帧执行。`present()` 结束一帧并更新画面。脚本可以省略 `present()`，此时运行至结束或发生错误。
 - **暂停**停在当前命令的边界。**单步**执行一条 VM 指令。**重置**清空 VM 与画面状态，下一次运行从第一条指令开始。
 - **载入文件**也支持 JSON 事件数组、`{"events":[...]}` 和 NDJSON。事件回放模式下，单步消费一条事件。运行会自动回放到结尾。
+
+## 玩和分享《灯径》
+
+1. 点击 **运行**，再按空格或回车开始游戏。用方向键或 WASD 移动，也可以点按画面下方的按钮。键盘操作时，焦点位于游戏画面。
+2. 收集三盏灯后走到出口。通关后可用动作键重玩。
+3. 点击 **暂停** 后，可以点按方向或动作按钮，再点击 **下一帧**，观察一次输入对游戏画面的影响。**单步**执行一条 VM 指令。
+4. 在源代码区编辑游戏后重新运行。点击 **下载 .qian** 保存当前脚本，接收方在自己的 Playground 用 **载入文件** 打开它。
+
+[《灯径》游戏脚本](../examples/lantern.qian) · [从一个移动像素开始创作](../docs/15-cartridge-guide.md)
+
+## 独立播放器
+
+构建后的 `web/dist/player/` 可从静态 HTTPS 或 localhost 打开。WebAssembly 在浏览器内编译和执行游戏，支持 `.qian`、`.qbc` 和 `.qcart`。首次加载完成后出现「可离线游玩」，随后可断网刷新并导入本地卡带。下载按钮生成可分享的 `.qcart`。 [构建命令](../README.md#分发独立播放器) · [卡带格式](../spec/console.md#卡带清单)
 
 ## 动手修改像素轨道
 
@@ -31,7 +44,7 @@ npm start --prefix web
 cargo run -q -p qian-cli -- run examples/scene.qian --json > scene.ndjson
 ```
 
-渲染事件可使用 CLI `args` 形式或命名字段。对于 `cube`，`args` 的顺序是 `[x, y, z, size]`。`rotate` 与 `move` 在三个坐标前包含立方体 ID。事件 `render.present` 推进逻辑帧。
+WebGL 渲染事件可使用 CLI `args` 形式或命名字段。对于 `cube`，`args` 的顺序是 `[x, y, z, size]`。`rotate` 与 `move` 在三个坐标前包含立方体 ID。游戏机使用 `render.screen` 的 `[color]` 填充整屏，以及 `render.pixel` 的 `[x, y, color]` 更新像素。收到这两种事件时，Playground 切换至 32×20 游戏画面，并在 `render.present` 提交画面时推进逻辑帧。
 
 ```json
 [
@@ -43,13 +56,16 @@ cargo run -q -p qian-cli -- run examples/scene.qian --json > scene.ndjson
 
 ## 验证
 
-`npm run build --prefix web` 检查 JavaScript 语法并执行无浏览器协议测试。端到端测试运行真实 CLI 和 Chromium，覆盖执行函数、编译错误、单步、重置、暂停、恢复、多方块与导入 CLI 事件。截图回归只比较 WebGL 画布，使用固定浏览器版本和软件 WebGL，减少显卡与字体差异。
+`npm run build --prefix web` 检查 JavaScript 语法并执行无浏览器协议测试。端到端测试运行真实 CLI 和 Chromium，覆盖游戏输入、逐帧显示、脚本下载与导入，以及 WebGL 场景和 VM 调试。《灯径》的通关测试逐帧比较浏览器画面和 CLI 回放的像素哈希。WebGL 截图使用固定浏览器版本和软件 WebGL，减少显卡与字体差异。
 
 ```sh
 npm ci --prefix web
 cargo build -p qian-cli
 npm exec --prefix web -- playwright install chromium
 npm run test:e2e --prefix web -- --project=chromium
+npm run test:player --prefix web
 ```
+
+独立播放器的测试使用 Python 静态服务。运行 `test:player` 前先执行 `python tools/build_player.py`。
 
 修改渲染效果后可运行 `npm run test:e2e --prefix web -- --update-snapshots` 并检查 `test/browser/snapshots/` 中的更新。

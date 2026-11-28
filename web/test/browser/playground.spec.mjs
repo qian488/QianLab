@@ -1,8 +1,10 @@
 import { execFileSync } from "node:child_process";
+import { mkdir, readFile } from "node:fs/promises";
 import { join } from "node:path";
 import { fileURLToPath } from "node:url";
 
 import { expect, test } from "@playwright/test";
+import { frameHash, pixel } from "../canvas.mjs";
 
 const repository = fileURLToPath(new URL("../../../", import.meta.url));
 
@@ -119,4 +121,133 @@ test("keeps VM execution available when WebGL is unavailable", async ({ page }) 
   await expect(page.locator("#runStatus")).toHaveText("执行完成");
   await expect(page.locator("#outputLog")).toHaveText("Hello from the VM");
   await expect(page.locator("#drawValue")).toHaveText("0");
+});
+
+test("plays Lantern, matches CLI replay frames, and shares edited source", async ({ page }, testInfo) => {
+  await page.goto("/");
+  await expect(page).toHaveURL(/\?example=lantern$/);
+  await expect(page.locator("#sceneLabel")).toHaveText("灯径 · Lantern");
+  await expect(page.locator("#runStatus")).toHaveText("已暂停");
+  await expect(page.locator("#frameValue")).toHaveText("1");
+  const canvas = page.locator("#consoleCanvas");
+  await expect(canvas).toBeVisible();
+  await expect(canvas).toHaveAttribute("width", "32");
+  await expect(canvas).toHaveAttribute("height", "20");
+  await expect(page.locator("#glCanvas")).toBeHidden();
+  const masks = [0, 16, 8];
+  const hashes = [await frameHash(canvas)];
+
+  const nextFrame = page.getByRole("button", { name: "下一帧" });
+  await canvas.focus();
+  await page.keyboard.press("Space");
+  await nextFrame.click();
+  await expect(page.locator("#frameValue")).toHaveText("2");
+  hashes.push(await frameHash(canvas));
+  const playerColor = await pixel(canvas, 3, 3);
+  const pathColor = await pixel(canvas, 4, 3);
+  expect(playerColor).not.toEqual(pathColor);
+
+  await page.getByRole("button", { name: "向右" }).click();
+  await nextFrame.click();
+  await expect(page.locator("#frameValue")).toHaveText("3");
+  hashes.push(await frameHash(canvas));
+  expect(await pixel(canvas, 3, 3)).toEqual(pathColor);
+  expect(await pixel(canvas, 4, 3)).toEqual(playerColor);
+
+  const route = [
+    ["ArrowRight", 8, 6], ["ArrowDown", 2, 7], ["ArrowRight", 8, 12],
+    ["ArrowDown", 2, 6], ["ArrowRight", 8, 6],
+  ];
+  for (const [key, mask, moves] of route) {
+    await page.keyboard.down(key);
+    for (let move = 0; move < moves; move += 1) {
+      await nextFrame.click();
+      masks.push(mask);
+      await expect(page.locator("#frameValue")).toHaveText(String(masks.length));
+      hashes.push(await frameHash(canvas));
+    }
+    await page.keyboard.up(key);
+  }
+  await expect(page.locator("#outputLog")).toContainText("Gate reached.");
+
+  const executable = join(repository, "target", "debug", process.platform === "win32" ? "qian.exe" : "qian");
+  await mkdir(testInfo.outputDir, { recursive: true });
+  const bytecode = testInfo.outputPath("lantern.qbc");
+  execFileSync(executable, ["compile", "examples/lantern.qian", "-o", bytecode], { cwd: repository });
+  const replay = execFileSync(executable, ["replay", bytecode, masks.join(",")], {
+    cwd: repository,
+    encoding: "utf8",
+  }).trim().split(/\r?\n/);
+  expect(replay).toEqual(hashes.map((hash, index) =>
+    `console: frame=${index + 1} buttons=${masks[index]} hash=${hash}`));
+
+  const source = page.locator("#sourceInput");
+  const edited = `${await source.inputValue()}\n// browser cartridge\n`;
+  await source.fill(edited);
+  const download = page.waitForEvent("download");
+  await page.getByRole("button", { name: "下载 .qian" }).click();
+  const file = await download;
+  expect(file.suggestedFilename()).toBe("lantern.qian");
+  const bytes = await readFile(await file.path());
+  expect(bytes.toString()).toBe(edited);
+
+  await page.locator("#fileInput").setInputFiles({ name: "shared-game.qian", mimeType: "text/plain", buffer: bytes });
+  await expect(page.locator("#sceneLabel")).toHaveText("shared-game.qian");
+  await expect(source).toHaveValue(edited);
+  const run = page.getByRole("button", { name: "运行", exact: true });
+  await run.click();
+  await expect(canvas).toBeVisible();
+  await expect(canvas).toBeFocused();
+  await expect(page.locator("#frameValue")).toHaveText(/^[1-9]\d*$/);
+  await page.getByRole("button", { name: "暂停", exact: true }).click();
+  await expect(page.locator("#runStatus")).toHaveText("已暂停");
+});
+
+test("accepts input for a custom game with a blank initial frame", async ({ page }) => {
+  await openPlayground(page);
+  await page.locator("#fileInput").setInputFiles({
+    name: "blank-start.qian",
+    mimeType: "text/plain",
+    buffer: Buffer.from("present();\nif buttons() == 16 { pixel(5, 8, 14); }\npresent();"),
+  });
+  await expect(page.locator("#sceneLabel")).toHaveText("blank-start.qian");
+  await page.getByRole("button", { name: "单步" }).click();
+  await expect(page.locator("#runStatus")).toHaveText("已暂停");
+  await expect(page.locator("#frameValue")).toHaveText("1");
+  const canvas = page.locator("#consoleCanvas");
+  await expect(canvas).toBeVisible();
+  expect(await pixel(canvas, 5, 8)).toEqual([0, 0, 0, 255]);
+  await canvas.focus();
+  await page.keyboard.press("Space");
+  await page.getByRole("button", { name: "下一帧" }).click();
+  await expect(page.locator("#frameValue")).toHaveText("2");
+  expect(await pixel(canvas, 5, 8)).toEqual([255, 255, 85, 255]);
+});
+
+test("commits a console recording to the display only at present", async ({ page }) => {
+  await openPlayground(page);
+  const recording = [
+    { type: "render.screen", args: [1] },
+    { type: "render.pixel", args: [5, 8, 14] },
+    { type: "render.present", args: [] },
+    { type: "render.pixel", args: [5, 8, 13] },
+    { type: "render.present", args: [] },
+  ];
+  await page.locator("#fileInput").setInputFiles({
+    name: "console.json", mimeType: "application/json", buffer: Buffer.from(JSON.stringify(recording)),
+  });
+  const canvas = page.locator("#consoleCanvas");
+  const step = page.getByRole("button", { name: "单步" });
+  await expect(canvas).toBeVisible();
+  await step.click();
+  await step.click();
+  expect(await pixel(canvas, 5, 8)).toEqual([0, 0, 0, 255]);
+  await step.click();
+  expect(await pixel(canvas, 5, 8)).toEqual([255, 255, 85, 255]);
+  expect(await pixel(canvas, 0, 0)).toEqual([0, 0, 170, 255]);
+  await step.click();
+  expect(await pixel(canvas, 5, 8)).toEqual([255, 255, 85, 255]);
+  await step.click();
+  expect(await pixel(canvas, 5, 8)).toEqual([255, 85, 255, 255]);
+  await expect(page.locator("#frameValue")).toHaveText("2");
 });

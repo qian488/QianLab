@@ -1,6 +1,10 @@
 # 可机器校验的规范
 
-这里保存后续由代码或 CI 校验的稳定契约。产品和实现文档位于 `docs/`。
+这里保存 QianLab 的接口契约。产品和实现文档位于 `docs/`。
 
-计划中的规范文件包括 `language.ebnf`、`isa.md`、`bytecode.md`、`events.schema.json` 和 `cli.md`。M0 先以 Markdown 与示例作为真源，M1 开始逐步转成结构化格式。
+- [游戏机规范](console.md) 记录卡带、像素屏、按键、逻辑帧和回放规则。
+- [CLI 契约](cli.md) 记录编译、调试和卡带回放命令。
+
+- [语言规范](../docs/04-language-spec.md) 收录语法、类型和标准库。
+- [VM 规范](../docs/05-vm-spec.md) 收录执行语义、指令集和字节码格式。
 

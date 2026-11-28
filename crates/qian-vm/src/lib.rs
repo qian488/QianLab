@@ -3,6 +3,7 @@
 #[macro_use]
 extern crate alloc;
 
+use alloc::borrow::Cow;
 use alloc::collections::{BTreeMap, BTreeSet};
 use alloc::string::{String, ToString};
 use alloc::sync::Arc;
@@ -205,6 +206,7 @@ impl VmError {
         matches!(
             self.0.as_str(),
             "instruction budget exhausted"
+                | "frame instruction budget exhausted"
                 | "maximum call depth exceeded"
                 | "collection exceeds value budget"
         )
@@ -217,11 +219,32 @@ struct Frame {
     locals: Vec<Value>,
 }
 
+pub const SCREEN_WIDTH: u8 = 32;
+pub const SCREEN_HEIGHT: u8 = 20;
+pub const PALETTE_SIZE: u8 = 16;
+pub const CONSOLE_INSTRUCTIONS_PER_FRAME: usize = 100_000;
+pub const CONSOLE_MAX_CALL_DEPTH: usize = 64;
+const BUTTON_MASK: u8 = 0b0001_1111;
+
+/// Commands for the indexed-color display, in program order.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum DisplayCommand {
+    Screen(u8),
+    Pixel { x: u8, y: u8, color: u8 },
+    Present,
+}
+
 pub struct Vm {
     pub output: Vec<String>,
     pub events: Vec<String>,
     pub max_instructions: usize,
     pub max_call_depth: usize,
+    /// Optional instruction limit from program start or the previous `present()`.
+    pub max_instructions_per_frame: Option<usize>,
+    /// Whether render instructions also write JSON to `events`.
+    pub capture_render_events: bool,
+    /// Host display queue. `None` disables typed display capture.
+    pub display_commands: Option<Vec<DisplayCommand>>,
 }
 
 impl Default for Vm {
@@ -231,17 +254,23 @@ impl Default for Vm {
             events: Vec::new(),
             max_instructions: 1_000_000,
             max_call_depth: 1024,
+            max_instructions_per_frame: None,
+            capture_render_events: true,
+            display_commands: None,
         }
     }
 }
 
 /// In-flight execution of a single bytecode program.
 pub struct Execution<'a> {
-    bytecode: &'a Bytecode,
+    bytecode: Cow<'a, Bytecode>,
     stack: Vec<Value>,
     frames: Vec<Frame>,
     instructions: usize,
+    frame_instructions: usize,
     stopped: bool,
+    buttons: u8,
+    frame: i64,
 }
 
 /// State immediately before the next instruction.
@@ -256,6 +285,30 @@ pub struct Snapshot<'a> {
 }
 
 impl Vm {
+    pub fn set_display_capture(&mut self, enabled: bool) {
+        if enabled {
+            self.display_commands.get_or_insert_with(Vec::new);
+        } else {
+            self.display_commands = None;
+        }
+    }
+
+    pub fn take_display(&mut self) -> Vec<DisplayCommand> {
+        self.display_commands
+            .as_mut()
+            .map(core::mem::take)
+            .unwrap_or_default()
+    }
+
+    /// Consume queued display commands while keeping the queue's allocation.
+    pub fn drain_display(&mut self) -> impl Iterator<Item = DisplayCommand> + '_ {
+        self.display_commands
+            .as_mut()
+            .map(|commands| commands.drain(..))
+            .into_iter()
+            .flatten()
+    }
+
     pub fn run(&mut self, bytecode: &Bytecode) -> Result<Value, VmError> {
         let mut execution = Execution::start(bytecode)?;
         loop {
@@ -268,6 +321,10 @@ impl Vm {
 
 impl<'a> Execution<'a> {
     pub fn start(bytecode: &'a Bytecode) -> Result<Self, VmError> {
+        Self::from_bytecode(Cow::Borrowed(bytecode))
+    }
+
+    fn from_bytecode(bytecode: Cow<'a, Bytecode>) -> Result<Self, VmError> {
         if bytecode.magic != *b"QBC0" {
             return Err(VmError("invalid bytecode magic".into()));
         }
@@ -277,18 +334,32 @@ impl<'a> Execution<'a> {
         if bytecode.entry >= bytecode.functions.len() {
             return Err(VmError("invalid entry function".into()));
         }
-        let entry = &bytecode.functions[bytecode.entry];
+        let entry = bytecode.entry;
+        let locals = bytecode.functions[entry].locals;
         Ok(Self {
             bytecode,
             stack: Vec::new(),
             frames: vec![Frame {
-                function: bytecode.entry,
+                function: entry,
                 ip: 0,
-                locals: vec![Value::Null; entry.locals],
+                locals: vec![Value::Null; locals],
             }],
             instructions: 0,
+            frame_instructions: 0,
             stopped: false,
+            buttons: 0,
+            frame: 0,
         })
+    }
+
+    /// Replace the button state observed by the next instruction.
+    pub fn set_buttons(&mut self, buttons: u8) {
+        self.buttons = buttons & BUTTON_MASK;
+    }
+
+    /// Number of completed `present()` calls in this execution.
+    pub fn frame(&self) -> i64 {
+        self.frame
     }
 
     pub fn snapshot(&self) -> Snapshot<'_> {
@@ -337,8 +408,15 @@ impl<'a> Execution<'a> {
         if self.instructions >= vm.max_instructions {
             return Err(VmError("instruction budget exhausted".into()));
         }
+        if vm
+            .max_instructions_per_frame
+            .is_some_and(|limit| self.frame_instructions >= limit)
+        {
+            return Err(VmError("frame instruction budget exhausted".into()));
+        }
         self.instructions += 1;
-        let bytecode = self.bytecode;
+        self.frame_instructions += 1;
+        let bytecode = self.bytecode.as_ref();
         let frames = &mut self.frames;
         let stack = &mut self.stack;
         let frame_idx = frames.len() - 1;
@@ -351,18 +429,17 @@ impl<'a> Execution<'a> {
         let instruction = function
             .code
             .get(ip)
-            .cloned()
             .ok_or_else(|| VmError("instruction pointer out of bounds".into()))?;
         if bytecode.isa_version == 1 && instruction.requires_isa_2() {
             return Err(VmError("instruction requires ISA 2".into()));
         }
         frames[frame_idx].ip += 1;
-        match instruction.clone() {
-            Instruction::Const(value) => push_checked(stack, value)?,
+        match instruction {
+            Instruction::Const(value) => push_checked(stack, value.clone())?,
             Instruction::Load(slot) => stack.push(
                 frames[frame_idx]
                     .locals
-                    .get(slot)
+                    .get(*slot)
                     .cloned()
                     .ok_or_else(|| VmError("local slot out of bounds".into()))?,
             ),
@@ -370,10 +447,10 @@ impl<'a> Execution<'a> {
                 let v = stack
                     .pop()
                     .ok_or_else(|| VmError("stack underflow".into()))?;
-                if slot >= frames[frame_idx].locals.len() {
+                if *slot >= frames[frame_idx].locals.len() {
                     return Err(VmError("local slot out of bounds".into()));
                 }
-                frames[frame_idx].locals[slot] = v;
+                frames[frame_idx].locals[*slot] = v;
             }
             Instruction::Pop => {
                 stack
@@ -444,35 +521,35 @@ impl<'a> Execution<'a> {
                 ));
             }
             Instruction::Jump(target) => {
-                if target >= function.code.len() {
+                if *target >= function.code.len() {
                     return Err(VmError("jump target out of bounds".into()));
                 }
-                frames[frame_idx].ip = target;
+                frames[frame_idx].ip = *target;
             }
             Instruction::JumpIfFalse(target) => {
                 let v = stack
                     .pop()
                     .ok_or_else(|| VmError("stack underflow".into()))?;
                 if !v.is_truthy() {
-                    if target >= function.code.len() {
+                    if *target >= function.code.len() {
                         return Err(VmError("jump target out of bounds".into()));
                     }
-                    frames[frame_idx].ip = target;
+                    frames[frame_idx].ip = *target;
                 }
             }
             Instruction::Call(name, argc) => {
                 let target = bytecode
                     .functions
                     .iter()
-                    .position(|f| f.name == name)
+                    .position(|f| f.name == *name)
                     .ok_or_else(|| VmError(format!("unknown function `{}`", name)))?;
                 if frames.len() >= vm.max_call_depth {
                     return Err(VmError("maximum call depth exceeded".into()));
                 }
-                if argc > stack.len() {
+                if *argc > stack.len() {
                     return Err(VmError("stack underflow on call".into()));
                 }
-                let args = stack.split_off(stack.len() - argc);
+                let args = stack.split_off(stack.len() - *argc);
                 let f = &bytecode.functions[target];
                 if args.len() != f.params.len() {
                     return Err(VmError(format!(
@@ -493,7 +570,7 @@ impl<'a> Execution<'a> {
                 });
             }
             Instruction::Print(argc) => {
-                let args = take_args(stack, argc)?;
+                let args = take_args(stack, *argc)?;
                 let text = args
                     .iter()
                     .map(ToString::to_string)
@@ -503,7 +580,7 @@ impl<'a> Execution<'a> {
                 stack.push(Value::Null);
             }
             Instruction::Emit(argc) => {
-                let args = take_args(stack, argc)?;
+                let args = take_args(stack, *argc)?;
                 let text = args
                     .iter()
                     .map(ToString::to_string)
@@ -513,24 +590,43 @@ impl<'a> Execution<'a> {
                 stack.push(Value::Null);
             }
             Instruction::Render(kind, argc) => {
-                let args = take_args(stack, argc)?;
-                let encoded = args.iter().map(value_to_json).collect::<Vec<_>>().join(",");
-                vm.events.push(format!(
-                    "{{\"type\":\"render.{}\",\"args\":[{}]}}",
-                    escape_json(&kind),
-                    encoded
-                ));
+                let start = stack
+                    .len()
+                    .checked_sub(*argc)
+                    .ok_or_else(|| VmError("stack underflow".into()))?;
+                let args = &stack[start..];
+                if let Some(command) = display_command(kind, args)? {
+                    if command == DisplayCommand::Present {
+                        self.frame = self
+                            .frame
+                            .checked_add(1)
+                            .ok_or_else(|| VmError("frame counter overflow".into()))?;
+                        self.frame_instructions = 0;
+                    }
+                    if let Some(commands) = &mut vm.display_commands {
+                        commands.push(command);
+                    }
+                }
+                if vm.capture_render_events {
+                    let encoded = args.iter().map(value_to_json).collect::<Vec<_>>().join(",");
+                    vm.events.push(format!(
+                        "{{\"type\":\"render.{}\",\"args\":[{}]}}",
+                        escape_json(kind),
+                        encoded
+                    ));
+                }
+                stack.truncate(start);
                 stack.push(Value::Null);
             }
             Instruction::Array(count) => {
-                let values = take_args(stack, count)?;
+                let values = take_args(stack, *count)?;
                 push_checked(stack, Value::Array(Arc::new(values)))?;
             }
             Instruction::Object(keys) => {
                 let values = take_args(stack, keys.len())?;
                 push_checked(
                     stack,
-                    Value::Object(Arc::new(keys.into_iter().zip(values).collect())),
+                    Value::Object(Arc::new(keys.iter().cloned().zip(values).collect())),
                 )?;
             }
             Instruction::Index => {
@@ -539,13 +635,16 @@ impl<'a> Execution<'a> {
             }
             Instruction::Builtin(function) => {
                 let args = take_args(stack, function.arguments().len())?;
-                push_checked(stack, function.run(args, self.instructions)?)?;
+                push_checked(
+                    stack,
+                    function.run(args, self.instructions, self.buttons, self.frame)?,
+                )?;
             }
             Instruction::CheckType(expected) => {
                 let value = stack
                     .last()
                     .ok_or_else(|| VmError("stack underflow".into()))?;
-                if value.kind() != expected {
+                if value.kind() != *expected {
                     return Err(VmError(format!(
                         "expected {expected}, got {}",
                         value.kind()
@@ -567,6 +666,39 @@ impl<'a> Execution<'a> {
         }
         Ok(None)
     }
+}
+
+impl Execution<'static> {
+    /// Start an execution that owns its bytecode and can outlive its loader.
+    pub fn start_owned(bytecode: Bytecode) -> Result<Self, VmError> {
+        Self::from_bytecode(Cow::Owned(bytecode))
+    }
+}
+
+fn display_command(kind: &str, args: &[Value]) -> Result<Option<DisplayCommand>, VmError> {
+    let command = match (kind, args) {
+        ("screen", [color]) => {
+            DisplayCommand::Screen(display_number(color, PALETTE_SIZE, "screen color")?)
+        }
+        ("screen", _) => return Err(VmError("screen expects one argument".into())),
+        ("pixel", [x, y, color]) => DisplayCommand::Pixel {
+            x: display_number(x, SCREEN_WIDTH, "pixel x")?,
+            y: display_number(y, SCREEN_HEIGHT, "pixel y")?,
+            color: display_number(color, PALETTE_SIZE, "pixel color")?,
+        },
+        ("pixel", _) => return Err(VmError("pixel expects three arguments".into())),
+        ("present", []) => DisplayCommand::Present,
+        _ => return Ok(None),
+    };
+    Ok(Some(command))
+}
+
+fn display_number(value: &Value, limit: u8, name: &str) -> Result<u8, VmError> {
+    let number = match value {
+        Value::Number(number) => u8::try_from(*number).ok().filter(|number| *number < limit),
+        _ => None,
+    };
+    number.ok_or_else(|| VmError(format!("{name} must be an integer in 0..{}", limit - 1)))
 }
 
 const MAX_VALUE_DEPTH: usize = 128;
@@ -807,6 +939,45 @@ mod tests {
         };
         let error = vm.run(&bc).unwrap_err();
         assert_eq!(error.to_string(), "instruction budget exhausted");
+    }
+
+    #[test]
+    fn frame_budget_renews_at_present_and_preserves_the_total_limit() {
+        let bytecode = Bytecode::new(vec![Function {
+            name: "main".into(),
+            params: vec![],
+            locals: 0,
+            code: vec![
+                Instruction::Render("present".into(), 0),
+                Instruction::Pop,
+                Instruction::Jump(0),
+            ],
+        }]);
+        let mut vm = Vm {
+            max_instructions: 7,
+            max_instructions_per_frame: Some(3),
+            capture_render_events: false,
+            ..Vm::default()
+        };
+        let mut execution = Execution::start(&bytecode).unwrap();
+        for _ in 0..7 {
+            assert!(execution.step(&mut vm).unwrap().is_none());
+        }
+        assert_eq!(execution.frame(), 3);
+        assert_eq!(
+            execution.step(&mut vm).unwrap_err().0,
+            "instruction budget exhausted"
+        );
+
+        vm.max_instructions_per_frame = Some(2);
+        let mut execution = Execution::start(&bytecode).unwrap();
+        for _ in 0..3 {
+            assert!(execution.step(&mut vm).unwrap().is_none());
+        }
+        let error = execution.step(&mut vm).unwrap_err();
+        assert_eq!(error.0, "frame instruction budget exhausted");
+        assert!(error.is_resource_limit());
+        assert_eq!(execution.frame(), 1);
     }
 
     #[test]

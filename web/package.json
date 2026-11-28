@@ -5,9 +5,10 @@
   "type": "module",
   "scripts": {
     "start": "node server.mjs",
-    "check": "node --check server.mjs && node --check debug-session.mjs && node --check playground/app.js && node --check playground/events.js && node --check renderer/index.js",
+    "check": "node --check server.mjs && node --check debug-session.mjs && node --check playground/app.js && node --check playground/console.js && node --check playground/events.js && node --check renderer/index.js && node --check player/app.js && node --check player/cartridge.js && node --check player/runtime-worker.js && node --check player/service-worker.js",
     "test": "node --test test/protocol.test.mjs",
     "test:e2e": "playwright test",
+    "test:player": "playwright test --config playwright.player.config.mjs",
     "build": "npm run check && npm test"
   },
   "devDependencies": {

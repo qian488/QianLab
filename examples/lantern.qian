@@ -1,0 +1,167 @@
+// 灯径 · Lantern. Arrows/WASD move. Space starts and restarts.
+// The three lights open the gate. Yellow is a light, green is an open gate.
+
+fn pressed(mask: number, key: number): bool {
+  let bit = mask / key;
+  return bit - (bit / 2) * 2 == 1;
+}
+
+fn box(x: number, y: number, width: number, height: number, ink: number) {
+  let row = 0;
+  while row < height {
+    let column = 0;
+    while column < width {
+      pixel(x + column, y + row, ink);
+      column = column + 1;
+    }
+    row = row + 1;
+  }
+}
+
+fn border(ink: number) {
+  box(0, 1, 32, 1, ink);
+  box(0, 19, 32, 1, ink);
+  box(0, 2, 1, 17, ink);
+  box(31, 2, 1, 17, ink);
+}
+
+fn walkable(x: number, y: number): bool {
+  if x < 1 { return false; }
+  if x > 30 { return false; }
+  if y < 2 { return false; }
+  if y > 18 { return false; }
+  if x == 15 {
+    if y != 10 { return false; }
+  }
+  if y == 7 {
+    if x < 15 {
+      if x != 10 { return false; }
+    }
+  }
+  if y == 14 {
+    if x > 15 {
+      if x != 22 { return false; }
+    }
+  }
+  return true;
+}
+
+fn draw_map(player: array, lights: array, count: number) {
+  screen(1);
+  border(9);
+  box(15, 2, 1, 8, 9);
+  box(15, 11, 1, 8, 9);
+  box(1, 7, 9, 1, 9);
+  box(11, 7, 4, 1, 9);
+  box(16, 14, 6, 1, 9);
+  box(23, 14, 8, 1, 9);
+  pixel(5, 5, 8);
+  pixel(12, 12, 8);
+  pixel(19, 5, 8);
+  pixel(27, 8, 8);
+  pixel(19, 17, 8);
+  pixel(3, 17, 8);
+  pixel(30, 17, 8);
+  let index = 0;
+  while index < len(lights) {
+    let light = lights[index];
+    if light[2] { pixel(light[0], light[1], 14); }
+    let slot = 8;
+    if index < count { slot = 14; }
+    box(12 + index * 3, 0, 2, 1, slot);
+    index = index + 1;
+  }
+  let gate = 12;
+  if count == 3 { gate = 10; }
+  pixel(28, 16, gate);
+  pixel(28, 15, gate);
+  pixel(player[0], player[1], 15);
+}
+
+fn draw_marker(won: bool) {
+  screen(1);
+  border(9);
+  if won {
+    box(10, 5, 12, 11, 2);
+    box(12, 7, 8, 7, 10);
+    box(14, 10, 4, 5, 1);
+    pixel(15, 9, 14);
+    pixel(5, 7, 14);
+    pixel(25, 13, 14);
+    pixel(6, 14, 11);
+    pixel(26, 6, 11);
+  } else {
+    box(13, 4, 6, 2, 8);
+    box(11, 6, 10, 9, 6);
+    box(12, 7, 8, 7, 14);
+    box(14, 8, 4, 5, 15);
+    box(13, 15, 6, 1, 8);
+    pixel(6, 7, 14);
+    pixel(25, 11, 14);
+    pixel(7, 13, 9);
+    pixel(24, 6, 9);
+  }
+  // A blinking key on both screens invites the action button.
+  let blink = frame() / 5;
+  if blink - (blink / 2) * 2 == 0 { box(12, 17, 8, 1, 11); }
+}
+
+let player = [3, 3];
+let lights = [[10, 3, true], [10, 10, true], [22, 10, true]];
+let collected = 0;
+let phase = 0;
+let action_held = false;
+print("Lantern: press Space to start. Light all three lanterns and enter the green gate.");
+
+while true {
+  let mask = buttons();
+  let action = pressed(mask, 16);
+  if phase != 1 {
+    if action {
+      if !action_held {
+        player = [3, 3];
+        lights = [[10, 3, true], [10, 10, true], [22, 10, true]];
+        collected = 0;
+        phase = 1;
+      }
+    }
+  } else {
+    let x = player[0];
+    let y = player[1];
+    if pressed(mask, 1) { y = y - 1; } else {
+      if pressed(mask, 2) { y = y + 1; } else {
+        if pressed(mask, 4) { x = x - 1; } else {
+          if pressed(mask, 8) { x = x + 1; }
+        }
+      }
+    }
+    if walkable(x, y) {
+      player = [x, y];
+      let target = 0;
+      while target < len(lights) {
+        let light = lights[target];
+        if light[2] {
+          if light[0] == x {
+            if light[1] == y {
+              lights = set_at(lights, target, [x, y, false]);
+              collected = collected + 1;
+              print("Lantern", collected, "/ 3");
+            }
+          }
+        }
+        target = target + 1;
+      }
+      if collected == 3 {
+        if x == 28 {
+          if y == 16 {
+            phase = 2;
+            print("Gate reached. Press Space to play again.");
+          }
+        }
+      }
+    }
+  }
+  action_held = action;
+  if phase == 1 { draw_map(player, lights, collected); } else { draw_marker(phase == 2); }
+  present();
+}

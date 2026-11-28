@@ -1,0 +1,131 @@
+const palette = [
+  [0, 0, 0], [0, 0, 170], [0, 170, 0], [0, 170, 170],
+  [170, 0, 0], [170, 0, 170], [170, 85, 0], [170, 170, 170],
+  [85, 85, 85], [85, 85, 255], [85, 255, 85], [85, 255, 255],
+  [255, 85, 85], [255, 85, 255], [255, 255, 85], [255, 255, 255],
+];
+
+export function createConsoleDisplay(canvas) {
+  const width = canvas.width;
+  const height = canvas.height;
+  const context = canvas.getContext("2d", { alpha: false });
+  const image = context.createImageData(width, height);
+  const pixels = new Uint8Array(width * height);
+  let dirty = true;
+  let pendingDraws = 0;
+  let drawCalls = 0;
+
+  function present() {
+    if (dirty) {
+      for (let index = 0; index < pixels.length; index += 1) {
+        const offset = index * 4;
+        image.data.set(palette[pixels[index]], offset);
+        image.data[offset + 3] = 255;
+      }
+      context.putImageData(image, 0, 0);
+      dirty = false;
+    }
+    drawCalls = pendingDraws;
+    pendingDraws = 0;
+  }
+
+  return {
+    update(indices) {
+      if (indices.length !== pixels.length) throw new Error("游戏画面尺寸无效。");
+      pixels.set(indices);
+      dirty = true;
+      present();
+    },
+    applyEvent(event) {
+      const [first, second, third] = Array.isArray(event.args) ? event.args : [];
+      switch (event.type) {
+        case "render.screen":
+          if (Number.isInteger(first) && first >= 0 && first < palette.length) {
+            pixels.fill(first);
+            pendingDraws += 1;
+            dirty = true;
+          }
+          break;
+        case "render.pixel":
+          if (Number.isInteger(first) && first >= 0 && first < width &&
+              Number.isInteger(second) && second >= 0 && second < height &&
+              Number.isInteger(third) && third >= 0 && third < palette.length) {
+            pixels[second * width + first] = third;
+            pendingDraws += 1;
+            dirty = true;
+          }
+          break;
+        case "render.present":
+          present();
+          break;
+      }
+    },
+    reset() {
+      pixels.fill(0);
+      dirty = true;
+      pendingDraws = 0;
+      present();
+    },
+    get drawCalls() {
+      return drawCalls;
+    },
+  };
+}
+
+const keyboardButtons = new Map([
+  ["ArrowUp", 1], ["KeyW", 1],
+  ["ArrowDown", 2], ["KeyS", 2],
+  ["ArrowLeft", 4], ["KeyA", 4],
+  ["ArrowRight", 8], ["KeyD", 8],
+  ["Space", 16], ["Enter", 16],
+]);
+
+export function createConsoleControls(canvas, controls) {
+  const held = new Map();
+  let pressed = 0;
+
+  function press(id, button) {
+    held.set(id, button);
+    pressed |= button;
+  }
+
+  function reset() {
+    held.clear();
+    pressed = 0;
+  }
+
+  canvas.addEventListener("keydown", (event) => {
+    const button = keyboardButtons.get(event.code);
+    if (!button) return;
+    event.preventDefault();
+    if (!event.repeat) press(event.code, button);
+  });
+  window.addEventListener("keyup", (event) => held.delete(event.code));
+  window.addEventListener("blur", reset);
+
+  controls.addEventListener("pointerdown", (event) => {
+    const button = event.target.closest("[data-button]");
+    if (!button || event.button !== 0) return;
+    event.preventDefault();
+    button.setPointerCapture(event.pointerId);
+    canvas.focus();
+    press(event.pointerId, Number(button.dataset.button));
+  });
+  for (const eventName of ["pointerup", "pointercancel", "lostpointercapture"]) {
+    controls.addEventListener(eventName, (event) => held.delete(event.pointerId));
+  }
+  controls.addEventListener("click", (event) => {
+    const button = event.target.closest("[data-button]");
+    if (button && event.detail === 0) pressed |= Number(button.dataset.button);
+  });
+
+  return {
+    sample() {
+      let mask = pressed;
+      for (const button of held.values()) mask |= button;
+      pressed = 0;
+      return mask;
+    },
+    reset,
+  };
+}

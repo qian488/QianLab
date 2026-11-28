@@ -1,10 +1,12 @@
 [CmdletBinding()]
 param(
-    [ValidateSet("Check", "Build", "Run", "Smoke", "Clean")]
+    [ValidateSet("Check", "Build", "Run", "Smoke", "Replay", "Clean")]
     [string]$Action = "Check",
     [switch]$Release,
     [ValidateRange(1, 20)]
-    [int]$Count = 5
+    [int]$Count = 5,
+    [string]$Cartridge,
+    [string]$Buttons
 )
 
 $ErrorActionPreference = "Stop"
@@ -20,6 +22,12 @@ if ($Release) {
 }
 if ($Action -eq "Smoke") {
     $arguments += @("--count", $Count)
+}
+if ($Cartridge) {
+    $arguments += @("--cartridge", $Cartridge)
+}
+if ($Buttons) {
+    $arguments += @("--buttons", $Buttons)
 }
 & $python @arguments
 exit $LASTEXITCODE

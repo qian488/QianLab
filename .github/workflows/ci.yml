@@ -36,12 +36,24 @@ jobs:
       - uses: actions/setup-node@v4
         with:
           node-version: 20
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
       - uses: dtolnay/rust-toolchain@stable
-      - run: cargo build --locked -p qian-cli
+        with:
+          targets: wasm32-unknown-unknown
+      - run: python tools/build_player.py
+      - run: node --test crates/qian-wasm/tests/abi.mjs
       - run: npm ci --prefix web
       - run: npm run build --prefix web
       - run: npm exec --prefix web -- playwright install --with-deps chromium
       - run: npm run test:e2e --prefix web -- --project=chromium
+      - run: npm run test:player --prefix web
+      - uses: actions/upload-artifact@v4
+        with:
+          name: qian-static-player
+          path: web/dist/player/
+          if-no-files-found: error
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
@@ -70,11 +82,18 @@ jobs:
       - run: python os/build.py check
       - run: python os/build.py smoke --count 5
       - run: python os/build.py smoke --count 5 --release
+      - run: cargo build -p qian-cli --locked
+      - run: target/debug/qian compile examples/lantern.qian -o target/lantern.qbc
+      - run: python os/build.py smoke --cartridge target/lantern.qbc --count 2 --release
+      - run: python tests/console-parity.py target/debug/qian
       - uses: actions/upload-artifact@v4
         if: always()
         with:
           name: qemu-smoke
           path: |
             os/target/os.img
+            os/target/console.img
             os/target/smoke/
+            os/target/replay/
+            target/lantern.qbc
           if-no-files-found: ignore

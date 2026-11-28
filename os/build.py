@@ -1,6 +1,7 @@
 """Build and exercise the BIOS disk image using the host toolchain and QEMU."""
 
 import argparse
+from contextlib import contextmanager
 import json
 import os
 from pathlib import Path
@@ -16,6 +17,9 @@ HERE = Path(__file__).resolve().parent
 TARGET = "x86_64-unknown-none"
 TARGET_DIR = HERE / "target"
 IMAGE = TARGET_DIR / "os.img"
+CONSOLE_IMAGE = TARGET_DIR / "console.img"
+REPLAY_IMAGE = TARGET_DIR / "replay.img"
+DEFAULT_CARTRIDGE = HERE.parent / "examples" / "lantern.qian"
 BOOT_LINES = (
     "Hello OS",
     "qian-kernel-lab: booted",
@@ -55,15 +59,25 @@ def check(require_qemu):
     return objcopy
 
 
-def build(release, objcopy):
+def build(release, objcopy, cartridge=None, replay=None):
     profile = "release" if release else "debug"
+    image = CONSOLE_IMAGE if cartridge else IMAGE
+    if replay:
+        image = REPLAY_IMAGE
+    environment = os.environ.copy()
+    environment.pop("QIAN_OS_CARTRIDGE", None)
+    environment.pop("QIAN_OS_REPLAY", None)
+    if cartridge:
+        environment["QIAN_OS_CARTRIDGE"] = str(cartridge)
+    if replay:
+        environment["QIAN_OS_REPLAY"] = ",".join(map(str, replay))
     # Cargo passes trailing rustc arguments only to the kernel binary. The host
     # compiler and build scripts keep their normal linker configuration.
     command = ["cargo", "rustc", "--locked", "--target", TARGET, "--target-dir", str(TARGET_DIR)]
     if release:
         command.append("--release")
     command += ["--", "-C", f"link-arg=-T{HERE / 'kernel.ld'}", "-C", "relocation-model=static"]
-    subprocess.run(command, cwd=HERE, check=True)
+    subprocess.run(command, cwd=HERE, env=environment, check=True)
     artifacts = TARGET_DIR / TARGET / profile
     kernel = artifacts / "kernel.bin"
     subprocess.run([objcopy, "-O", "binary", artifacts / "qian-kernel-lab", kernel], check=True)
@@ -77,19 +91,20 @@ def build(release, objcopy):
     sector = boot.read_bytes()
     if len(sector) != 512 or sector[-2:] != b"\x55\xaa":
         raise RuntimeError("Invalid BIOS boot sector")
-    disk = TARGET_DIR / "os.img.tmp"
+    disk = image.with_suffix(".img.tmp")
     # The BIOS sees a regular IDE disk and only the boot and kernel sectors are read.
     with disk.open("wb") as stream:
         stream.write(sector)
         stream.write(data)
         stream.truncate(2 * 1024 * 1024)
-    disk.replace(IMAGE)
-    print(f"Boot image {IMAGE} ({sectors} kernel sectors)", flush=True)
+    disk.replace(image)
+    print(f"Boot image {image} ({sectors} kernel sectors)", flush=True)
+    return image
 
 
-def qemu_args():
+def qemu_args(image):
     # QEMU treats a comma inside a -drive value as a separator unless doubled.
-    image = str(IMAGE).replace(",", ",,")
+    image = str(image).replace(",", ",,")
     return ["qemu-system-x86_64", "-machine", "pc,accel=tcg", "-m", "32M",
             "-drive", f"format=raw,file={image}", "-boot", "c", "-no-reboot", "-snapshot"]
 
@@ -139,22 +154,17 @@ def image_pixels(file):
     return pixel
 
 
-def smoke_once(run, release):
-    folder = TARGET_DIR / "smoke" / ("release" if release else "debug")
-    folder.mkdir(parents=True, exist_ok=True)
-    serial = folder / f"run-{run}.log"
-    errors = folder / f"run-{run}.stderr.log"
-    before = folder / f"run-{run}-before.ppm"
-    after = folder / f"run-{run}-after.ppm"
+@contextmanager
+def qemu_monitor(image, serial, errors):
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
         port = reserved.getsockname()[1]
-    command = qemu_args() + [
-        "-display", "none", "-serial", "file:" + str(serial),
-        "-monitor", "none", "-qmp", f"tcp:127.0.0.1:{port},server=on,wait=off",
+    serial.write_text("", encoding="utf-8")
+    command = qemu_args(image) + [
+        "-display", "none", "-serial", "file:" + str(serial), "-monitor", "none",
+        "-qmp", f"tcp:127.0.0.1:{port},server=on,wait=off",
     ]
     hidden = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
-    serial.write_text("", encoding="utf-8")
     with errors.open("wb") as err, subprocess.Popen(command, stderr=err, creationflags=hidden) as process:
         try:
             def connect():
@@ -166,36 +176,13 @@ def smoke_once(run, release):
             def logs():
                 return serial.read_text(encoding="utf-8", errors="replace")
 
-            def send_key(connection, name):
-                qmp_command(connection, "send-key", {"keys": [{"type": "qcode", "data": name}]})
-
             with wait_for(connect, process, "connecting to QMP") as channel, channel.makefile("rwb") as qmp:
+                channel.settimeout(15)
                 greeting = json.loads(qmp.readline())
                 if "QMP" not in greeting:
                     raise RuntimeError("Invalid QMP greeting")
                 qmp_command(qmp, "qmp_capabilities")
-                wait_for(lambda: set(BOOT_LINES).issubset(logs().splitlines()), process,
-                         "waiting for BIOS, VM, VGA and timer output")
-                qmp_command(qmp, "screendump", {"filename": str(before)})
-                send_key(qmp, "right")
-                wait_for(lambda: "keyboard: x=160 y=92 color=12" in logs(), process,
-                         "waiting for the right arrow IRQ")
-                send_key(qmp, "spc")
-                wait_for(lambda: "keyboard: x=160 y=92 color=14" in logs(), process,
-                         "waiting for the spacebar IRQ")
-                qmp_command(qmp, "screendump", {"filename": str(after)})
-                start_pixel = image_pixels(before.read_bytes())
-                end_pixel = image_pixels(after.read_bytes())
-                if (start_pixel(154, 96) == start_pixel(10, 10)
-                        or end_pixel(154, 96) != end_pixel(10, 10)
-                        or end_pixel(164, 96) in (end_pixel(10, 10), start_pixel(164, 96))):
-                    raise RuntimeError("Framebuffer did not show the expected movement and color change")
-                send_key(qmp, "a")
-                wait_for(lambda: "keyboard: x=152 y=92 color=14" in logs(), process,
-                         "waiting for the A key IRQ")
-                send_key(qmp, "f1")
-                wait_for(lambda: "exception: vector=6 error=0x0 rip=0x" in logs(), process,
-                         "waiting for the invalid-opcode exception")
+                yield qmp, process, logs
         except (RuntimeError, OSError, ValueError) as error:
             raise RuntimeError(f"{error}\nSerial log: {serial}\nQEMU errors: {errors}") from error
         finally:
@@ -205,15 +192,178 @@ def smoke_once(run, release):
                     process.wait(timeout=5)
                 except subprocess.TimeoutExpired:
                     process.kill()
-    print(f"Cold start {run} passed BIOS boot, Qian VM, timer, keyboard, framebuffer and exception")
+
+
+def smoke_once(image, run, release, cartridge):
+    folder = TARGET_DIR / "smoke" / ("release" if release else "debug")
+    if cartridge:
+        folder /= "console"
+    folder.mkdir(parents=True, exist_ok=True)
+    serial = folder / f"run-{run}.log"
+    errors = folder / f"run-{run}.stderr.log"
+    before = folder / f"run-{run}-before.ppm"
+    after = folder / f"run-{run}-after.ppm"
+    with qemu_monitor(image, serial, errors) as (qmp, process, logs):
+        if cartridge:
+            smoke_console(qmp, process, logs, before, after)
+        else:
+            smoke_demo(qmp, process, logs, before, after)
+    evidence = ("cartridge, PIT, PS/2 held keys and 10x VGA display" if cartridge
+                else "BIOS boot, Qian VM, timer, keyboard, framebuffer and exception")
+    print(f"Cold start {run} passed {evidence}")
+
+
+def smoke_demo(qmp, process, logs, before, after):
+    def send_key(name):
+        qmp_command(qmp, "send-key", {"keys": [{"type": "qcode", "data": name}]})
+
+    wait_for(lambda: set(BOOT_LINES).issubset(logs().splitlines()), process,
+             "waiting for BIOS, VM, VGA and timer output")
+    qmp_command(qmp, "screendump", {"filename": str(before)})
+    send_key("right")
+    wait_for(lambda: "keyboard: x=160 y=92 color=12" in logs(), process,
+             "waiting for the right arrow IRQ")
+    send_key("spc")
+    wait_for(lambda: "keyboard: x=160 y=92 color=14" in logs(), process,
+             "waiting for the spacebar IRQ")
+    qmp_command(qmp, "screendump", {"filename": str(after)})
+    start_pixel = image_pixels(before.read_bytes())
+    end_pixel = image_pixels(after.read_bytes())
+    if (start_pixel(154, 96) == start_pixel(10, 10)
+            or end_pixel(154, 96) != end_pixel(10, 10)
+            or end_pixel(164, 96) in (end_pixel(10, 10), start_pixel(164, 96))):
+        raise RuntimeError("Framebuffer did not show the expected movement and color change")
+    send_key("a")
+    wait_for(lambda: "keyboard: x=152 y=92 color=14" in logs(), process,
+             "waiting for the A key IRQ")
+    send_key("f1")
+    wait_for(lambda: "exception: vector=6 error=0x0 rip=0x" in logs(), process,
+             "waiting for the invalid-opcode exception")
+
+
+FRAME_LINE = re.compile(r"^console: frame=(\d+) buttons=(\d+) hash=([0-9a-f]{8})$", re.MULTILINE)
+CONSOLE_PALETTE = [
+    0x000000, 0x0000AA, 0x00AA00, 0x00AAAA, 0xAA0000, 0xAA00AA, 0xAA5500, 0xAAAAAA,
+    0x555555, 0x5555FF, 0x55FF55, 0x55FFFF, 0xFF5555, 0xFF55FF, 0xFFFF55, 0xFFFFFF,
+]
+
+
+def console_pixels(screenshot):
+    pixel = image_pixels(screenshot.read_bytes())
+    colors = []
+    for y in range(0, 200, 10):
+        for x in range(0, 320, 10):
+            rgb = pixel(x, y)
+            if rgb != pixel(x + 9, y + 9):
+                raise RuntimeError("VGA screenshot did not scale all logical pixels to 10x10")
+            # The VGA DAC exposes 6-bit channel levels, so QEMU's 8-bit output
+            # can differ from the cartridge palette by a few RGB units.
+            rounded = bytes(((channel + 42) // 85) * 85 for channel in rgb)
+            color = int.from_bytes(rounded, "big")
+            if color not in CONSOLE_PALETTE or any(abs(a - b) > 3 for a, b in zip(rgb, rounded)):
+                raise RuntimeError(f"VGA returned a color outside the console palette: {rgb.hex()}")
+            colors.append(CONSOLE_PALETTE.index(color))
+    return colors
+
+
+def console_logs(logs):
+    data = logs()
+    for line in data.splitlines():
+        if line.startswith(("console: error", "kernel panic:", "exception:")):
+            raise RuntimeError(line)
+    return data
+
+
+def smoke_console(qmp, process, logs, before, after):
+    def frame(buttons, previous):
+        def find():
+            for match in FRAME_LINE.finditer(console_logs(logs)):
+                sequence, mask, _ = match.groups()
+                if int(sequence) > previous and int(mask) == buttons:
+                    return int(sequence)
+            return None
+
+        return wait_for(find, process, f"waiting for cartridge frame with buttons={buttons}")
+
+    def key(name, down):
+        qmp_command(qmp, "input-send-event", {"events": [{"type": "key", "data": {
+            "key": {"type": "qcode", "data": name}, "down": down,
+        }}]})
+
+    first = frame(0, 0)
+    qmp_command(qmp, "screendump", {"filename": str(before)})
+    key("spc", True)
+    action = frame(16, first)
+    key("spc", False)
+    neutral = frame(0, action)
+    key("right", True)
+    moving = frame(8, neutral)
+    key("d", True)
+    key("right", False)
+    key("spc", True)
+    simultaneous = frame(24, moving)
+    key("spc", False)
+    alias = frame(8, simultaneous)
+    key("d", False)
+    frame(0, alias)
+    qmp_command(qmp, "screendump", {"filename": str(after)})
+
+    if console_pixels(before) == console_pixels(after):
+        raise RuntimeError("VGA did not show the cartridge's response to input")
+
+
+def replay_console(image, masks):
+    folder = TARGET_DIR / "replay"
+    folder.mkdir(parents=True, exist_ok=True)
+    with qemu_monitor(image, folder / "serial.log", folder / "qemu.stderr.log") as (qmp, process, logs):
+        def completed_replay():
+            data = console_logs(logs)
+            return data if "console: replay complete" in data else None
+
+        data = wait_for(completed_replay, process, "waiting for the cartridge replay to finish")
+        frames = [match.groups() for match in FRAME_LINE.finditer(data)]
+        if [(int(frame), int(mask)) for frame, mask, _ in frames] != list(enumerate(masks, 1)):
+            raise RuntimeError("QEMU did not submit exactly one frame for each replay mask")
+        screenshot = folder / "frame.ppm"
+        qmp_command(qmp, "screendump", {"filename": str(screenshot)})
+        digest = 0x811c9dc5
+        for color in console_pixels(screenshot):
+            digest = ((digest ^ color) * 0x01000193) & 0xffffffff
+        if f"{digest:08x}" != frames[-1][2]:
+            raise RuntimeError("Final VGA screenshot does not match the cartridge frame hash")
+        for frame, mask, digest in frames:
+            print(f"console: frame={frame} buttons={mask} hash={digest}")
+
+
+def replay_masks(value):
+    try:
+        masks = [int(mask) for mask in value.split(",")]
+    except ValueError as error:
+        raise argparse.ArgumentTypeError("expected comma-separated button masks") from error
+    if len(masks) > 4096 or any(mask < 0 or mask > 31 for mask in masks):
+        raise argparse.ArgumentTypeError("provide up to 4096 button masks, each in 0..31")
+    return masks
 
 
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["check", "build", "run", "smoke", "clean"], nargs="?", default="check")
+    parser.add_argument("action", choices=["check", "build", "run", "smoke", "replay", "clean"],
+                        nargs="?", default="check")
     parser.add_argument("--release", action="store_true")
     parser.add_argument("--count", type=int, choices=range(1, 21), default=5, metavar="1..20")
+    parser.add_argument("--cartridge", type=Path, nargs="?", const=DEFAULT_CARTRIDGE, metavar="PATH",
+                        help="embed a .qian or .qbc cartridge (default: examples/lantern.qian)")
+    parser.add_argument("--buttons", type=replay_masks, metavar="MASK,MASK,...",
+                        help="button masks for deterministic cartridge replay")
     args = parser.parse_args()
+    if args.action == "replay" and args.buttons is None:
+        parser.error("replay requires --buttons MASK,MASK,...")
+    if args.action != "replay" and args.buttons is not None:
+        parser.error("--buttons is only supported by replay")
+    if args.action == "replay" and args.cartridge is None:
+        args.cartridge = DEFAULT_CARTRIDGE
+    if args.action in ("check", "clean") and args.cartridge is not None:
+        parser.error("--cartridge requires build, run, smoke, or replay")
     try:
         if args.action == "clean":
             if TARGET_DIR.exists():
@@ -221,16 +371,22 @@ def main():
                     raise RuntimeError(f"Refusing to clean target directory outside {HERE}")
                 shutil.rmtree(TARGET_DIR)
             return 0
-        objcopy = check(args.action in ("run", "smoke"))
+        objcopy = check(args.action in ("run", "smoke", "replay"))
         if args.action == "check":
             print(f"Build tools ready for {TARGET}")
             return 0
-        build(args.release, objcopy)
+        if args.cartridge:
+            args.cartridge = args.cartridge.resolve(strict=True)
+            if args.cartridge.suffix not in (".qbc", ".qian") or not args.cartridge.is_file():
+                raise RuntimeError("Cartridge must be a .qian source file or .qbc bytecode file")
+        image = build(args.release, objcopy, args.cartridge, args.buttons)
         if args.action == "run":
-            return subprocess.call(qemu_args() + ["-serial", "stdio", "-monitor", "none"])
+            return subprocess.call(qemu_args(image) + ["-serial", "stdio", "-monitor", "none"])
+        if args.action == "replay":
+            replay_console(image, args.buttons)
         if args.action == "smoke":
             for run in range(1, args.count + 1):
-                smoke_once(run, args.release)
+                smoke_once(image, run, args.release, args.cartridge)
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
         print(error, file=sys.stderr)
         if os.environ.get("GITHUB_ACTIONS") == "true":

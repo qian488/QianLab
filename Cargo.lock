@@ -20,3 +20,11 @@ dependencies = [
 [[package]]
 name = "qian-vm"
 version = "0.1.0"
+
+[[package]]
+name = "qian-wasm"
+version = "0.1.0"
+dependencies = [
+ "qian-frontend",
+ "qian-vm",
+]

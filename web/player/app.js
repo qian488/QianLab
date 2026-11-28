@@ -1,0 +1,196 @@
+import { createConsoleControls, createConsoleDisplay } from "./console.js";
+import { encodeCartridge, readCartridge } from "./cartridge.js";
+
+const ui = Object.fromEntries([
+  "gameCanvas", "gameControls", "gameTitle", "gameDescription", "gameStatus", "gameFrame", "gameError",
+  "gameOutput", "runButton", "pauseButton", "frameButton", "resetButton", "fileInput", "downloadButton",
+  "lanternButton", "offlineStatus",
+].map((name) => [name, document.getElementById(name)]));
+
+const display = createConsoleDisplay(ui.gameCanvas);
+const controls = createConsoleControls(ui.gameCanvas, ui.gameControls);
+const frameDelay = 100;
+const frameStates = new Set(["ready", "presented"]);
+const pending = new Map();
+let worker;
+let requestId = 0;
+let generation = 0;
+let status;
+let cartridge;
+let timer;
+let busy = false;
+let playing = false;
+let exportable = false;
+
+function requestRuntime(operation, argument) {
+  if (!worker) {
+    worker = new Worker(new URL("./runtime-worker.js", import.meta.url), { type: "module" });
+    worker.addEventListener("message", ({ data: { id, result, error } }) => {
+      const request = pending.get(id);
+      if (!request) return;
+      pending.delete(id);
+      if (error) request.reject(new Error(error));
+      else request.resolve(result);
+    });
+    worker.addEventListener("error", (event) => {
+      const trouble = new Error(event.message || "游戏运行环境无法启动。");
+      for (const request of pending.values()) request.reject(trouble);
+      pending.clear();
+      worker.terminate();
+      worker = undefined;
+    });
+  }
+  const id = ++requestId;
+  return new Promise((resolve, reject) => {
+    pending.set(id, { resolve, reject });
+    worker.postMessage({ id, operation, argument });
+  });
+}
+
+function showStatus(label) {
+  if (ui.gameStatus.textContent !== label) ui.gameStatus.textContent = label;
+  const canAdvance = frameStates.has(status) && !busy && !playing;
+  ui.runButton.disabled = !canAdvance;
+  ui.pauseButton.disabled = !playing;
+  ui.frameButton.disabled = !canAdvance;
+  ui.resetButton.disabled = !cartridge;
+  ui.downloadButton.disabled = !exportable;
+}
+
+function showError(message = "") {
+  ui.gameError.hidden = !message;
+  ui.gameError.textContent = message;
+}
+
+function stop() {
+  playing = false;
+  clearTimeout(timer);
+}
+
+function applyResult(result) {
+  status = result.status;
+  if (Number.isInteger(result.frame)) ui.gameFrame.textContent = String(result.frame);
+  if (result.pixels) display.update(result.pixels);
+  if (result.output?.length) {
+    const text = ui.gameOutput.textContent + result.output.join("\n") + "\n";
+    ui.gameOutput.textContent = text.slice(-16000);
+    ui.gameOutput.hidden = false;
+  }
+  if (status === "error") {
+    const location = result.line ? `第 ${result.line} 行，第 ${result.column ?? 1} 列。\n` : "";
+    showError(location + (result.message ?? "游戏运行失败。"));
+  }
+}
+
+function updateStatus() {
+  if (status === "error") showStatus("执行出错");
+  else if (status === "finished") showStatus("执行完成");
+  else showStatus(playing ? "运行中" : "已暂停");
+}
+
+async function advance(mask = controls.sample()) {
+  const activeGeneration = generation;
+  busy = true;
+  showStatus(playing ? "运行中" : "执行中");
+  try {
+    const result = await requestRuntime("frame", mask);
+    if (activeGeneration === generation) applyResult(result);
+  } catch (error) {
+    if (activeGeneration === generation) applyResult({ status: "error", message: error.message });
+  } finally {
+    if (activeGeneration === generation) {
+      busy = false;
+      if (!frameStates.has(status)) stop();
+      updateStatus();
+      if (playing) timer = setTimeout(() => void advance(), frameDelay);
+    }
+  }
+}
+
+async function loadCartridge(read) {
+  const activeGeneration = ++generation;
+  stop();
+  controls.reset();
+  busy = true;
+  exportable = false;
+  showError();
+  showStatus("正在载入游戏");
+  try {
+    const nextCartridge = await read();
+    if (activeGeneration !== generation) return;
+    const result = await requestRuntime(nextCartridge.type, nextCartridge.bytes);
+    if (activeGeneration !== generation) return;
+    cartridge = nextCartridge;
+    ui.gameTitle.textContent = cartridge.title;
+    ui.gameDescription.textContent = cartridge.description ?? "";
+    ui.gameDescription.hidden = !cartridge.description;
+    ui.gameFrame.textContent = "0";
+    ui.gameOutput.textContent = "";
+    ui.gameOutput.hidden = true;
+    display.reset();
+    applyResult(result);
+    exportable = status === "ready";
+    if (status === "ready") await advance(0);
+  } catch (error) {
+    if (activeGeneration === generation) applyResult({ status: "error", message: error.message });
+  } finally {
+    if (activeGeneration === generation) {
+      busy = false;
+      updateStatus();
+    }
+  }
+}
+
+async function loadLantern() {
+  const response = await fetch("./lantern.qbc");
+  if (!response.ok) throw new Error(`无法载入《灯径》（HTTP ${response.status}）。`);
+  return {
+    title: "灯径 · Lantern",
+    description: "收集三盏灯，再穿过出口。",
+    type: "bytecode",
+    bytes: new Uint8Array(await response.arrayBuffer()),
+  };
+}
+
+ui.runButton.addEventListener("click", () => {
+  ui.gameCanvas.focus();
+  playing = true;
+  void advance();
+});
+ui.pauseButton.addEventListener("click", () => {
+  stop();
+  showStatus(busy ? "正在暂停" : "已暂停");
+});
+ui.frameButton.addEventListener("click", () => {
+  ui.gameCanvas.focus();
+  void advance();
+});
+ui.resetButton.addEventListener("click", () => void loadCartridge(() => cartridge));
+ui.fileInput.addEventListener("change", () => {
+  const file = ui.fileInput.files?.[0];
+  ui.fileInput.value = "";
+  if (file) void loadCartridge(() => readCartridge(file));
+});
+ui.downloadButton.addEventListener("click", () => {
+  const file = new Blob([encodeCartridge(cartridge)], { type: "application/json" });
+  const url = URL.createObjectURL(file);
+  const link = document.createElement("a");
+  const filename = cartridge.title.replace(/[<>:"/\\|?*\u0000-\u001f]/g, "-").trim();
+  link.href = url;
+  link.download = `${filename}.qcart`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
+ui.lanternButton.addEventListener("click", () => void loadCartridge(loadLantern));
+
+if ("serviceWorker" in navigator) {
+  const script = new URL("./service-worker.js", import.meta.url);
+  const showOfflineStatus = () => {
+    ui.offlineStatus.hidden = navigator.serviceWorker.controller?.scriptURL !== script.href;
+  };
+  navigator.serviceWorker.addEventListener("controllerchange", showOfflineStatus);
+  showOfflineStatus();
+  navigator.serviceWorker.register(script, { updateViaCache: "none" }).catch(() => {});
+}
+
+void loadCartridge(loadLantern);

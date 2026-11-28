@@ -5,6 +5,8 @@ use core::arch::{asm, global_asm};
 use core::fmt::{self, Write};
 use core::panic::PanicInfo;
 
+mod allocator;
+mod console;
 mod demo;
 mod interrupts;
 mod screen;
@@ -54,9 +56,15 @@ impl Write for Serial {
 extern "C" fn kernel_main() -> ! {
     Serial::init();
     writeln!(Serial, "Hello OS\nqian-kernel-lab: booted").ok();
+    allocator::init();
+    interrupts::init();
+
+    if let Err(error) = console::boot() {
+        writeln!(Serial, "console: error {error}").ok();
+        halt();
+    }
 
     let mut cursor = screen::Cursor::draw();
-    interrupts::init();
     demo::run();
     writeln!(Serial, "framebuffer: 320x200 ready").ok();
     writeln!(Serial, "keyboard: arrows or WASD move, space changes color").ok();
@@ -82,8 +90,12 @@ extern "C" fn kernel_main() -> ! {
             }
         }
         // The periodic timer also wakes the CPU if input arrives just before HLT.
-        unsafe { asm!("hlt", options(nomem, nostack)) };
+        idle();
     }
+}
+
+fn idle() {
+    unsafe { asm!("hlt", options(nomem, nostack)) };
 }
 
 fn inb(port: u16) -> u8 {

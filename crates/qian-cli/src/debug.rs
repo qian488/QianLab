@@ -1,4 +1,6 @@
-use qian_vm::{escape_json, value_to_json, Bytecode, Execution, Instruction, Value, Vm, VmError};
+use qian_vm::{
+    escape_json, value_to_json, Builtin, Bytecode, Execution, Instruction, Value, Vm, VmError,
+};
 use std::collections::HashSet;
 use std::io::{self, BufRead, Write};
 
@@ -30,16 +32,26 @@ fn session(
 ) -> io::Result<()> {
     let mut execution = Execution::start(bytecode).map_err(io::Error::other)?;
     let mut vm = Vm::default();
+    let console = bytecode.functions.iter().any(|function| {
+        function.code.iter().any(|instruction| match instruction {
+            Instruction::Builtin(Builtin::Buttons | Builtin::Frame) => true,
+            Instruction::Render(kind, _) => matches!(kind.as_str(), "screen" | "pixel"),
+            _ => false,
+        })
+    });
+    if console {
+        super::replay::configure_console(&mut vm);
+    }
     let mut breakpoints = HashSet::new();
     let mut status = "paused";
     let mut error = None;
     if !json {
         writeln!(
             writer,
-            "Commands: step, frame, continue, break <function>:<pc>, quit"
+            "Commands: step, frame [buttons], continue, break <function>:<pc>, quit"
         )?;
     }
-    write_state(&mut writer, &execution, status, None, json)?;
+    write_state(&mut writer, &execution, status, None, json, console)?;
 
     for line in reader.lines() {
         let line = line?;
@@ -48,11 +60,43 @@ fn session(
             break;
         }
         if status != "paused" {
-            write_state(&mut writer, &execution, status, error.as_deref(), json)?;
+            write_state(
+                &mut writer,
+                &execution,
+                status,
+                error.as_deref(),
+                json,
+                console,
+            )?;
             continue;
         }
 
         let mut command_error = None;
+        let command = if let Some(mask) = command.strip_prefix("frame ") {
+            match super::replay::parse_mask(mask) {
+                Some(mask) => {
+                    execution.set_buttons(mask);
+                    "frame"
+                }
+                None => {
+                    write_state(
+                        &mut writer,
+                        &execution,
+                        status,
+                        Some("expected a button mask in 0..31"),
+                        json,
+                        console,
+                    )?;
+                    continue;
+                }
+            }
+        } else {
+            if command == "frame" {
+                execution.set_buttons(0);
+            }
+            command
+        };
+        let instruction_limit = execution.snapshot().instructions.saturating_add(1_000_000);
         match command {
             "step" | "frame" | "continue" => loop {
                 let present = matches!(execution.snapshot().instruction,
@@ -74,6 +118,10 @@ fn session(
                     || (command == "frame" && present)
                     || breakpoints.contains(&(state.function, state.pc))
                 {
+                    break;
+                }
+                if console && state.instructions >= instruction_limit {
+                    command_error = Some("debugger command instruction limit reached");
                     break;
                 }
             },
@@ -102,6 +150,7 @@ fn session(
             status,
             error.as_deref().or(command_error),
             json,
+            console,
         )?;
     }
     Ok(())
@@ -150,6 +199,7 @@ fn write_state(
     status: &str,
     message: Option<&str>,
     json: bool,
+    console: bool,
 ) -> io::Result<()> {
     let state = execution.snapshot();
     if json {
@@ -171,13 +221,15 @@ fn write_state(
             writer,
             concat!(
                 r#"{{"type":"vm.state","status":"{}","instructions":{},"stackDepth":{},"heapBytes":{},"#,
-                r#""callDepth":{},"function":"{}","pc":{},"instruction":{},"stack":[{}],"locals":[{}]{}}}"#
+                r#""callDepth":{},"frame":{},"console":{},"function":"{}","pc":{},"instruction":{},"stack":[{}],"locals":[{}]{}}}"#
             ),
             status,
             state.instructions,
             state.stack.len(),
             execution.heap_bytes(),
             state.call_depth,
+            execution.frame(),
+            console,
             escape_json(state.function),
             state.pc,
             instruction,

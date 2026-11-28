@@ -1,0 +1,11 @@
+[package]
+name = "qian-wasm"
+version.workspace = true
+edition.workspace = true
+
+[lib]
+crate-type = ["cdylib"]
+
+[dependencies]
+qian-frontend = { path = "../qian-frontend" }
+qian-vm = { path = "../qian-vm" }
