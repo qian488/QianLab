@@ -38,3 +38,16 @@ QEMU 内核不直接执行 Qian 字节码。两者共享栈、调用帧、内存
 - 镜像构建不依赖开发者机器上的隐式文件，产物固定为 `os/target/os.img`。
 - 启动失败时能区分工具链、编译、链接、镜像和 QEMU 参数错误。
 
+
+## Continuous integration evidence
+
+The `qemu-check` workflow installs the nightly Rust toolchain, the
+`x86_64-unknown-none` target, `cargo-bootimage`, and `qemu-system-x86`. It
+then runs formatting, dependency checks, image construction, and five QEMU
+cold starts. The serial log from every start must contain both expected boot
+lines. A successful workflow run is the project's reproducible QEMU evidence.
+
+On Windows, the same sequence is available through `os/build.ps1`. When a
+local dependency is missing, `-Action Check` prints the installation command
+for each missing tool and exits with status 2. This allows an offline machine
+to diagnose its setup without attempting a partial image build.

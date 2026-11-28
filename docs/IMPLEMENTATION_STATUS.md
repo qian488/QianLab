@@ -13,3 +13,12 @@
 
 * 当前机器未安装 `cargo`/`rustc`，Rust 编译和测试尚未在本机执行。完成条件是命令在干净目录执行成功，并将输出和限制补入发布手册。
 
+
+## QEMU verification update
+
+QEMU validation is now wired into CI. The `qemu-check` job installs the Linux
+QEMU package, builds `os/target/os.img`, and executes five cold-start serial
+smoke checks. The local environment used for this implementation lacked a
+stable Rust installation and QEMU, so the local Build and Smoke actions remain
+pending. CI is the required execution environment for this milestone until
+those tools are restored locally.

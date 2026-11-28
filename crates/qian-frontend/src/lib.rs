@@ -983,4 +983,15 @@ mod tests {
         assert_eq!(error.message, "undefined function `missing`");
         assert_eq!(error.span, Span { line: 1, column: 1 });
     }
+
+    #[test]
+    fn while_loops_and_shadowed_bindings_execute_in_the_expected_scope() {
+        let bytecode = compile(
+            "let i = 0;\nwhile i < 3 { i = i + 1; }\nlet value = 10;\n{ let value = 20; print(value); }\nprint(i, value);",
+        )
+        .unwrap();
+        let mut vm = qian_vm::Vm::default();
+        vm.run(&bytecode).unwrap();
+        assert_eq!(vm.output, vec!["20", "3 10"]);
+    }
 }

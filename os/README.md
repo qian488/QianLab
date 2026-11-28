@@ -65,3 +65,16 @@ CI 至少执行 `pwsh -File os/build.ps1 -Action Check` 和 `pwsh -File os/build
 ## 故障定位
 
 脚本把环境故障和构建故障分开报告。缺少 Rust、target、`cargo-bootimage` 或 QEMU 时，先按 Check 输出补齐依赖。镜像构建失败时检查 Cargo 的编译或链接错误。QEMU 启动但未出现 `Hello OS` 时检查串口参数、镜像路径和对应 Smoke 日志。
+
+## Continuous integration
+
+The `qemu-check` GitHub Actions job installs QEMU, builds the boot image, and
+runs five cold-start smoke checks. Each check captures the COM1 serial output
+and requires both `Hello OS` and `qian-kernel-lab: booted`. This is the
+authoritative end-to-end validation when the local machine does not have the
+Rust bare-metal target or QEMU installed.
+
+The local `Check` action reports every missing dependency before exiting with
+status 2. Install the listed tools, then run `Build` and `Smoke` to reproduce
+the CI path. Build products and serial logs stay under `os/target/`, which is
+ignored by Git.
