@@ -85,13 +85,13 @@ function Build-Image {
     Invoke-Cargo $cargoArguments
 
     $profileDir = Join-Path $TargetDir (Join-Path $Target $Profile)
-    $builtImage = Join-Path $profileDir "bootimage-qian-kernel-lab.bin"
-    if (-not (Test-Path -LiteralPath $builtImage -PathType Leaf)) {
+    $builtImage = Get-ChildItem -Path $TargetDir -Filter "bootimage-qian-kernel-lab.bin" -File -Recurse | Select-Object -First 1
+    if ($null -eq $builtImage) {
         throw "cargo bootimage completed but no boot image was found under '$profileDir'."
     }
 
     New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
-    Copy-Item -LiteralPath $builtImage -Destination $ImagePath -Force
+    Copy-Item -LiteralPath $builtImage.FullName -Destination $ImagePath -Force
     Write-Host "Boot image: $ImagePath"
     return $ImagePath
 }
@@ -105,7 +105,10 @@ function Invoke-Qemu([string]$Image, [string]$SerialPath, [int]$TimeoutMs = 5000
         "-no-reboot",
         "-no-shutdown"
     )
-    $process = Start-Process -FilePath "qemu-system-x86_64" -ArgumentList $arguments -PassThru -WindowStyle Hidden
+    # Keep this invocation portable across Windows PowerShell and pwsh on CI.
+    # QEMU has no graphical display in this mode, so a visible window is not
+    # created even when the host does not support WindowStyle.
+    $process = Start-Process -FilePath "qemu-system-x86_64" -ArgumentList $arguments -PassThru
     try {
         if (-not $process.WaitForExit($TimeoutMs)) {
             $process.Kill()

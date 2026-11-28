@@ -978,6 +978,9 @@ mod tests {
         )
         .unwrap();
         assert_eq!(recursive.functions.len(), 2);
+        let mut vm = qian_vm::Vm::default();
+        vm.run(&recursive).unwrap();
+        assert_eq!(vm.output, vec!["0"]);
 
         let error = compile("missing();\n").unwrap_err();
         assert_eq!(error.message, "undefined function `missing`");
