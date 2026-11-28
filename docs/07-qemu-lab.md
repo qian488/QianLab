@@ -20,6 +20,7 @@ M5 当前固定使用 Rust `no_std`、`bootloader 0.9.29` 和 `x86_64-unknown-no
 
 ```powershell
 rustup target add x86_64-unknown-none
+rustup override set nightly
 cargo install bootimage
 pwsh -File os/build.ps1 -Action Check
 pwsh -File os/build.ps1 -Action Build

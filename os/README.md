@@ -18,6 +18,8 @@ rustup target list --installed
 qemu-system-x86_64 --version
 ```
 
+`bootloader 0.9.29` 使用 `build-std`，构建镜像时需要 nightly。命令行环境可先执行 `rustup override set nightly`，CI 会通过 `RUSTUP_TOOLCHAIN=nightly` 固定子进程工具链。
+
 ## 命令
 
 从仓库根目录执行：
