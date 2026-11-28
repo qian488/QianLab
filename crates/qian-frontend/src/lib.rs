@@ -8,6 +8,20 @@ pub struct Span {
     pub column: usize,
 }
 
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct DebugInfo {
+    /// Metadata in the same order as the bytecode's functions.
+    pub functions: Vec<FunctionDebugInfo>,
+}
+
+#[derive(Clone, Debug, Default, PartialEq, Eq)]
+pub struct FunctionDebugInfo {
+    /// One-based source positions indexed by instruction. `None` marks generated instructions.
+    pub spans: Vec<Option<Span>>,
+    /// Names indexed by local slot, including parameters and shadowed bindings.
+    pub locals: Vec<String>,
+}
+
 #[derive(Clone, Debug, PartialEq)]
 pub struct FrontendError {
     pub message: String,
@@ -793,13 +807,14 @@ pub fn parse(source: &str) -> Result<Program, FrontendError> {
     Parser::new(lex(source)?).parse()
 }
 
-struct Builder {
+struct Builder<const DEBUG: bool> {
     name: String,
     params: Vec<String>,
     code: Vec<Instruction>,
     scopes: Vec<HashMap<String, Binding>>,
     next_slot: usize,
     result_type: Option<ValueType>,
+    debug: FunctionDebugInfo,
 }
 
 #[derive(Clone, Copy)]
@@ -808,7 +823,7 @@ struct Binding {
     annotation: Option<ValueType>,
 }
 
-impl Builder {
+impl<const DEBUG: bool> Builder<DEBUG> {
     fn new(name: String, params: Vec<String>, result_type: Option<ValueType>) -> Self {
         Self {
             name,
@@ -817,11 +832,23 @@ impl Builder {
             scopes: vec![HashMap::new()],
             next_slot: 0,
             result_type,
+            debug: FunctionDebugInfo::default(),
         }
     }
+
+    fn emit(&mut self, instruction: Instruction, span: Option<Span>) {
+        self.code.push(instruction);
+        if DEBUG {
+            self.debug.spans.push(span);
+        }
+    }
+
     fn define(&mut self, name: String, annotation: Option<ValueType>) -> usize {
         let slot = self.next_slot;
         self.next_slot += 1;
+        if DEBUG {
+            self.debug.locals.push(name.clone());
+        }
         self.scopes
             .last_mut()
             .unwrap()
@@ -847,7 +874,7 @@ impl Builder {
         if let Some(expected) = expected {
             require_type(actual, &[expected], span)?;
             if actual.is_none() {
-                self.code.push(Instruction::CheckType(expected));
+                self.emit(Instruction::CheckType(expected), Some(span));
             }
         }
         Ok(())
@@ -859,20 +886,22 @@ struct Signature {
     result: Option<ValueType>,
 }
 
-struct Compiler {
+struct Compiler<const DEBUG: bool> {
     functions: Vec<Function>,
     names: HashMap<String, Signature>,
+    debug: DebugInfo,
 }
 
-impl Compiler {
+impl<const DEBUG: bool> Compiler<DEBUG> {
     fn new() -> Self {
         Self {
             functions: Vec::new(),
             names: HashMap::new(),
+            debug: DebugInfo::default(),
         }
     }
 
-    fn compile(mut self, program: Program) -> Result<Bytecode, FrontendError> {
+    fn compile(mut self, program: Program) -> Result<(Bytecode, DebugInfo), FrontendError> {
         let mut function_declarations = Vec::new();
         for declaration in &program.declarations {
             if let Declaration::Function(function) = declaration {
@@ -900,13 +929,8 @@ impl Compiler {
         };
         let mut main = Builder::new(entry_name.into(), Vec::new(), None);
         self.compile_declarations(&mut main, &program.declarations, true)?;
-        main.code.push(Instruction::Halt);
-        self.functions.push(Function {
-            name: main.name,
-            params: main.params,
-            locals: main.next_slot,
-            code: main.code,
-        });
+        main.emit(Instruction::Halt, None);
+        self.finish_function(main);
 
         for function in function_declarations {
             let mut builder = Builder::new(
@@ -917,33 +941,38 @@ impl Compiler {
             for (parameter, &annotation) in function.params.iter().zip(&function.param_types) {
                 let slot = builder.define(parameter.clone(), annotation);
                 if let Some(expected) = annotation {
-                    builder.code.extend([
-                        Instruction::Load(slot),
-                        Instruction::CheckType(expected),
-                        Instruction::Pop,
-                    ]);
+                    builder.emit(Instruction::Load(slot), None);
+                    builder.emit(Instruction::CheckType(expected), None);
+                    builder.emit(Instruction::Pop, None);
                 }
             }
             self.compile_declarations(&mut builder, &function.body, false)?;
-            builder.code.push(Instruction::Const(Value::Null));
+            builder.emit(Instruction::Const(Value::Null), None);
             if let Some(expected) = function.result_type {
-                builder.code.push(Instruction::CheckType(expected));
+                builder.emit(Instruction::CheckType(expected), None);
             }
-            builder.code.push(Instruction::Return);
-            self.functions.push(Function {
-                name: builder.name,
-                params: builder.params,
-                locals: builder.next_slot,
-                code: builder.code,
-            });
+            builder.emit(Instruction::Return, None);
+            self.finish_function(builder);
         }
 
-        Ok(Bytecode::new(self.functions))
+        Ok((Bytecode::new(self.functions), self.debug))
+    }
+
+    fn finish_function(&mut self, builder: Builder<DEBUG>) {
+        self.functions.push(Function {
+            name: builder.name,
+            params: builder.params,
+            locals: builder.next_slot,
+            code: builder.code,
+        });
+        if DEBUG {
+            self.debug.functions.push(builder.debug);
+        }
     }
 
     fn compile_declarations(
         &self,
-        builder: &mut Builder,
+        builder: &mut Builder<DEBUG>,
         declarations: &[Declaration],
         top_level: bool,
     ) -> Result<(), FrontendError> {
@@ -964,7 +993,7 @@ impl Compiler {
                     let actual = self.compile_expression(builder, value)?;
                     builder.enforce_type(actual, *annotation, expr_span(value))?;
                     let slot = builder.define(name.clone(), *annotation);
-                    builder.code.push(Instruction::Store(slot));
+                    builder.emit(Instruction::Store(slot), Some(*span));
                 }
                 Declaration::Function(function) => {
                     if !top_level {
@@ -982,7 +1011,7 @@ impl Compiler {
 
     fn compile_statement(
         &self,
-        builder: &mut Builder,
+        builder: &mut Builder<DEBUG>,
         statement: &Stmt,
     ) -> Result<(), FrontendError> {
         match statement {
@@ -991,20 +1020,20 @@ impl Compiler {
             }
             Stmt::Expr(expression) => {
                 self.compile_expression(builder, expression)?;
-                builder.code.push(Instruction::Pop);
+                builder.emit(Instruction::Pop, Some(expr_span(expression)));
             }
             Stmt::Return { expression, span } => {
-                let (actual, span) = if let Some(expression) = expression {
+                let (actual, value_span) = if let Some(expression) = expression {
                     (
                         self.compile_expression(builder, expression)?,
                         expr_span(expression),
                     )
                 } else {
-                    builder.code.push(Instruction::Const(Value::Null));
+                    builder.emit(Instruction::Const(Value::Null), Some(*span));
                     (Some(ValueType::Null), *span)
                 };
-                builder.enforce_type(actual, builder.result_type, span)?;
-                builder.code.push(Instruction::Return);
+                builder.enforce_type(actual, builder.result_type, value_span)?;
+                builder.emit(Instruction::Return, Some(*span));
             }
             Stmt::If {
                 condition,
@@ -1013,11 +1042,14 @@ impl Compiler {
             } => {
                 self.compile_expression(builder, condition)?;
                 let jump_if_false = builder.code.len();
-                builder.code.push(Instruction::JumpIfFalse(usize::MAX));
+                builder.emit(
+                    Instruction::JumpIfFalse(usize::MAX),
+                    Some(expr_span(condition)),
+                );
                 self.compile_block(builder, then_branch)?;
                 if let Some(else_branch) = else_branch {
                     let jump_to_end = builder.code.len();
-                    builder.code.push(Instruction::Jump(usize::MAX));
+                    builder.emit(Instruction::Jump(usize::MAX), None);
                     let else_start = builder.code.len();
                     builder.code[jump_if_false] = Instruction::JumpIfFalse(else_start);
                     self.compile_block(builder, else_branch)?;
@@ -1032,9 +1064,12 @@ impl Compiler {
                 let start = builder.code.len();
                 self.compile_expression(builder, condition)?;
                 let jump_if_false = builder.code.len();
-                builder.code.push(Instruction::JumpIfFalse(usize::MAX));
+                builder.emit(
+                    Instruction::JumpIfFalse(usize::MAX),
+                    Some(expr_span(condition)),
+                );
                 self.compile_block(builder, body)?;
-                builder.code.push(Instruction::Jump(start));
+                builder.emit(Instruction::Jump(start), None);
                 let end = builder.code.len();
                 builder.code[jump_if_false] = Instruction::JumpIfFalse(end);
             }
@@ -1044,7 +1079,7 @@ impl Compiler {
 
     fn compile_block(
         &self,
-        builder: &mut Builder,
+        builder: &mut Builder<DEBUG>,
         declarations: &[Declaration],
     ) -> Result<(), FrontendError> {
         builder.enter();
@@ -1055,13 +1090,13 @@ impl Compiler {
 
     fn compile_expression(
         &self,
-        builder: &mut Builder,
+        builder: &mut Builder<DEBUG>,
         expression: &Expr,
     ) -> Result<Option<ValueType>, FrontendError> {
         use ValueType::*;
         let kind = match expression {
-            Expr::Literal { value, .. } => {
-                builder.code.push(Instruction::Const(value.clone()));
+            Expr::Literal { value, span } => {
+                builder.emit(Instruction::Const(value.clone()), Some(*span));
                 Some(value.kind())
             }
             Expr::Variable { name, span } => {
@@ -1069,7 +1104,7 @@ impl Compiler {
                     message: format!("undefined variable `{}`", name),
                     span: *span,
                 })?;
-                builder.code.push(Instruction::Load(binding.slot));
+                builder.emit(Instruction::Load(binding.slot), Some(*span));
                 binding.annotation
             }
             Expr::Assign { name, value, span } => {
@@ -1079,11 +1114,11 @@ impl Compiler {
                 })?;
                 let kind = self.compile_expression(builder, value)?;
                 builder.enforce_type(kind, binding.annotation, expr_span(value))?;
-                builder.code.push(Instruction::Store(binding.slot));
-                builder.code.push(Instruction::Load(binding.slot));
+                builder.emit(Instruction::Store(binding.slot), Some(*span));
+                builder.emit(Instruction::Load(binding.slot), Some(*span));
                 binding.annotation.or(kind)
             }
-            Expr::Unary { op, right, .. } => {
+            Expr::Unary { op, right, span } => {
                 let kind = self.compile_expression(builder, right)?;
                 let (instruction, result) = match op {
                     UnaryOp::Neg => {
@@ -1092,11 +1127,14 @@ impl Compiler {
                     }
                     UnaryOp::Not => (Instruction::Not, Bool),
                 };
-                builder.code.push(instruction);
+                builder.emit(instruction, Some(*span));
                 Some(result)
             }
             Expr::Binary {
-                left, op, right, ..
+                left,
+                op,
+                right,
+                span,
             } => {
                 let left_kind = self.compile_expression(builder, left)?;
                 let right_kind = self.compile_expression(builder, right)?;
@@ -1116,7 +1154,7 @@ impl Compiler {
                     BinaryOp::Gt => (Instruction::Gt, Bool),
                     BinaryOp::Ge => (Instruction::Ge, Bool),
                 };
-                builder.code.push(instruction);
+                builder.emit(instruction, Some(*span));
                 Some(result)
             }
             Expr::Call {
@@ -1132,23 +1170,24 @@ impl Compiler {
                 };
                 self.compile_call(builder, name, arguments, *span)?
             }
-            Expr::Array { items, .. } => {
+            Expr::Array { items, span } => {
                 for item in items {
                     self.compile_expression(builder, item)?;
                 }
-                builder.code.push(Instruction::Array(items.len()));
+                builder.emit(Instruction::Array(items.len()), Some(*span));
                 Some(Array)
             }
-            Expr::Object { fields, .. } => {
+            Expr::Object { fields, span } => {
                 for (_, value) in fields {
                     self.compile_expression(builder, value)?;
                 }
-                builder.code.push(Instruction::Object(
-                    fields.iter().map(|(name, _)| name.clone()).collect(),
-                ));
+                builder.emit(
+                    Instruction::Object(fields.iter().map(|(name, _)| name.clone()).collect()),
+                    Some(*span),
+                );
                 Some(Object)
             }
-            Expr::Index { value, index, .. } => {
+            Expr::Index { value, index, span } => {
                 let receiver = self.compile_expression(builder, value)?;
                 require_type(receiver, &[Array, Object], expr_span(value))?;
                 let key = self.compile_expression(builder, index)?;
@@ -1158,7 +1197,7 @@ impl Compiler {
                     _ => &[Number, String],
                 };
                 require_type(key, expected, expr_span(index))?;
-                builder.code.push(Instruction::Index);
+                builder.emit(Instruction::Index, Some(*span));
                 None
             }
         };
@@ -1167,7 +1206,7 @@ impl Compiler {
 
     fn compile_call(
         &self,
-        builder: &mut Builder,
+        builder: &mut Builder<DEBUG>,
         name: &str,
         arguments: &[Expr],
         span: Span,
@@ -1233,7 +1272,7 @@ impl Compiler {
                 }
             }
         };
-        builder.code.push(instruction);
+        builder.emit(instruction, Some(span));
         Ok(result)
     }
 }
@@ -1275,8 +1314,13 @@ fn require_type(
 }
 
 pub fn compile(source: &str) -> Result<Bytecode, FrontendError> {
-    let p = parse(source)?;
-    Compiler::new().compile(p)
+    let (bytecode, _) = Compiler::<false>::new().compile(parse(source)?)?;
+    Ok(bytecode)
+}
+
+/// Compiles source with a separate map for debuggers to inspect its bytecode.
+pub fn compile_with_debug(source: &str) -> Result<(Bytecode, DebugInfo), FrontendError> {
+    Compiler::<true>::new().compile(parse(source)?)
 }
 
 #[cfg(test)]
@@ -1310,6 +1354,102 @@ mod tests {
         let error = compile("let x = 1;\nprint(missing);\n").unwrap_err();
         assert_eq!(error.message, "undefined variable `missing`");
         assert_eq!(error.span, Span { line: 2, column: 7 });
+    }
+
+    #[test]
+    fn debug_positions_and_names_follow_bytecode_instruction_and_slot_order() {
+        let source = concat!(
+            "fn choose(value: number): number {\n",
+            "  let total = value;\n",
+            "  if\n",
+            "    total <= 0 {\n",
+            "    let total = 1;\n",
+            "    return total;\n",
+            "  } else {\n",
+            "    total =\n",
+            "      abs(total);\n",
+            "    return\n",
+            "      total;\n",
+            "  }\n",
+            "}\n",
+            "let result = choose(2);\n",
+            "while result < 3 {\n",
+            "  result = choose(result);\n",
+            "}\n",
+            "print(result);\n",
+        );
+        let (bytecode, debug) = compile_with_debug(source).unwrap();
+        let ordinary = compile(source).unwrap();
+        let mut ordinary_bytes = Vec::new();
+        let mut debug_bytes = Vec::new();
+        ordinary.encode(&mut ordinary_bytes).unwrap();
+        bytecode.encode(&mut debug_bytes).unwrap();
+        assert_eq!(ordinary_bytes, debug_bytes);
+        assert_eq!(debug.functions.len(), bytecode.functions.len());
+        for (function, metadata) in bytecode.functions.iter().zip(&debug.functions) {
+            assert_eq!(metadata.spans.len(), function.code.len());
+            assert_eq!(metadata.locals.len(), function.locals);
+        }
+
+        let entry = &debug.functions[0];
+        let choose = &debug.functions[1];
+        assert_eq!(entry.locals, ["result"]);
+        assert_eq!(choose.locals, ["value", "total", "total"]);
+
+        let location = |line, column| Some(Span { line, column });
+        assert_eq!(
+            entry.spans,
+            [
+                location(14, 21), // Argument to choose.
+                location(14, 14), // Call.
+                location(14, 5),  // Store the new binding.
+                location(15, 7),
+                location(15, 16),
+                location(15, 7),
+                location(15, 7), // Branch on the loop condition.
+                location(16, 19),
+                location(16, 12),
+                location(16, 3), // Store the assignment target.
+                location(16, 3),
+                location(16, 3),
+                None, // Loop back edge.
+                location(18, 7),
+                location(18, 1),
+                location(18, 1),
+                None, // Halt.
+            ]
+        );
+        assert_eq!(
+            choose.spans,
+            [
+                None, // Parameter type check prologue.
+                None,
+                None,
+                location(2, 15),
+                location(2, 7),
+                location(4, 5),
+                location(4, 14),
+                location(4, 5),
+                location(4, 5), // Branch on the if condition.
+                location(5, 17),
+                location(5, 9),
+                location(6, 12),
+                location(6, 12), // Check the type of the unannotated local.
+                location(6, 5),  // Return keyword.
+                None,            // Branch over the else body.
+                location(9, 11),
+                location(9, 7),
+                location(8, 5),
+                location(8, 5),
+                location(8, 5),
+                location(11, 7),
+                location(11, 7),
+                location(10, 5),
+                None, // Implicit return and its type check.
+                None,
+                None,
+            ]
+        );
     }
 
     #[test]

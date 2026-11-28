@@ -11,18 +11,25 @@ export function createConsoleDisplay(canvas) {
   const context = canvas.getContext("2d", { alpha: false });
   const image = context.createImageData(width, height);
   const pixels = new Uint8Array(width * height);
+  const committed = new Uint8Array(pixels.length);
   let dirty = true;
+  let previewing = false;
   let pendingDraws = 0;
   let drawCalls = 0;
 
+  function paint(indices) {
+    for (let index = 0; index < indices.length; index += 1) {
+      const offset = index * 4;
+      image.data.set(palette[indices[index]], offset);
+      image.data[offset + 3] = 255;
+    }
+    context.putImageData(image, 0, 0);
+  }
+
   function present() {
     if (dirty) {
-      for (let index = 0; index < pixels.length; index += 1) {
-        const offset = index * 4;
-        image.data.set(palette[pixels[index]], offset);
-        image.data[offset + 3] = 255;
-      }
-      context.putImageData(image, 0, 0);
+      committed.set(pixels);
+      if (!previewing) paint(committed);
       dirty = false;
     }
     drawCalls = pendingDraws;
@@ -30,6 +37,13 @@ export function createConsoleDisplay(canvas) {
   }
 
   return {
+    snapshot() {
+      return committed.slice();
+    },
+    preview(indices) {
+      previewing = Boolean(indices);
+      paint(indices ?? committed);
+    },
     update(indices) {
       if (indices.length !== pixels.length) throw new Error("游戏画面尺寸无效。");
       pixels.set(indices);
@@ -61,6 +75,7 @@ export function createConsoleDisplay(canvas) {
       }
     },
     reset() {
+      previewing = false;
       pixels.fill(0);
       dirty = true;
       pendingDraws = 0;

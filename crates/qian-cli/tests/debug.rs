@@ -43,3 +43,50 @@ fn debug_runs_to_a_breakpoint_and_resumes_by_instruction_and_frame() {
     assert!(stdout.contains(r#"{"type":"vm.output","text":"42"}"#));
     assert!(stdout.contains(r#"{"type":"render.present","args":[]}"#));
 }
+
+#[test]
+fn frame_trace_is_opt_in_and_reports_partial_truncated_and_failed_execution() {
+    let source = std::env::temp_dir().join(format!("qian-trace-{}.qian", std::process::id()));
+    std::fs::write(
+        &source,
+        "let x = buttons();\npresent();\nwhile x < 2000 { x = x + 1; }\npresent();\nprint(8 / 0);\n",
+    )
+    .unwrap();
+    let mut child = Command::new(env!("CARGO_BIN_EXE_qian"))
+        .args(["debug", source.to_str().unwrap(), "--json"])
+        .stdin(Stdio::piped())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::piped())
+        .spawn()
+        .unwrap();
+    child
+        .stdin
+        .take()
+        .unwrap()
+        .write_all(b"step\ntrace frame 8\ntrace frame\ntrace frame\nquit\n")
+        .unwrap();
+    let output = child.wait_with_output().unwrap();
+    std::fs::remove_file(source).unwrap();
+    assert!(output.status.success(), "stderr: {:?}", output.stderr);
+    let stdout = String::from_utf8(output.stdout).unwrap();
+    let traces: Vec<_> = stdout
+        .lines()
+        .filter(|line| line.starts_with(r#"{"type":"vm.trace""#))
+        .collect();
+    assert_eq!(traces.len(), 3);
+    assert!(traces[0].contains(
+        r#""frame":1,"buttons":8,"complete":true,"fromFrameStart":false,"truncated":false"#
+    ));
+    assert!(traces[1].contains(
+        r#""frame":2,"buttons":0,"complete":true,"fromFrameStart":true,"truncated":true"#
+    ));
+    assert!(traces[2].contains(
+        r#""frame":2,"buttons":0,"complete":false,"fromFrameStart":true,"truncated":false"#
+    ));
+    assert!(traces[2].contains(r#""error":"division by zero""#));
+    assert!(stdout
+        .lines()
+        .last()
+        .unwrap()
+        .starts_with(r#"{"type":"vm.state","status":"error""#));
+}

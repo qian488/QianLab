@@ -79,6 +79,16 @@ test("draws multiple cubes and runs, pauses, and resumes the pixel animation", a
   await expect(page.locator("#frameValue")).toHaveText("16");
   await expect(page.locator("#outputLog")).toHaveText("orbit complete");
   await expect(canvas).toHaveScreenshot("pixel-orbit-final-frame.png", { maxDiffPixelRatio: 0.002 });
+
+  const history = page.locator("#traceFrameSelect");
+  await history.selectOption("1");
+  await expect(history).toHaveValue("1");
+  await expect(canvas).toHaveScreenshot("pixel-orbit-first-frame.png", { maxDiffPixelRatio: 0.002 });
+  const returnLive = page.getByRole("button", { name: "返回实时画面" });
+  await returnLive.click();
+  await expect(returnLive).toBeDisabled();
+  await expect(page.locator("#frameValue")).toHaveText("16");
+  await expect(canvas).toHaveScreenshot("pixel-orbit-final-frame.png", { maxDiffPixelRatio: 0.002 });
 });
 
 test("replays NDJSON emitted by qian run --json", async ({ page }) => {
@@ -201,6 +211,80 @@ test("plays Lantern, matches CLI replay frames, and shares edited source", async
   await expect(page.locator("#frameValue")).toHaveText(/^[1-9]\d*$/);
   await page.getByRole("button", { name: "暂停", exact: true }).click();
   await expect(page.locator("#runStatus")).toHaveText("已暂停");
+});
+
+test("inspects Lantern's right movement and revisits a committed frame", async ({ page }) => {
+  await page.goto("/");
+  const canvas = page.locator("#consoleCanvas");
+  const frame = page.locator("#frameValue");
+  const nextFrame = page.getByRole("button", { name: "下一帧" });
+  const trace = page.locator("#tracePanel");
+  const history = trace.locator("#traceFrameSelect");
+  await expect(frame).toHaveText("1");
+
+  await canvas.focus();
+  await page.keyboard.press("Space");
+  await nextFrame.click();
+  await expect(frame).toHaveText("2");
+  const previousImage = await frameHash(canvas);
+  const playerColor = [255, 255, 255, 255];
+  const pathColor = [0, 0, 170, 255];
+  expect(await pixel(canvas, 3, 3)).toEqual(playerColor);
+  expect(await pixel(canvas, 4, 3)).toEqual(pathColor);
+
+  await page.getByRole("button", { name: "向右" }).click();
+  await nextFrame.click();
+  await expect(frame).toHaveText("3");
+  await expect(trace).toBeVisible();
+  await expect(history).toHaveValue("3");
+  const input = trace.locator("#traceInput");
+  const rows = trace.locator("#traceRows");
+  await expect(input).toHaveText("按键 8 · →");
+  await expect(trace.locator('#traceSource [aria-current="true"]')).toContainText("buttons()");
+  await expect(rows.locator('.trace-change[data-name="x"]').filter({ hasText: "x 3 → 4" })).toBeVisible();
+
+  const collision = page.locator(".trace-call").filter({ hasText: "walkable(4, 3) → true" });
+  const collisionRow = rows.locator(".trace-row").filter({ has: collision });
+  await expect(collisionRow.locator(collision)).toBeVisible();
+  const instructions = collisionRow.locator("details");
+  const openInstructions = instructions.getByText(/查看 \d+ 条指令/);
+  await expect(instructions).not.toHaveAttribute("open");
+  await openInstructions.click();
+  await expect(instructions).toHaveAttribute("open", "");
+  await expect(instructions.getByText(/Call\("walkable", 2\)/)).toBeVisible();
+
+  const drawing = page.locator('.trace-pixel-link[data-x="4"][data-y="3"]');
+  const drawingRow = rows.locator(".trace-row").filter({ has: drawing });
+  await expect(drawingRow.locator(drawing)).toHaveText("像素 (4, 3) · 色号 15");
+  await drawingRow.locator(drawing).click();
+  await expect(trace.locator("#tracePixelStatus")).toHaveText("像素 (4, 3) · 色号 15");
+  await expect(page.locator("#tracePixelMark")).toBeVisible();
+  await drawingRow.locator(".trace-source-link").click();
+  await expect(trace.locator('#traceSource [aria-current="true"][data-line="78"]'))
+    .toContainText("pixel(player[0], player[1], 15);");
+  const latestImage = await frameHash(canvas);
+  expect(await pixel(canvas, 3, 3)).toEqual(pathColor);
+  expect(await pixel(canvas, 4, 3)).toEqual(playerColor);
+
+  await history.selectOption("2");
+  await expect(history).toHaveValue("2");
+  await expect(input).toContainText("按键 16");
+  expect(await frameHash(canvas)).toBe(previousImage);
+  await trace.getByRole("button", { name: "返回实时画面" }).click();
+  await expect(history).toHaveValue("3");
+  await expect(input).toHaveText("按键 8 · →");
+  expect(await frameHash(canvas)).toBe(latestImage);
+  await expect(frame).toHaveText("3");
+
+  const { width, height } = await canvas.boundingBox();
+  const scale = Math.min(width / 32, height / 20);
+  await canvas.click({ position: { x: (width - 32 * scale) / 2 + 4.5 * scale, y: (height - 20 * scale) / 2 + 3.5 * scale } });
+  await expect(trace.locator('#traceSource [aria-current="true"][data-line="78"]')).toBeVisible();
+
+  await trace.locator("#traceView").selectOption("execution");
+  await expect(rows.locator(".trace-instruction")).toHaveCount(60);
+  await trace.getByRole("button", { name: "显示更多指令" }).click();
+  await expect(rows.locator(".trace-instruction")).toHaveCount(120);
 });
 
 test("accepts input for a custom game with a blank initial frame", async ({ page }) => {

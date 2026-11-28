@@ -78,14 +78,19 @@ fn main() {
     }
 }
 
+fn read_source(path: &str) -> Result<String, (i32, String)> {
+    fs::read_to_string(path).map_err(|e| (2, format!("{}: {}", path, e)))
+}
+
+fn source_error(path: &str, e: qian_frontend::FrontendError) -> (i32, String) {
+    (
+        3,
+        format!("{}:{}:{}: {}", path, e.span.line, e.span.column, e.message),
+    )
+}
+
 fn load_source(path: &str) -> Result<Bytecode, (i32, String)> {
-    let source = fs::read_to_string(path).map_err(|e| (2, format!("{}: {}", path, e)))?;
-    compile(&source).map_err(|e| {
-        (
-            3,
-            format!("{}:{}:{}: {}", path, e.span.line, e.span.column, e.message),
-        )
-    })
+    compile(&read_source(path)?).map_err(|e| source_error(path, e))
 }
 
 fn run_file(path: &str, trace: bool, json: bool) -> Result<(), (i32, String)> {

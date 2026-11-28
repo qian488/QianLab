@@ -17,7 +17,7 @@
           <button id="runButton" class="primary">运行</button>
           <button id="pauseButton">暂停</button>
           <button id="stepButton">单步</button>
-          <button id="frameButton" hidden>下一帧</button>
+          <button id="frameButton">下一帧</button>
           <button id="resetButton">重置</button>
           <label class="file-button">载入文件
             <input id="fileInput" type="file" accept=".qian,.json,.ndjson,.txt" />
@@ -32,12 +32,17 @@
               <span class="status-dot" id="statusDot"></span>
               <span id="runStatus">已暂停</span>
             </div>
-            <span class="mono" id="sceneLabel">内置 scene.qian</span>
+            <div class="stage-links">
+              <span class="mono" id="sceneLabel">内置 scene.qian</span>
+              <a href="#tracePanel">逐帧解释</a>
+              <a href="#tracePanel" class="trace-stage-label" id="traceStageLabel" hidden></a>
+            </div>
           </div>
           <canvas id="glCanvas" aria-label="WebGL 场景"></canvas>
           <div id="consoleStage" class="console-stage" hidden>
             <canvas id="consoleCanvas" width="32" height="20" tabindex="0" aria-label="虚拟游戏机画面"
               aria-describedby="consoleKeys"></canvas>
+            <span id="tracePixelMark" hidden aria-hidden="true"></span>
             <div class="console-footer" id="consoleControls" aria-label="游戏操控">
               <div class="direction-buttons" role="group" aria-label="方向">
                 <button data-button="4" aria-label="向左">←</button>
@@ -46,7 +51,7 @@
                 <button data-button="8" aria-label="向右">→</button>
               </div>
               <button data-button="16">动作</button>
-              <p class="hint" id="consoleKeys">点击运行后，用方向键或 WASD 移动，空格或回车执行动作。</p>
+            <p class="hint" id="consoleKeys">运行时用方向键或 WASD 移动，空格或回车执行动作。暂停后可点击画面查找绘制代码。</p>
             </div>
           </div>
           <div id="webglError" class="webgl-error" role="alert" hidden></div>
@@ -93,6 +98,39 @@
             <ol id="eventLog" class="event-log" aria-live="polite"></ol>
           </section>
         </aside>
+      </section>
+
+      <section id="tracePanel" class="trace-panel" aria-labelledby="traceHeading">
+        <div class="trace-heading">
+          <div>
+            <h2 id="traceHeading">逐帧解释</h2>
+            <p class="hint">暂停后查看当前帧，或用下一帧执行一次输入。点击行号看源码，点击像素在画面上定位。</p>
+          </div>
+          <div class="trace-navigation">
+            <label for="traceFrameSelect">最近帧</label>
+            <select id="traceFrameSelect" disabled><option>暂无记录</option></select>
+            <button id="traceReturnLive" disabled>返回实时画面</button>
+          </div>
+        </div>
+        <p id="traceEmpty" class="hint">运行 Qian 脚本后，这里会显示 VM 的执行记录。</p>
+        <div id="traceContent" hidden>
+          <div class="trace-meta">
+            <span id="traceInput"></span><span id="traceCoverage"></span>
+            <select id="traceView" aria-label="记录显示方式">
+              <option value="source">按源码行摘要</option>
+              <option value="execution">按执行顺序</option>
+            </select>
+          </div>
+          <div class="trace-layout">
+            <ol id="traceRows" aria-label="按源码行归组的执行记录"></ol>
+            <div class="trace-inspection">
+              <h3>源码预览</h3>
+              <div id="traceSource" class="trace-source mono" aria-label="源码预览"></div>
+              <p id="tracePixelStatus" role="status" class="hint"></p>
+              <a href="#consoleCanvas" id="tracePixelView" hidden>查看画面</a>
+            </div>
+          </div>
+        </div>
       </section>
 
       <footer>

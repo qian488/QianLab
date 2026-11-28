@@ -29,6 +29,10 @@ qian debug <file.qian> [--json]
 
 `debug --json` 在会话打开和每条命令结束后发送 `vm.state`。状态包括 `status`、`function`、`pc`、`instruction`、`instructions`、`stackDepth`、`callDepth`、`heapBytes`、`stack`、`locals`、已提交的 `frame` 数和布尔值 `console`。`status` 为 `paused`、`finished` 或 `error`，错误信息附在 `message` 中。`step` 和 `continue` 沿用最近一次设置的掩码。游戏机调试器的单条命令最多推进 1,000,000 条指令，达到此上限时暂停并允许继续。
 
+在 `debug --json` 会话中，`trace frame [mask]` 或 `trace step` 会在 `vm.state` 前附加一条 `vm.trace`。`frame` 是命令结束时的已提交帧数，`buttons` 是该次执行的按键掩码。`complete` 表示本次执行提交了画面，`fromFrameStart` 表示记录从上一帧提交之后或程序入口开始。
+
+`steps` 按执行顺序列出指令地址、函数、调用深度、源码行列和执行前后的栈。变量写入、条件判断、函数调用与返回、渲染指令和执行错误各自附带对应的细节。行列从 1 开始，编译器生成的指令可以省略行列。栈预览最多显示顶部 8 项，并附带实际深度。较长的字符串和集合会缩略，超出 JavaScript 安全整数范围的数字用十进制字符串传输。每次最多记录 8,000 条指令和约 3 MiB 的细节，触及记录上限时 `truncated` 为 `true`，脚本继续正常执行。
+
 ## 卡带回放
 
 `qian replay` 对同一份字节码依次应用最多 4096 个十进制按键掩码，每个取值 0–31。每次 `present()` 后输出从 1 开始的帧编号、按键掩码与画面哈希。如果程序在输入序列用完前终止，回放返回运行时错误。 [游戏机规范](console.md)

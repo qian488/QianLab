@@ -355,9 +355,15 @@ export function createRenderer(canvas) {
     lastDrawCount = 0;
   }
 
-  function render(timeMs = 0, animate = false) {
+  function captureScene() {
+    if (cubes.size > 256) return null;
+    // Transform updates replace arrays, so a shallow copy of each cube preserves the frame.
+    return { color: clearColor, cubes: Array.from(cubes.values(), (cube) => ({ ...cube })) };
+  }
+
+  function renderScene(scene, timeMs = 0, animate = false) {
     resize();
-    gl.clearColor(...clearColor);
+    gl.clearColor(...scene.color);
     gl.clear(gl.COLOR_BUFFER_BIT | gl.DEPTH_BUFFER_BIT);
     gl.useProgram(program);
     const aspect = canvas.width / Math.max(1, canvas.height);
@@ -369,7 +375,7 @@ export function createRenderer(canvas) {
     gl.enableVertexAttribArray(positionLocation);
     gl.vertexAttribPointer(positionLocation, 3, gl.FLOAT, false, 0, 0);
     lastDrawCount = 0;
-    cubes.forEach((cube) => {
+    scene.cubes.forEach((cube) => {
       const elapsed = animate ? timeMs * 0.001 : 0;
       const rotation = [
         cube.rotation[0] + elapsed * cube.spin[0],
@@ -394,7 +400,11 @@ export function createRenderer(canvas) {
   return {
     applyEvent,
     reset,
-    render,
+    captureScene,
+    renderScene,
+    render(timeMs, animate) {
+      renderScene({ color: clearColor, cubes }, timeMs, animate);
+    },
     get drawCalls() {
       return lastDrawCount;
     },

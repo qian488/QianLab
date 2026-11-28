@@ -20,6 +20,7 @@ const routes = new Map([
   ["/web/playground/app.js", ["playground/app.js", "text/javascript"]],
   ["/web/playground/console.js", ["playground/console.js", "text/javascript"]],
   ["/web/playground/events.js", ["playground/events.js", "text/javascript"]],
+  ["/web/playground/trace.js", ["playground/trace.js", "text/javascript"]],
   ["/web/playground/scene.qian", ["playground/scene.qian", "text/plain"]],
   ["/web/playground/pixel-orbit.qian", ["playground/pixel-orbit.qian", "text/plain"]],
   ["/web/playground/lantern.qian", ["../examples/lantern.qian", "text/plain"]],
@@ -188,6 +189,7 @@ async function route(request, response) {
       }
       command = `frame ${buttons}`;
     }
+    if (searchParams.get("trace") === "1") command = `trace ${command}`;
     await runCommand(sessionPath[1], command, response);
     return;
   }

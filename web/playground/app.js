@@ -1,6 +1,7 @@
 import { createRenderer } from "../renderer/index.js";
 import { createConsoleControls, createConsoleDisplay } from "./console.js";
 import { parseEvents } from "./events.js";
+import { createFrameTrace } from "./trace.js";
 
 const ui = Object.fromEntries([
   "glCanvas", "sourceInput", "runButton", "pauseButton", "stepButton", "resetButton", "fileInput",
@@ -8,6 +9,8 @@ const ui = Object.fromEntries([
   "errorBanner", "webglError", "frameValue", "drawValue", "instructionValue", "stackValue", "callValue",
   "heapValue", "locationValue", "operationValue", "stackContents", "localsContents", "outputLog",
   "consoleCanvas", "consoleStage", "consoleControls", "frameButton", "downloadButton",
+  "traceContent", "traceInput", "traceCoverage", "traceEmpty", "traceRows", "traceSource", "tracePixelStatus",
+  "tracePixelView", "tracePixelMark", "traceFrameSelect", "traceReturnLive", "traceStageLabel", "traceView",
 ].map((id) => [id, document.getElementById(id)]));
 
 const examples = new Map([
@@ -30,6 +33,26 @@ let busy = false;
 let finished = false;
 let consoleMode = false;
 let sourceName = "cartridge.qian";
+let historicalScene;
+let highlightedPixel;
+
+const frameTrace = createFrameTrace(ui, {
+  readSource: () => ui.sourceInput.value,
+  canvasWidth: ui.consoleCanvas.width,
+  preview(entry) {
+    if (consoleMode) consoleDisplay.preview(entry?.pixels);
+    historicalScene = entry?.scene;
+    ui.traceStageLabel.hidden = !entry;
+    ui.traceStageLabel.textContent = entry
+      ? entry.pixels || entry.scene ? `回看 ${entry.label}` : `回看 ${entry.label} · 无画面快照`
+      : "";
+    draw();
+  },
+  markPixel(x, y) {
+    highlightedPixel = x === undefined ? undefined : [x, y];
+    positionPixelMark();
+  },
+});
 
 function showError(message = "") {
   ui.errorBanner.textContent = message;
@@ -49,17 +72,54 @@ function showStatus(status) {
 
 function draw() {
   if (consoleMode) {
+    positionPixelMark();
     ui.drawValue.textContent = String(consoleDisplay.drawCalls);
     return;
   }
-  renderer?.render();
+  if (historicalScene) renderer?.renderScene(historicalScene);
+  else renderer?.render();
   ui.drawValue.textContent = String(renderer?.drawCalls ?? 0);
 }
+
+function positionPixelMark() {
+  ui.tracePixelMark.hidden = !highlightedPixel || !consoleMode;
+  if (ui.tracePixelMark.hidden) return;
+  const [x, y] = highlightedPixel;
+  const { left, top, scale } = consoleGeometry();
+  const stage = ui.consoleStage.closest(".stage-card").getBoundingClientRect();
+  Object.assign(ui.tracePixelMark.style, {
+    left: `${left - stage.left + x * scale}px`,
+    top: `${top - stage.top + y * scale}px`,
+    width: `${scale}px`, height: `${scale}px`,
+  });
+}
+
+function consoleGeometry() {
+  const canvas = ui.consoleCanvas;
+  const rect = canvas.getBoundingClientRect();
+  const scale = Math.min(rect.width / canvas.width, rect.height / canvas.height);
+  return {
+    left: rect.left + (rect.width - canvas.width * scale) / 2,
+    top: rect.top + (rect.height - canvas.height * scale) / 2,
+    scale,
+  };
+}
+
+ui.consoleCanvas.addEventListener("click", (event) => {
+  if (playing || busy) return;
+  const { left, top, scale } = consoleGeometry();
+  const canvas = ui.consoleCanvas;
+  const x = Math.floor((event.clientX - left) / scale);
+  const y = Math.floor((event.clientY - top) / scale);
+  if (x >= 0 && x < canvas.width && y >= 0 && y < canvas.height && frameTrace.inspectPixel(x, y)) {
+    ui.traceSource.scrollIntoView({ block: "nearest" });
+  }
+});
 
 function showConsole(visible) {
   consoleMode = visible;
   ui.consoleStage.hidden = !visible;
-  ui.frameButton.hidden = !visible;
+  ui.frameButton.hidden = ui.sourceInput.dataset.mode === "events" && !visible;
   ui.glCanvas.hidden = visible;
   ui.webglError.hidden = visible || !ui.webglError.textContent;
 }
@@ -106,7 +166,12 @@ function logItem(event) {
 
 function applyEvents(events) {
   const logEvents = [];
+  let trace;
   for (const event of events) {
+    if (event.type === "vm.trace") {
+      if (!recording) trace = event;
+      continue;
+    }
     if (event.type === "vm.state") {
       state = event;
       if (event.console === true) activateConsole();
@@ -137,6 +202,12 @@ function applyEvents(events) {
     while (ui.eventLog.children.length > 30) ui.eventLog.lastElementChild.remove();
   }
   updateMetrics();
+  if (trace) {
+    const snapshot = consoleMode
+      ? { pixels: consoleDisplay.snapshot() }
+      : { scene: renderer?.captureScene() };
+    frameTrace.record(trace, snapshot, playing);
+  }
   draw();
 }
 
@@ -159,6 +230,7 @@ function resetScene() {
   frame = 0;
   renderer?.reset();
   consoleDisplay.reset();
+  frameTrace.reset(Boolean(recording));
   controls.reset();
   ui.outputLog.textContent = "";
   clearLog();
@@ -210,7 +282,12 @@ async function advance(command = "step") {
         applyEvents(initial.events);
       }
       if (session && !finished) {
-        const input = consoleMode && command === "frame" ? `?buttons=${controls.sample()}` : "";
+        const params = new URLSearchParams();
+        if (command === "frame") {
+          params.set("trace", "1");
+          if (consoleMode) params.set("buttons", controls.sample());
+        }
+        const input = params.size ? `?${params}` : "";
         const result = await requestEvents(`/api/session/${session}/${command}${input}`);
         if (activeGeneration !== generation) return;
         applyEvents(result.events);
@@ -228,6 +305,7 @@ async function advance(command = "step") {
     if (activeGeneration === generation) {
       busy = false;
       if (finished) playing = false;
+      if (!playing) frameTrace.refresh();
       showStatus(!ui.errorBanner.hidden ? "执行出错" : finished ? "执行完成" : playing ? "运行中" : "已暂停");
       if (playing) timer = setTimeout(() => void advance("frame"), consoleMode ? 100 : 140);
     }
@@ -275,11 +353,12 @@ ui.runButton.addEventListener("click", () => {
 ui.pauseButton.addEventListener("click", () => {
   playing = false;
   clearTimeout(timer);
+  frameTrace.refresh();
   showStatus(busy ? "正在暂停" : "已暂停");
 });
 ui.stepButton.addEventListener("click", () => void advance());
 ui.frameButton.addEventListener("click", () => {
-  ui.consoleCanvas.focus();
+  if (consoleMode) ui.consoleCanvas.focus();
   void advance("frame");
 });
 ui.resetButton.addEventListener("click", resetScene);
@@ -344,6 +423,7 @@ try {
   ui.webglError.textContent = error.message;
   ui.webglError.hidden = false;
 }
+new ResizeObserver(positionPixelMark).observe(ui.consoleCanvas);
 window.addEventListener("pagehide", resetScene);
 const example = new URLSearchParams(location.search).get("example");
 void loadExample(example === "lantern" ? "lantern.qian" : "scene.qian");

@@ -1,13 +1,27 @@
+use qian_frontend::{compile_with_debug, DebugInfo};
 use qian_vm::{
     escape_json, value_to_json, Builtin, Bytecode, Execution, Instruction, Value, Vm, VmError,
 };
 use std::collections::HashSet;
 use std::io::{self, BufRead, Write};
 
+mod trace;
+
 pub fn run(path: &str, json: bool) -> Result<(), (i32, String)> {
-    let bytecode = super::load_source(path)?;
-    session(&bytecode, json, io::stdin().lock(), io::stdout().lock())
-        .map_err(|error| (2, error.to_string()))
+    let (bytecode, debug) = if json {
+        let (bytecode, debug) = compile_with_debug(&super::read_source(path)?)
+            .map_err(|error| super::source_error(path, error))?;
+        (bytecode, Some(debug))
+    } else {
+        (super::load_source(path)?, None)
+    };
+    session(
+        &bytecode,
+        debug.as_ref(),
+        io::stdin().lock(),
+        io::stdout().lock(),
+    )
+    .map_err(|error| (2, error.to_string()))
 }
 
 pub fn run_events(bytecode: &Bytecode, mut writer: impl Write) -> Result<(), (i32, String)> {
@@ -26,10 +40,12 @@ pub fn run_events(bytecode: &Bytecode, mut writer: impl Write) -> Result<(), (i3
 
 fn session(
     bytecode: &Bytecode,
-    json: bool,
+    debug: Option<&DebugInfo>,
     reader: impl BufRead,
     mut writer: impl Write,
 ) -> io::Result<()> {
+    let json = debug.is_some();
+    let sources = debug.map(|debug| trace::SourceMap::new(bytecode, debug));
     let mut execution = Execution::start(bytecode).map_err(io::Error::other)?;
     let mut vm = Vm::default();
     let console = bytecode.functions.iter().any(|function| {
@@ -45,6 +61,8 @@ fn session(
     let mut breakpoints = HashSet::new();
     let mut status = "paused";
     let mut error = None;
+    let mut buttons = 0;
+    let mut frame_start = 0;
     if !json {
         writeln!(
             writer,
@@ -72,10 +90,19 @@ fn session(
         }
 
         let mut command_error = None;
+        let (command, mut trace) = match (command.strip_prefix("trace "), sources.as_ref()) {
+            (Some(command), Some(sources))
+                if matches!(command, "step" | "frame") || command.starts_with("frame ") =>
+            {
+                (command, Some(trace::Recorder::new(sources)))
+            }
+            _ => (command, None),
+        };
         let command = if let Some(mask) = command.strip_prefix("frame ") {
             match super::replay::parse_mask(mask) {
                 Some(mask) => {
-                    execution.set_buttons(mask);
+                    buttons = mask;
+                    execution.set_buttons(buttons);
                     "frame"
                 }
                 None => {
@@ -92,16 +119,27 @@ fn session(
             }
         } else {
             if command == "frame" {
-                execution.set_buttons(0);
+                buttons = 0;
+                execution.set_buttons(buttons);
             }
             command
         };
-        let instruction_limit = execution.snapshot().instructions.saturating_add(1_000_000);
+        let start = execution.snapshot().instructions;
+        let start_frame = execution.frame();
+        let from_frame_start = start == frame_start;
+        let instruction_limit = start.saturating_add(1_000_000);
         match command {
             "step" | "frame" | "continue" => loop {
-                let present = matches!(execution.snapshot().instruction,
+                let before = execution.snapshot();
+                let present = matches!(before.instruction,
                     Some(Instruction::Render(kind, _)) if kind == "present");
-                match step_and_write(&mut execution, &mut vm, &mut writer, json)? {
+                let pending = trace.as_mut().and_then(|trace| trace.capture(&before));
+                let result = step_and_write(&mut execution, &mut vm, &mut writer, json)?;
+                let state = execution.snapshot();
+                if let (Some(trace), Some(pending)) = (&mut trace, pending) {
+                    trace.record(pending, &state, &result);
+                }
+                match result {
                     Ok(Some(_)) => {
                         status = "finished";
                         break;
@@ -113,7 +151,9 @@ fn session(
                     }
                     Ok(None) => {}
                 }
-                let state = execution.snapshot();
+                if present {
+                    frame_start = state.instructions;
+                }
                 if command == "step"
                     || (command == "frame" && present)
                     || breakpoints.contains(&(state.function, state.pc))
@@ -143,6 +183,16 @@ fn session(
                 },
                 None => command_error = Some("unknown debugger command"),
             },
+        }
+        if let Some(trace) = trace {
+            let frame = execution.frame();
+            trace.write(
+                &mut writer,
+                frame,
+                buttons,
+                frame > start_frame,
+                from_frame_start,
+            )?;
         }
         write_state(
             &mut writer,
