@@ -38,6 +38,7 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends qemu-system-x86
+      - run: qemu-system-x86_64 --version
       - run: cargo fmt --manifest-path os/Cargo.toml -- --check
       - shell: pwsh
         run: ./os/build.ps1 -Action Check

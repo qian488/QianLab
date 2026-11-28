@@ -14,6 +14,7 @@ entry_point!(kernel_main);
 /// interactive and smoke-test commands in `os/build.ps1`.
 struct SerialPort {
     data: Port<u8>,
+    line_status: Port<u8>,
 }
 
 impl SerialPort {
@@ -39,6 +40,7 @@ impl SerialPort {
 
         Self {
             data: Port::new(0x3f8),
+            line_status: Port::new(0x3fd),
         }
     }
 }
@@ -46,8 +48,11 @@ impl SerialPort {
 impl Write for SerialPort {
     fn write_str(&mut self, text: &str) -> fmt::Result {
         for byte in text.bytes() {
-            // The UART is configured for a single producer and this kernel has
-            // no interrupts yet, so a direct transmit is sufficient for M5.
+            // Wait until the transmit holding register can accept a byte. The
+            // check keeps the serial output deterministic on slower hosts.
+            while unsafe { self.line_status.read() } & 0x20 == 0 {
+                core::hint::spin_loop();
+            }
             unsafe { self.data.write(byte) };
         }
         Ok(())
