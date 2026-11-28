@@ -13,6 +13,8 @@ const USER_STACK: u64 = 0x4000_3000;
 const USER_DATA: u64 = 0x4000_4000;
 const PAGE: usize = 4096;
 const TSS_SIZE: usize = 104;
+const SAVED_RDI: usize = 9;
+const SAVED_RAX: usize = 14;
 
 #[repr(C, packed)]
 struct GdtPointer {
@@ -29,7 +31,7 @@ static mut ENTRY_STACK: KernelStack = KernelStack([0; 16 * 1024]);
 static ACTIVE_RUN: AtomicPtr<RunState> = AtomicPtr::new(null_mut());
 
 extern "C" {
-    fn qian_enter_task(context: *const Context, user_root: u64, kernel_root: u64) -> u64;
+    fn qian_enter_task(context: *const Context, user_root: u64, kernel_root: u64);
     fn qian_user_interrupt();
     static qian_user_program_start: u8;
     static qian_user_program_end: u8;
@@ -107,6 +109,7 @@ impl Context {
 
 pub(crate) enum Slice {
     Preempted { tick: u64, rip: u64, syscalls: u64 },
+    Blocked { tick: u64, syscalls: u64 },
     Finished(Outcome),
 }
 
@@ -136,17 +139,28 @@ impl Task {
         self.root.physical_address()
     }
 
-    pub fn slice(&mut self, memory: &Memory, quantum: u8) -> Result<Slice, &'static str> {
+    pub fn slice(
+        &mut self,
+        memory: &Memory,
+        quantum: u8,
+        older_key_waiter: bool,
+    ) -> Result<Slice, &'static str> {
         let mut state = RunState {
             output: self.output,
             syscalls: self.syscalls,
             ticks_left: quantum,
+            scheduled: true,
+            older_key_waiter,
             ..RunState::default()
         };
         let result = execute(memory, &self.root, &mut self.context, &mut state);
         self.output = state.output;
         self.syscalls = state.syscalls;
         result
+    }
+
+    pub fn deliver_key(&mut self, code: u8) {
+        self.context.registers[SAVED_RAX] = u64::from(code);
     }
 
     pub fn release(self, memory: &mut Memory) {
@@ -157,11 +171,18 @@ impl Task {
 #[derive(Default)]
 struct RunState {
     output: Option<i64>,
-    fault: Option<Outcome>,
+    stop: Option<Stop>,
     context: *mut Context,
     ticks_left: u8,
-    preempted: Option<u64>,
     syscalls: u64,
+    scheduled: bool,
+    older_key_waiter: bool,
+}
+
+enum Stop {
+    Preempted(u64),
+    Blocked(u64),
+    Finished(Outcome),
 }
 
 pub fn init() {
@@ -219,6 +240,7 @@ fn run(memory: &Memory, root: &UserRoot) -> Result<Outcome, &'static str> {
     match execute(memory, root, &mut context, &mut state)? {
         Slice::Finished(outcome) => Ok(outcome),
         Slice::Preempted { .. } => Err("a synchronous user program was preempted"),
+        Slice::Blocked { .. } => Err("a synchronous user program was blocked"),
     }
 }
 
@@ -238,24 +260,27 @@ fn execute(
             Ordering::Acquire,
         )
         .map_err(|_| "a ring 3 program is already running")?;
-    let status = unsafe { qian_enter_task(context, root.physical_address(), memory.root()) };
+    unsafe { qian_enter_task(context, root.physical_address(), memory.root()) };
     ACTIVE_RUN.store(null_mut(), Ordering::Release);
     if crate::memory::read_cr3() != memory.root() {
         return Err("return from ring 3 did not restore kernel CR3");
     }
-    if let Some(tick) = state.preempted {
-        return Ok(Slice::Preempted {
+    match state
+        .stop
+        .take()
+        .ok_or("user context resumed the kernel without an outcome")?
+    {
+        Stop::Preempted(tick) => Ok(Slice::Preempted {
             tick,
             rip: unsafe { (*context).rip },
             syscalls: state.syscalls,
-        });
+        }),
+        Stop::Blocked(tick) => Ok(Slice::Blocked {
+            tick,
+            syscalls: state.syscalls,
+        }),
+        Stop::Finished(outcome) => Ok(Slice::Finished(outcome)),
     }
-    Ok(Slice::Finished(state.fault.take().unwrap_or(
-        Outcome::Exit {
-            status,
-            output: state.output,
-        },
-    )))
 }
 
 pub(crate) fn built_in_body(
@@ -356,12 +381,12 @@ pub(crate) fn record_fault(vector: u64, error: u64, rip: u64, cr2: Option<u64>) 
     }
     // The boot CPU owns the context, and its interrupt gate masks external interrupts.
     unsafe {
-        (*state).fault = Some(Outcome::Fault {
+        (*state).stop = Some(Stop::Finished(Outcome::Fault {
             vector,
             error,
             rip,
             cr2,
-        })
+        }))
     };
     true
 }
@@ -380,28 +405,58 @@ pub(crate) unsafe fn on_user_tick(tick: u64, frame: *const Context) -> bool {
     // The interrupt gate excludes another interrupt on this CPU. Copy the
     // entire initialized frame off the shared TSS stack before rescheduling.
     copy_nonoverlapping(frame, state.context, 1);
-    state.preempted = Some(tick);
+    state.stop = Some(Stop::Preempted(tick));
     true
 }
 
 #[no_mangle]
-extern "C" fn qian_user_dispatch(number: u64, argument: u64, cs: u64) -> i64 {
-    let state = ACTIVE_RUN.load(Ordering::Acquire);
-    if cs & 3 != 3 || state.is_null() {
-        return -1;
-    }
-    unsafe { (*state).syscalls += 1 };
-    match number {
+extern "C" fn qian_user_dispatch(frame: *mut Context) -> bool {
+    // The interrupt gate provides a complete frame and masks external interrupts on the boot CPU.
+    let frame = unsafe { &mut *frame };
+    let state = unsafe { ACTIVE_RUN.load(Ordering::Acquire).as_mut() };
+    let Some(state) = state.filter(|_| frame.cs & 3 == 3) else {
+        frame.registers[SAVED_RAX] = -1_i64 as u64;
+        return false;
+    };
+    state.syscalls += 1;
+    let number = frame.registers[SAVED_RAX];
+    let argument = frame.registers[SAVED_RDI];
+    let result: i64 = match number {
         0 if argument <= u8::MAX.into() => {
             writeln!(Serial, "user: write_byte={argument:#04x}").ok();
             0
         }
         0 => -22,
-        1 => -4096,
+        1 => {
+            state.stop = Some(Stop::Finished(Outcome::Exit {
+                status: argument,
+                output: state.output,
+            }));
+            return true;
+        }
         2 => {
-            unsafe { (*state).output = Some(argument as i64) };
+            state.output = Some(argument as i64);
             0
         }
+        3 => {
+            let queued = if state.older_key_waiter {
+                None
+            } else {
+                interrupts::key()
+            };
+            if let Some(code) = queued {
+                i64::from(code)
+            } else if state.scheduled {
+                // The CPU saved the instruction after INT 0x80. Delivery fills its RAX.
+                unsafe { copy_nonoverlapping(frame, state.context, 1) };
+                state.stop = Some(Stop::Blocked(interrupts::ticks()));
+                return true;
+            } else {
+                -11
+            }
+        }
         _ => -38,
-    }
+    };
+    frame.registers[SAVED_RAX] = result as u64;
+    false
 }

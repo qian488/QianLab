@@ -90,6 +90,8 @@ jobs:
       - run: python os/build.py native-test --release --linux
       - run: python os/build.py scheduler-test
       - run: python os/build.py scheduler-test --release
+      - run: python os/build.py keyboard-test
+      - run: python os/build.py keyboard-test --release
       - run: python os/build.py smoke --count 5
       - run: python os/build.py smoke --count 5 --release
       - run: cargo build -p qian-cli --locked
@@ -106,11 +108,13 @@ jobs:
             os/target/memory.img
             os/target/native.img
             os/target/scheduler.img
+            os/target/keyboard-*.img
             os/target/console.img
             os/target/smoke/
             os/target/memory/
             os/target/native/
             os/target/scheduler/
+            os/target/keyboard/
             os/target/replay/
             target/lantern.qbc
           if-no-files-found: ignore

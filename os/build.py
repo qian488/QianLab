@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 
+import keyboard_test
 import scheduler_test
 
 
@@ -68,7 +69,7 @@ def check(require_qemu):
 
 
 def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, native_programs=None,
-          scheduler_lab=False):
+          scheduler_lab=False, keyboard_case=None):
     profile = "release" if release else "debug"
     image = CONSOLE_IMAGE if cartridge else IMAGE
     if replay:
@@ -79,12 +80,15 @@ def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, nativ
         image = NATIVE_IMAGE
     if scheduler_lab:
         image = SCHEDULER_IMAGE
+    if keyboard_case is not None:
+        image = TARGET_DIR / f"keyboard-{keyboard_case}.img"
     environment = os.environ.copy()
     environment.pop("QIAN_OS_CARTRIDGE", None)
     environment.pop("QIAN_OS_REPLAY", None)
     environment.pop("QIAN_OS_MEMORY", None)
     environment.pop("QIAN_OS_NATIVE_PROGRAMS", None)
     environment.pop("QIAN_OS_SCHEDULER", None)
+    environment.pop("QIAN_OS_KEYBOARD_CASE", None)
     if cartridge:
         environment["QIAN_OS_CARTRIDGE"] = str(cartridge)
     if replay:
@@ -95,6 +99,8 @@ def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, nativ
         environment["QIAN_OS_NATIVE_PROGRAMS"] = str(native_programs)
     if scheduler_lab:
         environment["QIAN_OS_SCHEDULER"] = "1"
+    if keyboard_case is not None:
+        environment["QIAN_OS_KEYBOARD_CASE"] = keyboard_case
     # Cargo passes trailing rustc arguments only to the kernel binary. The host
     # compiler and build scripts keep their normal linker configuration.
     command = ["cargo", "rustc", "--locked", "--target", TARGET, "--target-dir", str(TARGET_DIR)]
@@ -529,7 +535,7 @@ def replay_masks(value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["check", "build", "run", "smoke", "replay", "memory-test",
-                                           "native-test", "scheduler-test", "clean"],
+                                           "native-test", "scheduler-test", "keyboard-test", "clean"],
                         nargs="?", default="check")
     parser.add_argument("--release", action="store_true")
     parser.add_argument("--count", type=int, choices=range(1, 21), default=5, metavar="1..20")
@@ -561,7 +567,8 @@ def main():
                     raise RuntimeError(f"Refusing to clean target directory outside {HERE}")
                 shutil.rmtree(TARGET_DIR)
             return 0
-        objcopy = check(args.action in ("run", "smoke", "replay", "memory-test", "native-test", "scheduler-test"))
+        objcopy = check(args.action in ("run", "smoke", "replay", "memory-test", "native-test",
+                                      "scheduler-test", "keyboard-test"))
         if args.action == "check":
             print(f"Build tools ready for {TARGET}")
             return 0
@@ -570,6 +577,13 @@ def main():
             if source is not None and (source.suffix != ".qian" or not source.is_file()):
                 raise RuntimeError("Native source must be a .qian file")
             native_test(objcopy, args.release, source, args.linux)
+            return 0
+        if args.action == "keyboard-test":
+            def image_for_case(case):
+                return build(args.release, objcopy, keyboard_case=case)
+
+            keyboard_test.verify(image_for_case, args.release, TARGET_DIR, qemu_monitor, wait_for,
+                                 qmp_command=qmp_command)
             return 0
         if args.cartridge:
             args.cartridge = args.cartridge.resolve(strict=True)

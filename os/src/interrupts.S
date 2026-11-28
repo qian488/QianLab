@@ -16,6 +16,10 @@
     .set vector, vector + 1
 .endr
 
+.global qian_user_interrupt
+qian_user_interrupt:
+    push 0                      # INT 0x80 has no hardware error code.
+    push 0x80
 .Linterrupt_common:
     cld
     push rax
@@ -44,6 +48,8 @@
     fxsave64 [rsp]
 
     mov rdi, [rsp + 632]        # Context.vector
+    cmp edi, 0x80
+    je .Ldispatch_syscall
     mov rsi, [rsp + 640]        # Context.error
     mov rdx, [rsp + 648]        # Context.rip
     mov rcx, [rsp + 656]        # Context.cs
@@ -54,9 +60,13 @@
 .Laddress_saved:
     mov r9, rsp                 # &Context
     call qian_interrupt_dispatch
+    jmp .Lfinish_dispatch
+.Ldispatch_syscall:
+    mov rdi, rsp                # &mut Context
+    call qian_user_dispatch
+.Lfinish_dispatch:
     test al, al
     jz qian_restore_context
-    xor eax, eax
     jmp qian_resume_kernel
 
 .global qian_restore_context

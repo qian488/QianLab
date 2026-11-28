@@ -13,6 +13,13 @@ fn main() {
     if env::var_os("QIAN_OS_SCHEDULER").is_some() {
         println!("cargo:rustc-cfg=scheduler_lab");
     }
+    println!("cargo:rerun-if-env-changed=QIAN_OS_KEYBOARD_CASE");
+    let keyboard_case = env::var("QIAN_OS_KEYBOARD_CASE").unwrap_or_default();
+    assert!(matches!(
+        keyboard_case.as_str(),
+        "" | "fast" | "block" | "fifo"
+    ));
+    println!("cargo:rustc-env=QIAN_OS_KEYBOARD_CASE={keyboard_case}");
     for path in ["demo.qian", "kernel.ld"] {
         println!("cargo:rerun-if-changed={path}");
     }

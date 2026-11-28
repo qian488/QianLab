@@ -101,3 +101,14 @@ python os/build.py scheduler-test --release
 实验镜像 `os/target/scheduler.img` 在单个 vCPU 上轮转运行两个 ring 3 任务。PIT 频率为 100 Hz，每两个用户态时钟中断结束一个时间片。内核保存通用寄存器、x87/SSE 状态和硬件返回帧，切换 `CR3` 后用 `iretq` 恢复相应任务。QEMU 使用固定指令计时来稳定复现切换顺序。
 
 第一组用例要求 A 在计算循环中被抢占，B 在 A 结束前输出。两个任务恢复后检查自己的通用寄存器、XMM 寄存器、用户栈和同一虚拟地址上的不同私有数据。第二组用例让一个任务触发缺页，另一个从保存的上下文继续执行。每组结束时核对可用物理页数。串口日志位于 `os/target/scheduler/debug/` 和 `os/target/scheduler/release/`。
+
+## 阻塞式键盘读取
+
+```sh
+python os/build.py keyboard-test
+python os/build.py keyboard-test --release
+```
+
+用户程序用 `int 0x80` 发出 `read_key()`，调用编号 `3` 放在 `RAX` 中。收到的 PS/2 Set 1 按下扫描码通过 `RAX` 返回。队列为空时，受调度的任务保存系统调用后的完整上下文并等待。IRQ1 将按键放入队列，调度器按等待顺序为每个扫描码唤醒一个任务。同步原生运行模式在队列为空时返回 `-11`（`EAGAIN`）。
+
+测试由 QMP 发送真实按键，验证已有按键直接返回、空队列阻塞后唤醒，以及两个等待者分别收到 `a` 的 `0x1e` 和 `b` 的 `0x30`。阻塞用例在读者休眠期间运行一个计算任务。恢复后的读者检查通用寄存器、XMM、栈和私有页，测试结束时核对可用物理页数。串口日志位于 `os/target/keyboard/debug/` 和 `os/target/keyboard/release/`。

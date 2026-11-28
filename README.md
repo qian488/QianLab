@@ -72,6 +72,7 @@ python os/build.py run --cartridge
 python os/build.py memory-test --release
 python os/build.py native-test --release
 python os/build.py scheduler-test --release
+python os/build.py keyboard-test --release
 cargo run -p qian-cli -- native crates/qian-cli/tests/fixtures/native-sum.qian -o target/sum.asm
 cargo run -p qian-raster -- scene web/playground/pixel-orbit.qian 16 target/orbit.ppm
 ```
@@ -81,4 +82,6 @@ cargo run -p qian-raster -- scene web/playground/pixel-orbit.qian 16 target/orbi
 `native-test` 会让同一份 Qian 脚本在 VM 和裸机内核的 ring 3 中运行，并核对输出及退出状态。在 Linux x86-64 上加 `--linux` 可同时核对原生 ELF。测试还验证用户态缺页和非法指令之后，内核能回收页并运行下一段程序。 [裸机原生实验](os/README.md#裸机原生程序)
 
 `scheduler-test` 用 PIT 抢占两个独立的用户任务，验证任务切换时的寄存器、栈和私有页，以及其中一个任务缺页后的继续执行。 [单核抢占调度](os/README.md#单核抢占调度)
+
+`keyboard-test` 验证用户任务可在读取键盘时阻塞，并由 PS/2 按键中断唤醒。 [阻塞式键盘读取](os/README.md#阻塞式键盘读取)
 

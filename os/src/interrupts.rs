@@ -161,6 +161,22 @@ pub fn key() -> Option<u8> {
     Some(code)
 }
 
+pub(crate) fn key_pending() -> bool {
+    KEY_TAIL.load(Ordering::Relaxed) != KEY_HEAD.load(Ordering::Acquire)
+}
+
+pub(crate) fn idle_until_key() {
+    // Called by the boot CPU's scheduler with interrupts normally enabled.
+    // Keep the empty check and the interruptible halt together. STI's interrupt
+    // shadow lets HLT execute before a pending keyboard IRQ is delivered.
+    unsafe { asm!("cli", options(nostack)) };
+    if key_pending() {
+        enable();
+    } else {
+        unsafe { asm!("sti", "hlt", options(nostack)) };
+    }
+}
+
 fn enqueue_key(code: u8) {
     let head = KEY_HEAD.load(Ordering::Relaxed);
     let next = (head + 1) % KEY_QUEUE_SIZE;

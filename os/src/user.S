@@ -32,45 +32,6 @@ qian_enter_task:
     mov cr3, rax
     jmp qian_restore_context
 
-.global qian_user_interrupt
-qian_user_interrupt:
-    cld
-    push rdi
-    push rsi
-    push rdx
-    push rcx
-    push r8
-    push r9
-    push r10
-    push r11
-    push rbx
-    mov rbx, rsp
-    and rsp, -16
-    sub rsp, 512
-    fxsave64 [rsp]
-    mov rsi, rdi
-    mov rdi, rax
-    mov rdx, [rbx + 80]         # Saved user CS after the saved RIP
-    call qian_user_dispatch
-    cmp rax, -4096              # Internal exit marker
-    je .Luser_exit
-    fxrstor64 [rsp]
-    mov rsp, rbx
-    pop rbx
-    pop r11
-    pop r10
-    pop r9
-    pop r8
-    pop rcx
-    pop rdx
-    pop rsi
-    pop rdi
-    iretq
-
-.Luser_exit:
-    mov rax, [rbx + 64]         # Original exit status in user RDI
-    jmp qian_resume_kernel
-
 .global qian_resume_kernel
 qian_resume_kernel:
     mov rsp, [rip + .Lreturn_stack]

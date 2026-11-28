@@ -15,6 +15,7 @@ mod screen;
 mod user;
 
 const NATIVE_PROGRAMS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/native-programs.bin"));
+const KEYBOARD_CASE: &str = env!("QIAN_OS_KEYBOARD_CASE");
 
 global_asm!(
     ".section .text.entry,\"ax\",@progbits",
@@ -64,13 +65,21 @@ extern "C" fn kernel_main() -> ! {
     allocator::init();
     interrupts::init();
     let mut memory = lab_result(memory::init());
-    if cfg!(memory_lab) || cfg!(scheduler_lab) || !NATIVE_PROGRAMS.is_empty() {
+    if cfg!(memory_lab)
+        || cfg!(scheduler_lab)
+        || !KEYBOARD_CASE.is_empty()
+        || !NATIVE_PROGRAMS.is_empty()
+    {
         user::init();
     }
     interrupts::enable();
 
     if cfg!(scheduler_lab) {
         lab_result(scheduler::verify(&mut memory));
+        halt();
+    }
+    if !KEYBOARD_CASE.is_empty() {
+        lab_result(scheduler::verify_keyboard(&mut memory, KEYBOARD_CASE));
         halt();
     }
 
