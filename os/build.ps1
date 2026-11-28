@@ -85,13 +85,13 @@ function Build-Image {
     Invoke-Cargo $cargoArguments
 
     $profileDir = Join-Path $TargetDir (Join-Path $Target $Profile)
-    $builtImage = Get-ChildItem -Path $profileDir -Filter "bootimage-*.bin" -File | Select-Object -First 1
-    if ($null -eq $builtImage) {
+    $builtImage = Join-Path $profileDir "bootimage-qian-kernel-lab.bin"
+    if (-not (Test-Path -LiteralPath $builtImage -PathType Leaf)) {
         throw "cargo bootimage completed but no boot image was found under '$profileDir'."
     }
 
     New-Item -ItemType Directory -Force -Path $TargetDir | Out-Null
-    Copy-Item -LiteralPath $builtImage.FullName -Destination $ImagePath -Force
+    Copy-Item -LiteralPath $builtImage -Destination $ImagePath -Force
     Write-Host "Boot image: $ImagePath"
     return $ImagePath
 }
@@ -144,8 +144,8 @@ switch ($Action) {
             Write-Host "QEMU cold start $run/$Count..."
             Invoke-Qemu -Image $image -SerialPath $serial
             $output = if (Test-Path $serial) { Get-Content -Raw -LiteralPath $serial } else { "" }
-            if ($output -notmatch "Hello OS") {
-                throw "QEMU cold start $run did not print 'Hello OS'. Serial log: $serial"
+            if ($output -notmatch "Hello OS" -or $output -notmatch "qian-kernel-lab: booted") {
+                throw "QEMU cold start $run did not print the expected boot lines. Serial log: $serial"
             }
         }
         Write-Host "QEMU smoke test passed: $Count cold starts printed Hello OS."
