@@ -141,7 +141,7 @@ def image_pixels(file):
 
 def smoke_once(run, release):
     folder = TARGET_DIR / "smoke" / ("release" if release else "debug")
-    folder.mkdir(exist_ok=True)
+    folder.mkdir(parents=True, exist_ok=True)
     serial = folder / f"run-{run}.log"
     errors = folder / f"run-{run}.stderr.log"
     before = folder / f"run-{run}-before.ppm"
@@ -233,6 +233,9 @@ def main():
                 smoke_once(run, args.release)
     except (OSError, RuntimeError, ValueError, subprocess.CalledProcessError) as error:
         print(error, file=sys.stderr)
+        if os.environ.get("GITHUB_ACTIONS") == "true":
+            message = str(error).replace("%", "%25").replace("\r", "%0D").replace("\n", "%0A")
+            print(f"::error title=QEMU lab {args.action} failed::{message}")
         return 2 if args.action == "check" else 1
     return 0
 
