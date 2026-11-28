@@ -3,6 +3,7 @@ use core::fmt::Write;
 use core::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, null_mut};
 use core::sync::atomic::{AtomicPtr, Ordering};
 
+use crate::elf::{Elf, STACK_SIZE, STACK_TOP};
 use crate::memory::{Memory, UserRoot};
 use crate::{interrupts, Serial};
 
@@ -89,7 +90,7 @@ const _: () = {
 };
 
 impl Context {
-    fn initial() -> Self {
+    fn initial(entry: u64, stack: u64) -> Self {
         let mut fx = [0; 512];
         fx[..2].copy_from_slice(&0x037fu16.to_le_bytes());
         fx[24..28].copy_from_slice(&0x1f80u32.to_le_bytes());
@@ -98,10 +99,10 @@ impl Context {
             registers: [0; 15],
             vector: 0,
             error: 0,
-            rip: USER_CODE,
+            rip: entry,
             cs: 0x23,
             rflags: 0x202,
-            rsp: USER_STACK + PAGE as u64,
+            rsp: stack,
             ss: 0x1b,
         }
     }
@@ -122,14 +123,60 @@ pub(crate) struct Task {
 
 impl Task {
     pub fn new(memory: &mut Memory, body: &[u8], data: u8) -> Result<Self, &'static str> {
+        Self::load(
+            memory,
+            USER_CODE,
+            USER_STACK + PAGE as u64,
+            |memory, root| program(memory, root, body, data),
+        )
+    }
+
+    pub(crate) fn from_elf(memory: &mut Memory, bytes: &[u8]) -> Result<Self, &'static str> {
+        let elf = Elf::parse(bytes)?;
+        Self::load(memory, elf.entry(), STACK_TOP, |memory, root| {
+            for segment in elf.segments() {
+                let end = segment.address + segment.memory_size;
+                let file_end = segment.address + segment.bytes.len() as u64;
+                let mut page = segment.address & !(PAGE as u64 - 1);
+                while page < end {
+                    let pointer =
+                        memory.map_user_page(root, page, segment.writable, segment.executable)?;
+                    let start = page.max(segment.address);
+                    let copy_end = (page + PAGE as u64).min(file_end);
+                    if start < copy_end {
+                        let first = (start - segment.address) as usize;
+                        let last = (copy_end - segment.address) as usize;
+                        let bytes = &segment.bytes[first..last];
+                        unsafe {
+                            copy_nonoverlapping(
+                                bytes.as_ptr(),
+                                pointer.add((start - page) as usize),
+                                bytes.len(),
+                            );
+                        }
+                    }
+                    page += PAGE as u64;
+                }
+            }
+            memory.map_user_page(root, STACK_TOP - STACK_SIZE, true, false)?;
+            Ok(())
+        })
+    }
+
+    fn load(
+        memory: &mut Memory,
+        entry: u64,
+        stack: u64,
+        map: impl FnOnce(&mut Memory, &UserRoot) -> Result<(), &'static str>,
+    ) -> Result<Self, &'static str> {
         let root = memory.create_user_root()?;
-        if let Err(error) = program(memory, &root, body, data) {
+        if let Err(error) = map(memory, &root) {
             memory.release_user_root(root);
             return Err(error);
         }
         Ok(Self {
             root,
-            context: Context::initial(),
+            context: Context::initial(entry, stack),
             output: None,
             syscalls: 0,
         })
@@ -235,7 +282,7 @@ fn program(
 }
 
 fn run(memory: &Memory, root: &UserRoot) -> Result<Outcome, &'static str> {
-    let mut context = Context::initial();
+    let mut context = Context::initial(USER_CODE, USER_STACK + PAGE as u64);
     let mut state = RunState::default();
     match execute(memory, root, &mut context, &mut state)? {
         Slice::Finished(outcome) => Ok(outcome),

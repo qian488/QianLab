@@ -8,6 +8,8 @@ use core::panic::PanicInfo;
 mod allocator;
 mod console;
 mod demo;
+mod elf;
+mod elf_lab;
 mod interrupts;
 mod memory;
 mod scheduler;
@@ -16,6 +18,7 @@ mod user;
 
 const NATIVE_PROGRAMS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/native-programs.bin"));
 const KEYBOARD_CASE: &str = env!("QIAN_OS_KEYBOARD_CASE");
+const ELF_PROGRAMS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/elf-programs.bin"));
 
 global_asm!(
     ".section .text.entry,\"ax\",@progbits",
@@ -69,6 +72,7 @@ extern "C" fn kernel_main() -> ! {
         || cfg!(scheduler_lab)
         || !KEYBOARD_CASE.is_empty()
         || !NATIVE_PROGRAMS.is_empty()
+        || !ELF_PROGRAMS.is_empty()
     {
         user::init();
     }
@@ -80,6 +84,14 @@ extern "C" fn kernel_main() -> ! {
     }
     if !KEYBOARD_CASE.is_empty() {
         lab_result(scheduler::verify_keyboard(&mut memory, KEYBOARD_CASE));
+        halt();
+    }
+    if !ELF_PROGRAMS.is_empty() {
+        lab_result(elf_lab::run(
+            &mut memory,
+            ELF_PROGRAMS,
+            cfg!(elf_failure_test),
+        ));
         halt();
     }
 

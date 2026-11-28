@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 
+import elf_test
 import keyboard_test
 import scheduler_test
 
@@ -28,6 +29,7 @@ REPLAY_IMAGE = TARGET_DIR / "replay.img"
 MEMORY_IMAGE = TARGET_DIR / "memory.img"
 NATIVE_IMAGE = TARGET_DIR / "native.img"
 SCHEDULER_IMAGE = TARGET_DIR / "scheduler.img"
+ELF_IMAGE = TARGET_DIR / "elf.img"
 DEFAULT_CARTRIDGE = HERE.parent / "examples" / "lantern.qian"
 BOOT_LINES = (
     "Hello OS",
@@ -69,7 +71,7 @@ def check(require_qemu):
 
 
 def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, native_programs=None,
-          scheduler_lab=False, keyboard_case=None):
+          scheduler_lab=False, keyboard_case=None, elf_programs=None, elf_failure_test=False):
     profile = "release" if release else "debug"
     image = CONSOLE_IMAGE if cartridge else IMAGE
     if replay:
@@ -82,6 +84,8 @@ def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, nativ
         image = SCHEDULER_IMAGE
     if keyboard_case is not None:
         image = TARGET_DIR / f"keyboard-{keyboard_case}.img"
+    if elf_programs is not None:
+        image = ELF_IMAGE
     environment = os.environ.copy()
     environment.pop("QIAN_OS_CARTRIDGE", None)
     environment.pop("QIAN_OS_REPLAY", None)
@@ -89,6 +93,8 @@ def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, nativ
     environment.pop("QIAN_OS_NATIVE_PROGRAMS", None)
     environment.pop("QIAN_OS_SCHEDULER", None)
     environment.pop("QIAN_OS_KEYBOARD_CASE", None)
+    environment.pop("QIAN_OS_ELF_PROGRAMS", None)
+    environment.pop("QIAN_OS_ELF_FAILURE_TEST", None)
     if cartridge:
         environment["QIAN_OS_CARTRIDGE"] = str(cartridge)
     if replay:
@@ -101,6 +107,10 @@ def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, nativ
         environment["QIAN_OS_SCHEDULER"] = "1"
     if keyboard_case is not None:
         environment["QIAN_OS_KEYBOARD_CASE"] = keyboard_case
+    if elf_programs is not None:
+        environment["QIAN_OS_ELF_PROGRAMS"] = str(elf_programs)
+    if elf_failure_test:
+        environment["QIAN_OS_ELF_FAILURE_TEST"] = "1"
     # Cargo passes trailing rustc arguments only to the kernel binary. The host
     # compiler and build scripts keep their normal linker configuration.
     command = ["cargo", "rustc", "--locked", "--target", TARGET, "--target-dir", str(TARGET_DIR)]
@@ -535,7 +545,7 @@ def replay_masks(value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["check", "build", "run", "smoke", "replay", "memory-test",
-                                           "native-test", "scheduler-test", "keyboard-test", "clean"],
+                                           "native-test", "scheduler-test", "keyboard-test", "elf-test", "clean"],
                         nargs="?", default="check")
     parser.add_argument("--release", action="store_true")
     parser.add_argument("--count", type=int, choices=range(1, 21), default=5, metavar="1..20")
@@ -547,6 +557,8 @@ def main():
                         help="run an integer script instead of the default native-test cases")
     parser.add_argument("--linux", action="store_true",
                         help="also compare native-test with a Linux x86-64 ELF linked by cc")
+    parser.add_argument("--elf", type=Path, metavar="FILE.elf",
+                        help="boot a statically linked QianOS ELF64 user program with run")
     args = parser.parse_args()
     if args.action == "replay" and args.buttons is None:
         parser.error("replay requires --buttons MASK,MASK,...")
@@ -558,6 +570,8 @@ def main():
         parser.error("--cartridge requires build, run, smoke, or replay")
     if args.action != "native-test" and (args.source is not None or args.linux):
         parser.error("--source and --linux require native-test")
+    if args.elf is not None and (args.action != "run" or args.cartridge is not None):
+        parser.error("--elf requires run and cannot be used with --cartridge")
     if args.linux and (sys.platform != "linux" or platform.machine() != "x86_64"):
         parser.error("--linux requires a Linux x86-64 host")
     try:
@@ -568,7 +582,7 @@ def main():
                 shutil.rmtree(TARGET_DIR)
             return 0
         objcopy = check(args.action in ("run", "smoke", "replay", "memory-test", "native-test",
-                                      "scheduler-test", "keyboard-test"))
+                                      "scheduler-test", "keyboard-test", "elf-test"))
         if args.action == "check":
             print(f"Build tools ready for {TARGET}")
             return 0
@@ -585,6 +599,26 @@ def main():
             keyboard_test.verify(image_for_case, args.release, TARGET_DIR, qemu_monitor, wait_for,
                                  qmp_command=qmp_command)
             return 0
+        if args.action == "elf-test":
+            def image_for_cases(bundle):
+                return build(args.release, objcopy, elf_programs=bundle, elf_failure_test=True)
+
+            linker = objcopy.with_name("rust-lld.exe" if os.name == "nt" else "rust-lld")
+            if not linker.is_file():
+                raise RuntimeError(f"Rust ELF linker not found: {linker}")
+            elf_test.verify(image_for_cases, args.release, TARGET_DIR, qemu_monitor, wait_for,
+                            linker=linker)
+            return 0
+        if args.elf is not None:
+            with args.elf.open("rb") as source:
+                program = source.read(256 * 1024 + 1)
+            if len(program) > 256 * 1024:
+                raise RuntimeError("ELF file exceeds the size limit")
+            with tempfile.TemporaryDirectory(prefix="qian-elf-") as scratch:
+                bundle = Path(scratch) / "elf-programs.bin"
+                bundle.write_bytes(len(program).to_bytes(4, "little") + program)
+                image = build(args.release, objcopy, elf_programs=bundle)
+            return subprocess.call(qemu_args(image) + ["-serial", "stdio", "-monitor", "none"])
         if args.cartridge:
             args.cartridge = args.cartridge.resolve(strict=True)
             if args.cartridge.suffix not in (".qbc", ".qian") or not args.cartridge.is_file():

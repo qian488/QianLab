@@ -73,6 +73,7 @@ python os/build.py memory-test --release
 python os/build.py native-test --release
 python os/build.py scheduler-test --release
 python os/build.py keyboard-test --release
+python os/build.py elf-test --release
 cargo run -p qian-cli -- native crates/qian-cli/tests/fixtures/native-sum.qian -o target/sum.asm
 cargo run -p qian-raster -- scene web/playground/pixel-orbit.qian 16 target/orbit.ppm
 ```
@@ -84,4 +85,6 @@ cargo run -p qian-raster -- scene web/playground/pixel-orbit.qian 16 target/orbi
 `scheduler-test` 用 PIT 抢占两个独立的用户任务，验证任务切换时的寄存器、栈和私有页，以及其中一个任务缺页后的继续执行。 [单核抢占调度](os/README.md#单核抢占调度)
 
 `keyboard-test` 验证用户任务可在读取键盘时阻塞，并由 PS/2 按键中断唤醒。 [阻塞式键盘读取](os/README.md#阻塞式键盘读取)
+
+`elf-test` 验证静态 ELF64 的入口、跨页段、`.bss` 清零、页权限和分配失败回收。用 `run --elf` 可以加载独立链接的 QianOS 用户程序。 [静态 ELF64 程序](os/README.md#静态-elf64-程序)
 

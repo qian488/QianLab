@@ -11,6 +11,25 @@ global_asm!(include_str!("keyboard_programs.S"));
 
 const QUANTUM: u8 = 2;
 
+pub(crate) fn run_elf(memory: &mut Memory, mut task: Task) -> Result<Outcome, &'static str> {
+    let result = loop {
+        match task.slice(memory, QUANTUM, false) {
+            Ok(Slice::Preempted { .. }) => {}
+            Ok(Slice::Blocked { .. }) => loop {
+                if let Some(code) = interrupts::key() {
+                    task.deliver_key(code);
+                    break;
+                }
+                interrupts::idle_until_key();
+            },
+            Ok(Slice::Finished(outcome)) => break Ok(outcome),
+            Err(error) => break Err(error),
+        }
+    };
+    task.release(memory);
+    result
+}
+
 extern "C" {
     static qian_scheduler_a_start: u8;
     static qian_scheduler_a_end: u8;

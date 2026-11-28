@@ -112,3 +112,15 @@ python os/build.py keyboard-test --release
 用户程序用 `int 0x80` 发出 `read_key()`，调用编号 `3` 放在 `RAX` 中。收到的 PS/2 Set 1 按下扫描码通过 `RAX` 返回。队列为空时，受调度的任务保存系统调用后的完整上下文并等待。IRQ1 将按键放入队列，调度器按等待顺序为每个扫描码唤醒一个任务。同步原生运行模式在队列为空时返回 `-11`（`EAGAIN`）。
 
 测试由 QMP 发送真实按键，验证已有按键直接返回、空队列阻塞后唤醒，以及两个等待者分别收到 `a` 的 `0x1e` 和 `b` 的 `0x30`。阻塞用例在读者休眠期间运行一个计算任务。恢复后的读者检查通用寄存器、XMM、栈和私有页，测试结束时核对可用物理页数。串口日志位于 `os/target/keyboard/debug/` 和 `os/target/keyboard/release/`。
+
+## 静态 ELF64 程序
+
+```sh
+python os/build.py elf-test
+python os/build.py elf-test --release
+python os/build.py run --release --elf path/to/program.elf
+```
+
+装载器接受使用 QianOS `int 0x80` ABI 的小端 x86-64 静态 `ET_EXEC` 文件。当前上限为 256 KiB、16 个程序头和 256 个装载页。装载器先校验入口和 `PT_LOAD`，再分配和映射用户页，按文件提供的入口进入 ring 3。未由文件填充的段内存初始为零，包括 `.bss`。栈使用独立的可写不可执行页，并保留一页保护区。
+
+测试用 NASM 和 Rust 工具链的 `rust-lld` 独立链接程序。用例覆盖跨页代码与数据、`.bss`、非法 ELF 拒绝、CPU 页权限和装载中途的物理页耗尽。串口日志位于 `os/target/elf/debug/serial.log` 和 `os/target/elf/release/serial.log`。 [样例汇编](tests/elf/program.asm) · [链接脚本](tests/elf/program.ld)

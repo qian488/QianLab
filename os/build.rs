@@ -20,6 +20,11 @@ fn main() {
         "" | "fast" | "block" | "fifo"
     ));
     println!("cargo:rustc-env=QIAN_OS_KEYBOARD_CASE={keyboard_case}");
+    println!("cargo:rerun-if-env-changed=QIAN_OS_ELF_FAILURE_TEST");
+    println!("cargo:rustc-check-cfg=cfg(elf_failure_test)");
+    if env::var_os("QIAN_OS_ELF_FAILURE_TEST").is_some() {
+        println!("cargo:rustc-cfg=elf_failure_test");
+    }
     for path in ["demo.qian", "kernel.ld"] {
         println!("cargo:rerun-if-changed={path}");
     }
@@ -35,6 +40,15 @@ fn main() {
         None => Vec::new(),
     };
     fs::write(out.join("native-programs.bin"), programs).expect("embed native programs");
+    println!("cargo:rerun-if-env-changed=QIAN_OS_ELF_PROGRAMS");
+    let programs = match env::var_os("QIAN_OS_ELF_PROGRAMS").map(PathBuf::from) {
+        Some(path) => {
+            println!("cargo:rerun-if-changed={}", path.display());
+            fs::read(path).expect("read ELF programs")
+        }
+        None => Vec::new(),
+    };
+    fs::write(out.join("elf-programs.bin"), programs).expect("embed ELF programs");
 
     println!("cargo:rerun-if-env-changed=QIAN_OS_CARTRIDGE");
     let embedded = out.join("cartridge.qbc");
