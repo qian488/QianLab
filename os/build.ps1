@@ -77,7 +77,8 @@ function Build-Image {
         "bootimage",
         "--manifest-path", $Manifest,
         "--target", $Target,
-        "--bin", "qian-kernel-lab"
+        "--bin", "qian-kernel-lab",
+        "--verbose"
     )
     if ($Release) {
         $cargoArguments += "--release"
