@@ -1,0 +1,65 @@
+extern crate alloc;
+
+use alloc::vec::Vec;
+use core::num::NonZeroU64;
+
+pub(crate) const PAGES_PER_BACKING: usize = 64;
+const MAX_BACKINGS: usize = 64;
+
+pub(crate) type BackingId = NonZeroU64;
+
+pub(super) struct Backing {
+    id: BackingId,
+    pub(super) regions: usize,
+    pub(super) frames: [Option<NonZeroU64>; PAGES_PER_BACKING],
+}
+
+#[derive(Default)]
+pub(super) struct Backings {
+    slots: Vec<Option<Backing>>,
+    last_id: u64,
+}
+
+impl Backings {
+    pub(super) fn reserve(&mut self) -> Option<BackingId> {
+        let id = NonZeroU64::new(self.last_id.checked_add(1)?)?;
+        let index = match self.slots.iter().position(Option::is_none) {
+            Some(index) => index,
+            None if self.slots.len() == MAX_BACKINGS => return None,
+            None => {
+                self.slots.try_reserve(1).ok()?;
+                self.slots.push(None);
+                self.slots.len() - 1
+            }
+        };
+        self.slots[index] = Some(Backing {
+            id,
+            regions: 1,
+            frames: [None; PAGES_PER_BACKING],
+        });
+        self.last_id = id.get();
+        Some(id)
+    }
+
+    pub(super) fn get_mut(&mut self, id: BackingId) -> &mut Backing {
+        self.slot(id).as_mut().expect("live shared object")
+    }
+
+    pub(super) fn release(&mut self, id: BackingId) -> (usize, Option<Backing>) {
+        let slot = self.slot(id);
+        let backing = slot.as_mut().expect("live shared object");
+        backing.regions -= 1;
+        if backing.regions == 0 {
+            (0, slot.take())
+        } else {
+            (backing.regions, None)
+        }
+    }
+
+    fn slot(&mut self, id: BackingId) -> &mut Option<Backing> {
+        self.slots
+            .iter_mut()
+            .find(|slot| slot.as_ref().is_some_and(|backing| backing.id == id))
+            .expect("shared object ID identifies a live slot")
+    }
+}

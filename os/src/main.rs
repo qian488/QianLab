@@ -10,14 +10,17 @@ mod console;
 mod demo;
 mod elf;
 mod elf_lab;
+mod exec_args;
 mod files;
 mod initramfs;
 mod interrupts;
 mod memory;
+mod pipe;
 mod process;
 mod scheduler;
 mod screen;
 mod user;
+mod vmem;
 
 const NATIVE_PROGRAMS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/native-programs.bin"));
 const KEYBOARD_CASE: &str = env!("QIAN_OS_KEYBOARD_CASE");

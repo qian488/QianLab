@@ -45,4 +45,14 @@
 
 ## 从 ELF 装载延伸到进程管理
 
-静态 ELF64 装载让内核能根据程序头建立用户地址空间。initramfs 将可执行文件和数据放入同一份按路径查找的启动归档。`spawn` 再复用该索引与 ELF 装载器，`wait` 把子进程退出和故障回收接到已有的调度器。两份实验记录分别用归档字节变化和受控键盘中断验证这两个阶段。 [ELF 装载结果](IMPLEMENTATION_STATUS.md#静态-elf64-装载) · [归档与描述符实验](experiments/initramfs.md) · [进程生命周期实验](experiments/process-lifecycle.md)
+静态 ELF64 装载、时钟抢占和键盘阻塞构成后续实验的基础。下表按依赖顺序列出改变的条件和可复核的观测量。各项链接包含实验原理与运行命令。 [底层验证状态](IMPLEMENTATION_STATUS.md#底层实验)
+
+| 实验 | 对照条件 | 关键观测量 |
+| --- | --- | --- |
+| [initramfs](experiments/initramfs.md) | 复用同一 ELF，只修改归档中的一个字节 | 读取校验和、文件偏移和跨页复制 |
+| [进程生命周期](experiments/process-lifecycle.md) | 等父子阻塞后注入按键，另测正常退出和故障 | 唤醒顺序、PID 接管和空闲页数 |
+| [匿名管道](experiments/anonymous-pipe.md) | 控制空、满、对端异常和关闭 | 返回字节数、环形缓冲顺序、EOF 与 `EPIPE` |
+| [`exec`](experiments/exec.md) | 同一启动镜像在 3 MiB 与 4 MiB 中装载大 ELF | 页表根、旧描述符偏移、装载失败前后页数 |
+| [按需分页](experiments/demand-paging.md) | 保留八页，只访问跨 2 MiB 边界的两页 | 缺页错误码、数据页与页表开销 |
+| [`fork` 与写时复制](experiments/fork-cow.md) | 共享期间写入、最后一个引用写入、低内存创建 | 复制与复用的帧数、`ENOMEM` 回收 |
+| [匿名共享内存](experiments/shared-memory.md) | 在同一对父子进程中写共享页和私有页，再撤销映射 | 写入可见性、物理帧地址、最后一次释放的页数 |

@@ -22,8 +22,16 @@ pub(crate) fn run_elf(memory: &mut Memory, mut task: Task) -> Result<Outcome, &'
                 }
                 interrupts::idle_until_key();
             },
-            Ok(Slice::Finished(outcome)) => break Ok(outcome),
-            Ok(Slice::Spawn(_) | Slice::Wait(_)) => break Err("unexpected process request"),
+            Ok(Slice::Stopped(outcome)) => break Ok(outcome),
+            Ok(
+                Slice::Spawn(..)
+                | Slice::Exec(..)
+                | Slice::Fork
+                | Slice::Wait(_)
+                | Slice::File(..)
+                | Slice::Pipe(_)
+                | Slice::Vmem(_),
+            ) => break Err("unexpected process request"),
             Err(error) => break Err(error),
         }
     };
@@ -222,13 +230,19 @@ fn round_robin<const N: usize>(
                     )
                     .ok();
                 }
-                Slice::Finished(outcome) => {
+                Slice::Stopped(outcome) => {
                     if let Some(task) = slot.take() {
                         task.release(memory);
                     }
                     check_outcome(prefix, program, outcome)?;
                 }
-                Slice::Spawn(_) | Slice::Wait(_) => return Err("unexpected process request"),
+                Slice::Spawn(..)
+                | Slice::Exec(..)
+                | Slice::Fork
+                | Slice::Wait(_)
+                | Slice::File(..)
+                | Slice::Pipe(_)
+                | Slice::Vmem(_) => return Err("unexpected process request"),
             }
         }
         if waiting.iter().any(Option::is_some)

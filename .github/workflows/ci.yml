@@ -102,6 +102,16 @@ jobs:
       - run: python os/build.py fs-test --release
       - run: python os/build.py process-test
       - run: python os/build.py process-test --release
+      - run: python os/build.py pipe-test
+      - run: python os/build.py pipe-test --release
+      - run: python os/build.py exec-test
+      - run: python os/build.py exec-test --release
+      - run: python os/build.py vmem-test
+      - run: python os/build.py vmem-test --release
+      - run: python os/build.py fork-test
+      - run: python os/build.py fork-test --release
+      - run: python os/build.py shmem-test
+      - run: python os/build.py shmem-test --release
       - run: python os/build.py smoke --count 5
       - run: python os/build.py smoke --count 5 --release
       - run: cargo build -p qian-cli --locked
@@ -130,6 +140,11 @@ jobs:
             os/target/elf/
             os/target/fs/
             os/target/process/
+            os/target/pipe/
+            os/target/exec/
+            os/target/vmem/
+            os/target/fork/
+            os/target/shmem/
             os/target/replay/
             target/lantern.qbc
           if-no-files-found: ignore

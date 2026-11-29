@@ -4,9 +4,11 @@ use core::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, null_mut};
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::elf::{Elf, STACK_SIZE, STACK_TOP};
-use crate::files::Files;
-use crate::initramfs::Archive;
+use crate::exec_args::ExecArgs;
+use crate::files::{FileRead, Files, EBADF};
 use crate::memory::{Memory, UserRoot};
+use crate::pipe::{self, End, Operation, Request};
+use crate::vmem;
 use crate::{interrupts, Serial};
 
 global_asm!(include_str!("user.S"));
@@ -16,11 +18,12 @@ const USER_STACK: u64 = 0x4000_3000;
 const USER_DATA: u64 = 0x4000_4000;
 const PAGE: usize = 4096;
 const TSS_SIZE: usize = 104;
+const SAVED_R10: usize = 5;
 const SAVED_RDI: usize = 9;
 const SAVED_RSI: usize = 10;
 const SAVED_RDX: usize = 11;
 const SAVED_RAX: usize = 14;
-const MAX_SPAWN_PATH: usize = 256;
+const MAX_PROGRAM_PATH: usize = 256;
 
 #[repr(C, packed)]
 struct GdtPointer {
@@ -75,6 +78,7 @@ pub enum Outcome {
 // Shared by the interrupt entry and qian_enter_task. The 15 registers are
 // stored in order from R15 down to R8, followed by RBP, RDI, RSI, RDX, RCX, RBX, RAX.
 #[repr(C, align(16))]
+#[derive(Clone)]
 pub(crate) struct Context {
     fx: [u8; 512],
     registers: [u64; 15],
@@ -113,21 +117,21 @@ impl Context {
     }
 }
 
-pub(crate) struct SpawnPath {
-    bytes: [u8; MAX_SPAWN_PATH],
+pub(crate) struct ProgramPath {
+    bytes: [u8; MAX_PROGRAM_PATH],
     length: usize,
 }
 
-impl SpawnPath {
+impl ProgramPath {
     fn read(memory: &Memory, root: u64, address: u64, length: u64) -> Result<Self, i64> {
         if length == 0 {
             return Err(-22);
         }
-        if length > MAX_SPAWN_PATH as u64 {
+        if length > MAX_PROGRAM_PATH as u64 {
             return Err(-36);
         }
         let mut path = Self {
-            bytes: [0; MAX_SPAWN_PATH],
+            bytes: [0; MAX_PROGRAM_PATH],
             length: length as usize,
         };
         let bytes = &mut path.bytes[..path.length];
@@ -139,41 +143,52 @@ impl SpawnPath {
     }
 
     pub(crate) fn as_str(&self) -> &str {
-        core::str::from_utf8(&self.bytes[..self.length]).expect("validated spawn path")
+        core::str::from_utf8(&self.bytes[..self.length]).expect("validated program path")
     }
 }
 
-// Keep request storage inline so trapping into the kernel never allocates a path buffer.
+// Keep process requests inline so trapping into the kernel needs no heap allocation.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Slice {
     Preempted { tick: u64, rip: u64, syscalls: u64 },
     Blocked { tick: u64, syscalls: u64 },
-    Spawn(SpawnPath),
+    Spawn(ProgramPath, Option<(usize, End)>),
+    Exec(ProgramPath, ExecArgs),
+    Fork,
     Wait(u64),
-    Finished(Outcome),
+    File(FileCall, u8),
+    Pipe(pipe::Call),
+    Vmem(vmem::Call),
+    Stopped(Outcome),
 }
 
-pub(crate) struct Task {
+// Keep path staging inline across the interrupt and scheduler boundary.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum FileCall {
+    Open(ProgramPath),
+    Read(FileRead),
+    Close(u64),
+}
+
+struct Image {
     root: UserRoot,
     context: Context,
-    output: Option<i64>,
-    syscalls: u64,
-    files: Files,
+    regions: vmem::Regions,
 }
 
-impl Task {
-    pub fn new(memory: &mut Memory, body: &[u8], data: u8) -> Result<Self, &'static str> {
-        Self::load(
-            memory,
-            USER_CODE,
-            USER_STACK + PAGE as u64,
-            |memory, root| program(memory, root, body, data),
-        )
+impl Image {
+    fn release(self, memory: &mut Memory, pid: u64) {
+        memory.release_user_root(self.root);
+        self.regions.release(memory, pid);
     }
 
-    pub(crate) fn from_elf(memory: &mut Memory, bytes: &[u8]) -> Result<Self, &'static str> {
+    fn from_elf(
+        memory: &mut Memory,
+        bytes: &[u8],
+        args: Option<&ExecArgs>,
+    ) -> Result<Self, &'static str> {
         let elf = Elf::parse(bytes)?;
-        Self::load(memory, elf.entry(), STACK_TOP, |memory, root| {
+        Self::load(memory, elf.entry(), |memory, root| {
             for segment in elf.segments() {
                 let end = segment.address + segment.memory_size;
                 let file_end = segment.address + segment.bytes.len() as u64;
@@ -199,36 +214,128 @@ impl Task {
                 }
             }
             memory.map_user_page(root, STACK_TOP - STACK_SIZE, true, false)?;
-            Ok(())
+            match args {
+                Some(args) => args.write_stack(memory, root),
+                None => Ok(STACK_TOP),
+            }
         })
     }
 
     fn load(
         memory: &mut Memory,
         entry: u64,
-        stack: u64,
-        map: impl FnOnce(&mut Memory, &UserRoot) -> Result<(), &'static str>,
+        map: impl FnOnce(&mut Memory, &UserRoot) -> Result<u64, &'static str>,
     ) -> Result<Self, &'static str> {
         let root = memory.create_user_root()?;
-        if let Err(error) = map(memory, &root) {
-            memory.release_user_root(root);
-            return Err(error);
+        match map(memory, &root) {
+            Ok(stack) => Ok(Self {
+                root,
+                context: Context::initial(entry, stack),
+                regions: vmem::Regions::default(),
+            }),
+            Err(error) => {
+                memory.release_user_root(root);
+                Err(error)
+            }
         }
-        Ok(Self {
-            root,
-            context: Context::initial(entry, stack),
+    }
+}
+
+pub(crate) struct Task {
+    image: Image,
+    output: Option<i64>,
+    syscalls: u64,
+    files: Files,
+}
+
+impl Task {
+    pub fn new(memory: &mut Memory, body: &[u8], data: u8) -> Result<Self, &'static str> {
+        let image = Image::load(memory, USER_CODE, |memory, root| {
+            program(memory, root, body, data)?;
+            Ok(USER_STACK + PAGE as u64)
+        })?;
+        Ok(Self::from_image(image))
+    }
+
+    pub(crate) fn from_elf(memory: &mut Memory, bytes: &[u8]) -> Result<Self, &'static str> {
+        Image::from_elf(memory, bytes, None).map(Self::from_image)
+    }
+
+    fn from_image(image: Image) -> Self {
+        Self {
+            image,
             output: None,
             syscalls: 0,
             files: Files::default(),
-        })
+        }
     }
 
-    pub(crate) fn set_archive(&mut self, archive: &'static Archive<'static>) {
-        self.files.set_archive(archive);
+    pub(crate) fn replace_elf(
+        &mut self,
+        memory: &mut Memory,
+        pid: u64,
+        bytes: &[u8],
+        args: &ExecArgs,
+    ) -> Result<(), &'static str> {
+        let new_image = Image::from_elf(memory, bytes, Some(args))?;
+        let old_image = core::mem::replace(&mut self.image, new_image);
+        self.output = None;
+        old_image.release(memory, pid);
+        Ok(())
+    }
+
+    pub(crate) fn fork(&self, memory: &mut Memory) -> Result<(Self, usize), &'static str> {
+        let (root, shared) = memory.fork_user_root(&self.image.root)?;
+        let mut context = self.image.context.clone();
+        context.registers[SAVED_RAX] = 0;
+        let image = Image {
+            root,
+            context,
+            regions: self.image.regions.fork(memory),
+        };
+        Ok((
+            Self {
+                files: self.files.clone(),
+                ..Self::from_image(image)
+            },
+            shared,
+        ))
     }
 
     pub fn root(&self) -> u64 {
-        self.root.physical_address()
+        self.image.root.physical_address()
+    }
+
+    pub(crate) fn user_root(&self) -> &UserRoot {
+        &self.image.root
+    }
+
+    pub(crate) fn files_mut(&mut self) -> &mut Files {
+        &mut self.files
+    }
+
+    pub(crate) fn files(&self) -> &Files {
+        &self.files
+    }
+
+    pub(crate) fn vmem_call(&mut self, memory: &mut Memory, pid: u64, call: vmem::Call) -> i64 {
+        self.image
+            .regions
+            .syscall(memory, &self.image.root, pid, call)
+    }
+
+    pub(crate) fn resolve_page_fault(
+        &self,
+        memory: &mut Memory,
+        pid: u64,
+        address: u64,
+        error: u64,
+    ) -> bool {
+        memory.resolve_cow_fault(&self.image.root, pid, address, error)
+            || self
+                .image
+                .regions
+                .commit(memory, &self.image.root, pid, address, error)
     }
 
     pub fn slice(
@@ -267,8 +374,8 @@ impl Task {
         };
         let result = execute(
             memory,
-            &self.root,
-            &mut self.context,
+            &self.image.root,
+            &mut self.image.context,
             &mut self.files,
             &mut state,
         );
@@ -282,11 +389,15 @@ impl Task {
     }
 
     pub(crate) fn return_syscall(&mut self, value: i64) {
-        self.context.registers[SAVED_RAX] = value as u64;
+        self.image.context.registers[SAVED_RAX] = value as u64;
     }
 
     pub fn release(self, memory: &mut Memory) {
-        memory.release_user_root(self.root);
+        self.image.release(memory, 0);
+    }
+
+    pub(crate) fn release_process(self, memory: &mut Memory, pid: u64) {
+        self.image.release(memory, pid);
     }
 }
 
@@ -359,12 +470,16 @@ fn run(memory: &Memory, root: &UserRoot) -> Result<Outcome, &'static str> {
     let mut files = Files::default();
     let mut state = RunState::default();
     match execute(memory, root, &mut context, &mut files, &mut state)? {
-        Slice::Finished(outcome) => Ok(outcome),
+        Slice::Stopped(outcome) => Ok(outcome),
         Slice::Preempted { .. } => Err("a synchronous user program was preempted"),
         Slice::Blocked { .. } => Err("a synchronous user program was blocked"),
-        Slice::Spawn(_) | Slice::Wait(_) => {
-            Err("a synchronous user program requested process work")
-        }
+        Slice::Spawn(..)
+        | Slice::Exec(..)
+        | Slice::Fork
+        | Slice::Wait(_)
+        | Slice::File(..)
+        | Slice::Pipe(_)
+        | Slice::Vmem(_) => Err("a synchronous user program requested process work"),
     }
 }
 
@@ -490,20 +605,27 @@ pub fn probe_fault(memory: &mut Memory, fault: Fault) -> Result<Outcome, &'stati
     run_native(memory, built_in_body(start, end)?)
 }
 
-pub(crate) fn record_fault(vector: u64, error: u64, rip: u64, cr2: Option<u64>) -> bool {
-    let state = ACTIVE_RUN.load(Ordering::Acquire);
-    if state.is_null() {
+pub(crate) unsafe fn record_fault(
+    vector: u64,
+    error: u64,
+    rip: u64,
+    cr2: Option<u64>,
+    frame: *const Context,
+) -> bool {
+    let Some(state) = ACTIVE_RUN.load(Ordering::Acquire).as_mut() else {
         return false;
-    }
-    // The boot CPU owns the context, and its interrupt gate masks external interrupts.
-    unsafe {
-        (*state).stop = Some(Slice::Finished(Outcome::Fault {
-            vector,
-            error,
-            rip,
-            cr2,
-        }))
     };
+    // A page fault in a process can resume at the same instruction. Preserve
+    // all register state from the interrupt frame before leaving the user root.
+    if state.process_calls && vector == 14 {
+        copy_nonoverlapping(frame, state.context, 1);
+    }
+    state.stop = Some(Slice::Stopped(Outcome::Fault {
+        vector,
+        error,
+        rip,
+        cr2,
+    }));
     true
 }
 
@@ -548,7 +670,7 @@ extern "C" fn qian_user_dispatch(frame: *mut Context) -> bool {
         }
         0 => -22,
         1 => {
-            state.stop = Some(Slice::Finished(Outcome::Exit {
+            state.stop = Some(Slice::Stopped(Outcome::Exit {
                 status: argument,
                 output: state.output,
             }));
@@ -578,36 +700,144 @@ extern "C" fn qian_user_dispatch(frame: *mut Context) -> bool {
                 -11
             }
         }
-        4..=6 => {
+        4 => {
             // These pointers borrow from execute until this user slice ends.
-            let (memory, files) = unsafe { (&*state.memory, &mut *state.files) };
-            let second = frame.registers[SAVED_RSI];
-            let third = frame.registers[SAVED_RDX];
-            match number {
-                4 => files.open(memory, state.root, argument, second),
-                5 => files.read(memory, state.root, argument, second, third),
-                _ => files.close(argument),
-            }
-        }
-        7 if state.process_calls => {
             let memory = unsafe { &*state.memory };
-            let length = frame.registers[SAVED_RSI];
-            match SpawnPath::read(memory, state.root, argument, length) {
-                Ok(path) => {
-                    unsafe { copy_nonoverlapping(frame, state.context, 1) };
-                    state.stop = Some(Slice::Spawn(path));
-                    return true;
+            match ProgramPath::read(memory, state.root, argument, frame.registers[SAVED_RSI]) {
+                Ok(path) if state.process_calls => {
+                    return state.stop_at_syscall(
+                        frame,
+                        Slice::File(FileCall::Open(path), state.ticks_left),
+                    );
                 }
+                Ok(_) => -2,
                 Err(error) => error,
             }
         }
-        8 if state.process_calls => {
-            unsafe { copy_nonoverlapping(frame, state.context, 1) };
-            state.stop = Some(Slice::Wait(argument));
-            return true;
+        5 | 10 if state.process_calls => {
+            let files = unsafe { &*state.files };
+            let address = frame.registers[SAVED_RSI];
+            let length = frame.registers[SAVED_RDX];
+            let operation = if number == 5 {
+                Operation::Read
+            } else {
+                Operation::Write
+            };
+            match files.pipe_end(argument) {
+                Some(end) if end.operation == operation => {
+                    return state.stop_at_syscall(
+                        frame,
+                        Slice::Pipe(pipe::Call::Transfer(Request {
+                            end,
+                            address,
+                            length,
+                        })),
+                    );
+                }
+                None if number == 5 => {
+                    let read = FileRead {
+                        fd: argument,
+                        address,
+                        length,
+                    };
+                    return state.stop_at_syscall(
+                        frame,
+                        Slice::File(FileCall::Read(read), state.ticks_left),
+                    );
+                }
+                _ => EBADF,
+            }
         }
+        6 if state.process_calls => {
+            let files = unsafe { &*state.files };
+            if files.pipe_end(argument).is_some() {
+                return state
+                    .stop_at_syscall(frame, Slice::Pipe(pipe::Call::Close(argument as usize)));
+            }
+            return state.stop_at_syscall(
+                frame,
+                Slice::File(FileCall::Close(argument), state.ticks_left),
+            );
+        }
+        5 | 6 => EBADF,
+        7 | 11 if state.process_calls => {
+            let memory = unsafe { &*state.memory };
+            let length = frame.registers[SAVED_RSI];
+            let inherited = if number == 11 {
+                let fd = frame.registers[SAVED_RDX];
+                let files = unsafe { &*state.files };
+                files
+                    .pipe_end(fd)
+                    .map(|end| Some((fd as usize, end)))
+                    .ok_or(EBADF)
+            } else {
+                Ok(None)
+            };
+            match (
+                ProgramPath::read(memory, state.root, argument, length),
+                inherited,
+            ) {
+                (Ok(path), Ok(inherited)) => {
+                    return state.stop_at_syscall(frame, Slice::Spawn(path, inherited));
+                }
+                (Err(error), _) | (_, Err(error)) => error,
+            }
+        }
+        8 if state.process_calls => {
+            return state.stop_at_syscall(frame, Slice::Wait(argument));
+        }
+        9 if state.process_calls => {
+            return state.stop_at_syscall(frame, Slice::Pipe(pipe::Call::Create(argument)));
+        }
+        12 if state.process_calls => {
+            let memory = unsafe { &*state.memory };
+            let request =
+                ProgramPath::read(memory, state.root, argument, frame.registers[SAVED_RSI])
+                    .and_then(|path| {
+                        ExecArgs::read(
+                            memory,
+                            state.root,
+                            frame.registers[SAVED_RDX],
+                            frame.registers[SAVED_R10],
+                        )
+                        .map(|args| (path, args))
+                    });
+            match request {
+                Ok((path, args)) => return state.stop_at_syscall(frame, Slice::Exec(path, args)),
+                Err(error) => error,
+            }
+        }
+        13 | 16 if state.process_calls => {
+            return state.stop_at_syscall(
+                frame,
+                Slice::Vmem(vmem::Call::Map(vmem::Mapping {
+                    address: argument,
+                    length: frame.registers[SAVED_RSI],
+                    prot: frame.registers[SAVED_RDX],
+                    shared: number == 16,
+                })),
+            );
+        }
+        14 if state.process_calls => {
+            return state.stop_at_syscall(
+                frame,
+                Slice::Vmem(vmem::Call::Unmap {
+                    address: argument,
+                    length: frame.registers[SAVED_RSI],
+                }),
+            );
+        }
+        15 if state.process_calls => return state.stop_at_syscall(frame, Slice::Fork),
         _ => -38,
     };
     frame.registers[SAVED_RAX] = result as u64;
     false
+}
+
+impl RunState {
+    fn stop_at_syscall(&mut self, frame: &Context, stop: Slice) -> bool {
+        unsafe { copy_nonoverlapping(frame, self.context, 1) };
+        self.stop = Some(stop);
+        true
+    }
 }

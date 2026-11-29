@@ -228,7 +228,7 @@ extern "C" fn qian_interrupt_dispatch(
             }
             if cs & 3 == 3
                 && matches!(vector, 6 | 14)
-                && user::record_fault(vector, error, instruction, cr2)
+                && unsafe { user::record_fault(vector, error, instruction, cr2, frame) }
             {
                 return true;
             }

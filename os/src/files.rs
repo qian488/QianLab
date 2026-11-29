@@ -1,83 +1,88 @@
 use crate::initramfs::Archive;
-use crate::memory::Memory;
+use crate::memory::{Memory, UserRoot};
+use crate::pipe::End;
+use crate::process::CAPACITY;
 
 const MAX_OPEN: usize = 8;
-const MAX_PATH: usize = 256;
 const ENOENT: i64 = -2;
-const EBADF: i64 = -9;
+pub(crate) const EBADF: i64 = -9;
+const ENFILE: i64 = -23;
+pub(crate) const EMFILE: i64 = -24;
 const EFAULT: i64 = -14;
 const EINVAL: i64 = -22;
-const EMFILE: i64 = -24;
-const ENAMETOOLONG: i64 = -36;
 
 #[derive(Clone, Copy)]
 struct OpenFile {
     bytes: &'static [u8],
     offset: usize,
+    refs: usize,
 }
 
-#[derive(Default)]
-pub(crate) struct Files {
-    archive: Option<&'static Archive<'static>>,
-    descriptors: [Option<OpenFile>; MAX_OPEN],
+pub(crate) struct FileRead {
+    pub(crate) fd: u64,
+    pub(crate) address: u64,
+    pub(crate) length: u64,
 }
 
-impl Files {
-    pub(crate) fn set_archive(&mut self, archive: &'static Archive<'static>) {
-        self.archive = Some(archive);
+pub(crate) struct OpenFiles([Option<OpenFile>; MAX_OPEN * CAPACITY]);
+
+impl Default for OpenFiles {
+    fn default() -> Self {
+        Self([None; MAX_OPEN * CAPACITY])
     }
+}
 
-    pub(crate) fn open(&mut self, memory: &Memory, root: u64, address: u64, length: u64) -> i64 {
-        if length == 0 {
-            return EINVAL;
-        }
-        if length > MAX_PATH as u64 {
-            return ENAMETOOLONG;
-        }
-        let mut bytes = [0; MAX_PATH];
-        let bytes = &mut bytes[..length as usize];
-        if memory.copy_from_user(root, address, bytes).is_err() {
-            return EFAULT;
-        }
-        let Ok(path) = core::str::from_utf8(bytes) else {
-            return EINVAL;
-        };
-        let Some(archive) = self.archive else {
-            return ENOENT;
-        };
+impl OpenFiles {
+    pub(crate) fn open(
+        &mut self,
+        files: &mut Files,
+        archive: &Archive<'static>,
+        path: &str,
+    ) -> i64 {
         let file = match archive.find(path) {
             Ok(file) => file,
             Err("invalid initramfs path") => return EINVAL,
             Err(_) => return ENOENT,
         };
-        let Some(index) = self.descriptors.iter().position(Option::is_none) else {
+        let Some(fd) = files.descriptors.iter().position(Option::is_none) else {
             return EMFILE;
         };
-        self.descriptors[index] = Some(OpenFile {
+        let Some(id) = self.0.iter().position(Option::is_none) else {
+            return ENFILE;
+        };
+        self.0[id] = Some(OpenFile {
             bytes: file.data,
             offset: 0,
+            refs: 1,
         });
-        index as i64
+        files.descriptors[fd] = Some(Descriptor::File(id));
+        fd as i64
     }
 
     pub(crate) fn read(
         &mut self,
-        memory: &Memory,
-        root: u64,
-        descriptor: u64,
-        address: u64,
-        length: u64,
+        memory: &mut Memory,
+        root: &UserRoot,
+        pid: u64,
+        files: &Files,
+        request: FileRead,
     ) -> i64 {
-        let Some(file) = self.slot(descriptor).and_then(Option::as_mut) else {
+        let FileRead {
+            fd,
+            address,
+            length,
+        } = request;
+        let Some(Descriptor::File(id)) = files.descriptor(fd) else {
             return EBADF;
         };
+        let file = self.0[id].as_mut().expect("open file description");
         let remaining = &file.bytes[file.offset..];
         let count = length.min(remaining.len() as u64) as usize;
         if count == 0 {
             return 0;
         }
         if memory
-            .copy_to_user(root, address, &remaining[..count])
+            .copy_to_task(root, address, &remaining[..count], pid)
             .is_err()
         {
             return EFAULT;
@@ -86,14 +91,90 @@ impl Files {
         count as i64
     }
 
-    pub(crate) fn close(&mut self, descriptor: u64) -> i64 {
-        match self.slot(descriptor).and_then(Option::take) {
-            Some(_) => 0,
-            None => EBADF,
+    pub(crate) fn close(&mut self, files: &mut Files, fd: u64) -> i64 {
+        let Some(Descriptor::File(id)) = files.descriptor(fd) else {
+            return EBADF;
+        };
+        files.descriptors[fd as usize] = None;
+        self.release(id);
+        0
+    }
+
+    pub(crate) fn duplicate(&mut self, files: &Files) {
+        for id in files.file_ids() {
+            self.0[id].as_mut().expect("open file description").refs += 1;
         }
     }
 
-    fn slot(&mut self, descriptor: u64) -> Option<&mut Option<OpenFile>> {
-        self.descriptors.get_mut(usize::try_from(descriptor).ok()?)
+    pub(crate) fn release_all(&mut self, files: &Files) {
+        for id in files.file_ids() {
+            self.release(id);
+        }
+    }
+
+    fn release(&mut self, id: usize) {
+        let file = self.0[id].as_mut().expect("open file description");
+        file.refs -= 1;
+        if file.refs == 0 {
+            self.0[id] = None;
+        }
+    }
+}
+
+#[derive(Clone, Copy)]
+enum Descriptor {
+    File(usize),
+    Pipe(End),
+}
+
+#[derive(Clone, Default)]
+pub(crate) struct Files {
+    descriptors: [Option<Descriptor>; MAX_OPEN],
+}
+
+impl Files {
+    fn file_ids(&self) -> impl Iterator<Item = usize> + '_ {
+        self.descriptors.iter().filter_map(|slot| match slot {
+            Some(Descriptor::File(id)) => Some(*id),
+            _ => None,
+        })
+    }
+
+    fn descriptor(&self, fd: u64) -> Option<Descriptor> {
+        self.descriptors
+            .get(usize::try_from(fd).ok()?)
+            .copied()
+            .flatten()
+    }
+
+    pub(crate) fn pipe_end(&self, descriptor: u64) -> Option<End> {
+        match self.descriptor(descriptor)? {
+            Descriptor::Pipe(end) => Some(end),
+            Descriptor::File(_) => None,
+        }
+    }
+
+    pub(crate) fn free_pair(&self) -> Option<[usize; 2]> {
+        let mut free = (0..MAX_OPEN).filter(|&index| self.descriptors[index].is_none());
+        Some([free.next()?, free.next()?])
+    }
+
+    pub(crate) fn put_pipe(&mut self, index: usize, end: End) {
+        debug_assert!(self.descriptors[index].is_none());
+        self.descriptors[index] = Some(Descriptor::Pipe(end));
+    }
+
+    pub(crate) fn take_pipe(&mut self, descriptor: usize) -> End {
+        let Some(Descriptor::Pipe(end)) = self.descriptors[descriptor].take() else {
+            unreachable!("pipe descriptor validated before scheduling")
+        };
+        end
+    }
+
+    pub(crate) fn pipe_ends(&self) -> impl Iterator<Item = End> + '_ {
+        self.descriptors.iter().filter_map(|slot| match slot {
+            Some(Descriptor::Pipe(end)) => Some(*end),
+            _ => None,
+        })
     }
 }

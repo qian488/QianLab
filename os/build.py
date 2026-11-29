@@ -15,10 +15,15 @@ import tempfile
 import time
 
 import elf_test
+import exec_test
+import fork_test
 import fs_test
 import keyboard_test
+import pipe_test
 import process_test
 import scheduler_test
+import shmem_test
+import vmem_test
 
 
 HERE = Path(__file__).resolve().parent
@@ -557,7 +562,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["check", "build", "run", "smoke", "replay", "memory-test",
                                            "native-test", "scheduler-test", "keyboard-test", "elf-test", "fs-test",
-                                           "process-test", "clean"],
+                                           "process-test", "pipe-test", "exec-test", "vmem-test", "fork-test",
+                                           "shmem-test", "clean"],
                         nargs="?", default="check")
     parser.add_argument("--release", action="store_true")
     parser.add_argument("--count", type=int, choices=range(1, 21), default=5, metavar="1..20")
@@ -598,7 +604,8 @@ def main():
                 shutil.rmtree(TARGET_DIR)
             return 0
         objcopy = check(args.action in ("run", "smoke", "replay", "memory-test", "native-test",
-                                      "scheduler-test", "keyboard-test", "elf-test", "fs-test", "process-test"))
+                                      "scheduler-test", "keyboard-test", "elf-test", "fs-test", "process-test",
+                                      "pipe-test", "exec-test", "vmem-test", "fork-test", "shmem-test"))
         if args.action == "check":
             print(f"Build tools ready for {TARGET}")
             return 0
@@ -625,19 +632,24 @@ def main():
             elf_test.verify(image_for_cases, args.release, TARGET_DIR, qemu_monitor, wait_for,
                             linker=linker)
             return 0
-        if args.action in ("fs-test", "process-test"):
+        if args.action in ("fs-test", "process-test", "pipe-test", "exec-test", "vmem-test", "fork-test",
+                           "shmem-test"):
             def image_for_archive(archive):
                 return build(args.release, objcopy, initramfs=archive)
 
             linker = objcopy.with_name("rust-lld.exe" if os.name == "nt" else "rust-lld")
             if not linker.is_file():
                 raise RuntimeError(f"Rust ELF linker not found: {linker}")
-            if args.action == "fs-test":
-                fs_test.verify(image_for_archive, args.release, TARGET_DIR, qemu_monitor,
-                               wait_for, linker=linker)
+            if args.action in ("fs-test", "vmem-test"):
+                experiment = fs_test if args.action == "fs-test" else vmem_test
+                experiment.verify(image_for_archive, args.release, TARGET_DIR, qemu_monitor,
+                                  wait_for, linker=linker)
             else:
-                process_test.verify(image_for_archive, args.release, TARGET_DIR, qemu_monitor,
-                                    wait_for, linker=linker, qmp_command=qmp_command)
+                experiment = {"process-test": process_test, "pipe-test": pipe_test,
+                              "exec-test": exec_test, "fork-test": fork_test,
+                              "shmem-test": shmem_test}[args.action]
+                experiment.verify(image_for_archive, args.release, TARGET_DIR, qemu_monitor,
+                                  wait_for, linker=linker, qmp_command=qmp_command)
             return 0
         if args.elf is not None:
             with args.elf.open("rb") as source:

@@ -76,6 +76,11 @@ python os/build.py keyboard-test --release
 python os/build.py elf-test --release
 python os/build.py fs-test --release
 python os/build.py process-test --release
+python os/build.py pipe-test --release
+python os/build.py exec-test --release
+python os/build.py vmem-test --release
+python os/build.py fork-test --release
+python os/build.py shmem-test --release
 cargo run -p qian-cli -- native crates/qian-cli/tests/fixtures/native-sum.qian -o target/sum.asm
 cargo run -p qian-raster -- scene web/playground/pixel-orbit.qian 16 target/orbit.ppm
 ```
@@ -93,4 +98,14 @@ cargo run -p qian-raster -- scene web/playground/pixel-orbit.qian 16 target/orbi
 `fs-test` 从只读 initramfs 启动 `/bin/init`，验证用户程序按路径打开文件、跨页读取并关闭文件描述符。 [实验与原理](docs/experiments/initramfs.md)
 
 `process-test` 验证 `/bin/init` 能按路径启动子进程、等待指定 PID，并在子进程退出或发生异常后恢复运行。 [进程生命周期实验](docs/experiments/process-lifecycle.md)
+
+`pipe-test` 验证两个用户进程通过匿名管道交换有序字节，满管道和空管道触发阻塞，对端关闭或退出后内核结束等待。 [匿名管道实验](docs/experiments/anonymous-pipe.md)
+
+`exec-test` 用两种 QEMU 内存配置检验地址空间替换、参数栈、描述符延续，以及 ELF 装载中途耗尽物理页后的恢复。 [进程映像实验](docs/experiments/exec.md)
+
+`vmem-test` 验证首次读写如何触发物理页分配与原指令重试，并对照只读写入、撤销后的访问和匿名页取指。 [按需分页实验](docs/experiments/demand-paging.md)
+
+`fork-test` 验证父子进程共享已有物理页、写入时分离、共享文件偏移，以及物理页不足时的创建回滚。 [写时复制实验](docs/experiments/fork-cow.md)
+
+`shmem-test` 对照共享区与私有区的父子写入，验证按需分配、同一物理帧的复用，以及 `unmap` 和 `exec` 引起的对象回收。 [共享内存实验](docs/experiments/shared-memory.md)
 

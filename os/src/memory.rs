@@ -4,8 +4,14 @@ use core::ptr::{read_volatile, write_volatile};
 
 use crate::Serial;
 
+mod backings;
 mod regions;
-use regions::{Cursor, Regions, FIRST_FREE, HANDOFF_SIZE, PAGE_SIZE};
+mod shared;
+use backings::Backings;
+pub(crate) use backings::{BackingId, PAGES_PER_BACKING};
+pub(crate) use regions::PAGE_SIZE;
+use regions::{Cursor, Regions, FIRST_FREE, HANDOFF_SIZE};
+use shared::SharedFrames;
 
 const HANDOFF_ADDRESS: usize = 0x5000;
 const BOOT_ROOT: u64 = 0x1000;
@@ -17,6 +23,8 @@ const PRESENT: u64 = 1;
 const WRITABLE: u64 = 1 << 1;
 const USER: u64 = 1 << 2;
 const HUGE: u64 = 1 << 7;
+const COW: u64 = 1 << 9; // Available to software in a present 4 KiB PTE.
+const SHARED: u64 = 1 << 10; // Preserve shared mapping permissions across fork.
 const NX: u64 = 1 << 63;
 const TABLE_COUNT: usize = 16;
 const ALIAS_A: u64 = 0x4000_0000;
@@ -79,6 +87,8 @@ impl Frames {
 
 pub struct Memory {
     frames: Frames,
+    shared_frames: SharedFrames,
+    backings: Backings,
     root: u64,
     tables_used: usize,
     direct_active: bool,
@@ -105,6 +115,8 @@ pub fn init() -> Result<Memory, &'static str> {
     let regions = Regions::parse(handoff, physical_limit)?;
     let mut memory = Memory {
         frames: Frames::new(regions),
+        shared_frames: SharedFrames::default(),
+        backings: Backings::default(),
         root: 0,
         tables_used: 0,
         direct_active: false,
@@ -246,19 +258,203 @@ impl Memory {
         Ok(pointer)
     }
 
+    pub(crate) fn fork_user_root(
+        &mut self,
+        parent: &UserRoot,
+    ) -> Result<(UserRoot, usize), &'static str> {
+        let child = self.create_user_root()?;
+        let mut shared = 0;
+        // Fully build the child tree before changing the parent's permissions.
+        // Its private entries are also the rollback log for frame references.
+        for (address, parent_slot) in self.private_page_slots(parent) {
+            let entry = unsafe { parent_slot.read() };
+            let mapped = self
+                .walk_to_leaf(child.physical_address(), address, false, true)
+                .and_then(|child_slot| {
+                    self.shared_frames.retain(entry & PAGE_ADDRESS)?;
+                    unsafe { child_slot.write(fork_entry(entry)) };
+                    Ok(())
+                });
+            if let Err(error) = mapped {
+                self.release_user_root(child);
+                return Err(error);
+            }
+            shared += 1;
+        }
+        for (_, slot) in self.private_page_slots(parent) {
+            let entry = unsafe { slot.read() };
+            let updated = fork_entry(entry);
+            if updated != entry {
+                unsafe { slot.write(updated) };
+            }
+        }
+        if read_cr3() == parent.physical_address() {
+            unsafe { write_cr3(parent.physical_address()) };
+        }
+        Ok((child, shared))
+    }
+
+    fn private_page_slots(&self, root: &UserRoot) -> impl Iterator<Item = (u64, *mut u64)> + use<> {
+        let entry = unsafe { self.private_directory_slot(root).read() };
+        let directory = (entry & PRESENT != 0).then(|| self.table(entry & PAGE_ADDRESS));
+        (0..512)
+            .filter_map(move |index| {
+                let entry = unsafe { directory?.add(index).read() };
+                let table = (entry & PRESENT != 0)
+                    .then(|| direct_pointer(entry & PAGE_ADDRESS).cast::<u64>())?;
+                Some((index, table))
+            })
+            .flat_map(|(index, table)| {
+                (0..512).filter_map(move |page| {
+                    let slot = unsafe { table.add(page) };
+                    let entry = unsafe { slot.read() };
+                    let address = ALIAS_A + index as u64 * LARGE_SIZE + page as u64 * PAGE_SIZE;
+                    (entry & PRESENT != 0).then_some((address, slot))
+                })
+            })
+    }
+
+    unsafe fn private_directory_slot(&self, root: &UserRoot) -> *mut u64 {
+        let low = self.table(self.table(root.physical_address()).read() & PAGE_ADDRESS);
+        // PDPT slot 0 is shared with the kernel, while slot 1 owns user mappings.
+        low.add(1)
+    }
+
+    pub(crate) fn resolve_cow_fault(
+        &mut self,
+        root: &UserRoot,
+        pid: u64,
+        address: u64,
+        error: u64,
+    ) -> bool {
+        if error != 0x7 {
+            return false;
+        }
+        let Some(slot) = self.user_leaf(root.physical_address(), address, true) else {
+            return false;
+        };
+        let entry = unsafe { slot.read() };
+        entry & COW != 0
+            && self
+                .make_cow_writable(root, pid, address, slot, "write")
+                .is_ok()
+    }
+
+    fn make_cow_writable(
+        &mut self,
+        root: &UserRoot,
+        pid: u64,
+        address: u64,
+        slot: *mut u64,
+        event: &str,
+    ) -> Result<(), &'static str> {
+        let entry = unsafe { slot.read() };
+        let physical = entry & PAGE_ADDRESS;
+        let before = self.available_pages();
+        let (replacement, mode) = if self.shared_frames.contains(physical) {
+            let frame = self.frames.allocate()?;
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    direct_pointer(physical),
+                    direct_pointer(frame.0),
+                    PAGE_SIZE as usize,
+                );
+            }
+            (frame.0, "copy")
+        } else {
+            (physical, "reuse")
+        };
+        unsafe { slot.write(replacement | (entry & !(PAGE_ADDRESS | COW)) | WRITABLE) };
+        if read_cr3() == root.physical_address() {
+            invalidate(address);
+        }
+        if replacement != physical {
+            self.release_user_frame(Frame(physical));
+        }
+        let address = address & !(PAGE_SIZE - 1);
+        writeln!(Serial, "cow: {event} pid={pid} address={address:#x} mode={mode} pages-before={before} pages-after={}", self.available_pages()).ok();
+        Ok(())
+    }
+
+    pub(crate) fn user_page_present(&self, root: &UserRoot, address: u64) -> bool {
+        self.user_leaf(root.physical_address(), address, false)
+            .is_some()
+    }
+
+    pub(crate) fn unmap_user_page(&mut self, root: &UserRoot, address: u64) -> bool {
+        assert!((ALIAS_A..USER_END).contains(&address) && address.is_multiple_of(PAGE_SIZE));
+        unsafe {
+            // The root and its low PDPT keep the shared supervisor mapping. Only
+            // detach page tables owned by the PDPT's private user slot.
+            let directory_slot = self.private_directory_slot(root);
+            let directory_entry = directory_slot.read();
+            if directory_entry & PRESENT == 0 {
+                return false;
+            }
+            let directory_frame = directory_entry & PAGE_ADDRESS;
+            let directory = self.table(directory_frame);
+            let table_slot = directory.add(page_index(address, 21));
+            let table_entry = table_slot.read();
+            if table_entry & PRESENT == 0 {
+                return false;
+            }
+            let table_frame = table_entry & PAGE_ADDRESS;
+            let table = self.table(table_frame);
+            let leaf = table.add(page_index(address, 12));
+            let entry = leaf.read();
+            if entry & PRESENT == 0 {
+                return false;
+            }
+            leaf.write(0);
+            let mut freed_tables = [None, None];
+            if table_empty(table) {
+                table_slot.write(0);
+                freed_tables[0] = Some(Frame(table_frame));
+                if table_empty(directory) {
+                    directory_slot.write(0);
+                    freed_tables[1] = Some(Frame(directory_frame));
+                }
+            }
+            if read_cr3() == root.physical_address() {
+                invalidate(address);
+            }
+            self.release_user_frame(Frame(entry & PAGE_ADDRESS));
+            for frame in freed_tables.into_iter().flatten() {
+                self.frames.release(frame);
+            }
+        }
+        true
+    }
+
     pub(crate) fn copy_from_user(
         &self,
         root: u64,
         address: u64,
         destination: &mut [u8],
     ) -> Result<(), ()> {
+        if read_cr3() != root {
+            return Err(());
+        }
+        self.copy_from_root(root, address, destination)
+    }
+
+    pub(crate) fn copy_from_task(
+        &self,
+        root: &UserRoot,
+        address: u64,
+        destination: &mut [u8],
+    ) -> Result<(), ()> {
+        self.copy_from_root(root.physical_address(), address, destination)
+    }
+
+    fn copy_from_root(&self, root: u64, address: u64, destination: &mut [u8]) -> Result<(), ()> {
         let mut copied = 0;
-        for (pointer, count) in self.user_chunks(root, address, destination.len(), false)? {
-            let pointer = pointer.ok_or(())?;
+        for (address, count) in self.user_chunks(root, address, destination.len())? {
+            let slot = self.user_leaf(root, address, false).ok_or(())?;
             // The walker checks each present user mapping and the in-page bounds.
             unsafe {
                 core::ptr::copy_nonoverlapping(
-                    pointer,
+                    direct_pointer((slot.read() & PAGE_ADDRESS) + address % PAGE_SIZE),
                     destination.as_mut_ptr().add(copied),
                     count,
                 );
@@ -268,18 +464,46 @@ impl Memory {
         Ok(())
     }
 
-    pub(crate) fn copy_to_user(&self, root: u64, address: u64, source: &[u8]) -> Result<(), ()> {
-        let chunks = self.user_chunks(root, address, source.len(), true)?;
-        if chunks.clone().any(|(pointer, _)| pointer.is_none()) {
+    pub(crate) fn copy_to_task(
+        &mut self,
+        root: &UserRoot,
+        address: u64,
+        source: &[u8],
+        pid: u64,
+    ) -> Result<(), ()> {
+        let physical_root = root.physical_address();
+        let chunks = self.user_chunks(physical_root, address, source.len())?;
+        let mut copies = 0;
+        for (address, _) in chunks.clone() {
+            let slot = self.user_leaf(physical_root, address, true).ok_or(())?;
+            let entry = unsafe { slot.read() };
+            if entry & (WRITABLE | COW) == 0 {
+                return Err(());
+            }
+            if entry & COW != 0 && self.shared_frames.contains(entry & PAGE_ADDRESS) {
+                copies += 1;
+            }
+        }
+        if copies > self.available_pages() {
             return Err(());
         }
-        // The caller holds the active task with interrupts masked. Its mappings
-        // stay fixed between validation and copying, including across pages.
+        // The boot CPU owns the task and allocator through both passes. Every
+        // destination is checked and all required private frames are available.
         let mut copied = 0;
-        for (pointer, count) in chunks {
-            let pointer = pointer.expect("validated user page");
+        for (address, count) in chunks {
+            let slot = self
+                .user_leaf(physical_root, address, true)
+                .expect("validated user page");
+            if unsafe { slot.read() } & COW != 0 {
+                self.make_cow_writable(root, pid, address, slot, "copyout")
+                    .expect("preflighted COW frames");
+            }
             unsafe {
-                core::ptr::copy_nonoverlapping(source.as_ptr().add(copied), pointer, count);
+                core::ptr::copy_nonoverlapping(
+                    source.as_ptr().add(copied),
+                    direct_pointer((slot.read() & PAGE_ADDRESS) + address % PAGE_SIZE),
+                    count,
+                );
             }
             copied += count;
         }
@@ -291,10 +515,9 @@ impl Memory {
         root: u64,
         address: u64,
         length: usize,
-        writable: bool,
-    ) -> Result<impl Iterator<Item = (Option<*mut u8>, usize)> + Clone + '_, ()> {
+    ) -> Result<impl Iterator<Item = (u64, usize)> + Clone + use<>, ()> {
         let end = address.checked_add(length as u64).ok_or(())?;
-        if address < ALIAS_A || end > USER_END || read_cr3() != root || root == self.root {
+        if address < ALIAS_A || end > USER_END || root == self.root {
             return Err(());
         }
         let mut address = address;
@@ -303,24 +526,29 @@ impl Memory {
                 return None;
             }
             let count = (PAGE_SIZE - address % PAGE_SIZE).min(end - address);
-            let pointer = self.user_pointer(root, address, writable);
+            let start = address;
             address += count;
-            Some((pointer, count as usize))
+            Some((start, count as usize))
         }))
     }
 
-    fn user_pointer(&self, root: u64, address: u64, writable: bool) -> Option<*mut u8> {
+    fn user_leaf(&self, root: u64, address: u64, writable: bool) -> Option<*mut u64> {
+        if !(ALIAS_A..USER_END).contains(&address) || root == self.root {
+            return None;
+        }
         let required = PRESENT | USER | if writable { WRITABLE } else { 0 };
         let mut physical = root;
-        for shift in [39, 30, 21, 12] {
-            // CR3 identifies the current task's root. Only the kernel creates its tables.
+        for shift in [39, 30, 21] {
+            // Only the kernel creates user page tables. These accesses use its direct map.
             let entry = unsafe { self.table(physical).add(page_index(address, shift)).read() };
-            if entry & required != required || (shift != 12 && entry & HUGE != 0) {
+            if entry & required != required || entry & HUGE != 0 {
                 return None;
             }
             physical = entry & PAGE_ADDRESS;
         }
-        Some(direct_pointer(physical + address % PAGE_SIZE))
+        let slot = unsafe { self.table(physical).add(page_index(address, 12)) };
+        let entry = unsafe { slot.read() };
+        (entry & (PRESENT | USER) == (PRESENT | USER)).then_some(slot)
     }
 
     pub fn activate_kernel_root(&self) {
@@ -334,7 +562,7 @@ impl Memory {
         unsafe {
             let low = self.table(root.physical_address()).read() & PAGE_ADDRESS;
             // Only PDPT slot 1 owns private mappings. Slot 0 is shared with the kernel.
-            let private = self.table(low).add(1).read();
+            let private = self.private_directory_slot(&root).read();
             if private & PRESENT != 0 {
                 self.release_subtree(private & PAGE_ADDRESS, 2);
             }
@@ -350,13 +578,82 @@ impl Memory {
             if entry & PRESENT != 0 {
                 let child = entry & PAGE_ADDRESS;
                 if levels == 1 {
-                    self.frames.release(Frame(child));
+                    self.release_user_frame(Frame(child));
                 } else {
                     self.release_subtree(child, levels - 1);
                 }
             }
         }
         self.frames.release(Frame(physical));
+    }
+
+    fn release_user_frame(&mut self, frame: Frame) {
+        if self.shared_frames.release(frame.0) {
+            self.frames.release(frame);
+        }
+    }
+
+    pub(crate) fn reserve_backing(&mut self) -> Option<BackingId> {
+        self.backings.reserve()
+    }
+
+    pub(crate) fn retain_backing(&mut self, id: BackingId) {
+        self.backings.get_mut(id).regions += 1;
+    }
+
+    pub(crate) fn release_backing(&mut self, id: BackingId) -> usize {
+        let (remaining, dropped) = self.backings.release(id);
+        if let Some(backing) = dropped {
+            for frame in backing.frames.into_iter().flatten() {
+                self.release_user_frame(Frame(frame.get()));
+            }
+        }
+        remaining
+    }
+
+    pub(crate) fn map_shared_page(
+        &mut self,
+        root: &UserRoot,
+        address: u64,
+        writable: bool,
+        id: BackingId,
+        offset: usize,
+    ) -> Result<(u64, bool), &'static str> {
+        assert!((ALIAS_A..USER_END).contains(&address) && address.is_multiple_of(PAGE_SIZE));
+        if !self.nx_enabled {
+            return Err("CPU does not support non-executable pages");
+        }
+        let existing = self.backings.get_mut(id).frames[offset];
+        let physical = match existing {
+            Some(frame) => frame.get(),
+            None => {
+                let frame = self.frames.allocate()?;
+                unsafe { direct_pointer(frame.0).write_bytes(0, PAGE_SIZE as usize) };
+                frame.0
+            }
+        };
+        if let Err(error) = self.shared_frames.retain(physical) {
+            if existing.is_none() {
+                self.frames.release(Frame(physical));
+            }
+            return Err(error);
+        }
+        let flags = USER | NX | SHARED | if writable { WRITABLE } else { 0 };
+        if let Err(error) = self.map(root.physical_address(), address, physical, flags) {
+            self.release_user_frame(Frame(physical));
+            if existing.is_none() {
+                self.frames.release(Frame(physical));
+            }
+            return Err(error);
+        }
+        if existing.is_none() {
+            self.backings.get_mut(id).frames[offset] =
+                Some(core::num::NonZeroU64::new(physical).expect("allocated nonzero frame"));
+        }
+        if read_cr3() == root.physical_address() {
+            invalidate(address);
+        }
+        Ok((physical, existing.is_none()))
     }
 
     fn install_aliases(&mut self) -> Result<Frame, &'static str> {
@@ -504,6 +801,18 @@ impl Memory {
 
 fn page_index(address: u64, shift: u64) -> usize {
     ((address >> shift) & 0x1ff) as usize
+}
+
+fn fork_entry(entry: u64) -> u64 {
+    if entry & (WRITABLE | SHARED) == WRITABLE {
+        (entry & !WRITABLE) | COW
+    } else {
+        entry
+    }
+}
+
+unsafe fn table_empty(table: *const u64) -> bool {
+    (0..512).all(|index| table.add(index).read() & PRESENT == 0)
 }
 
 fn direct_pointer(physical: u64) -> *mut u8 {

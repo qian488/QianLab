@@ -143,3 +143,48 @@ python os/build.py process-test --release
 ```
 
 在 initramfs 启动模式下，用户程序可以用 `spawn` 从归档启动子进程，得到 PID，再通过 `wait` 等待其退出。实验覆盖独立地址空间和描述符表、退出状态、异常终止与资源回收。测试生成的归档和日志在 `os/target/process/` 的相应构建目录。 [系统调用约定与验证原理](../docs/experiments/process-lifecycle.md)
+
+## 匿名管道
+
+```sh
+python os/build.py pipe-test
+python os/build.py pipe-test --release
+```
+
+用户程序用 `pipe` 创建一对描述符，再用 `spawn_with_fd` 把其中一个端点交给子进程。QEMU 验证阻塞读取、阻塞写入、环形回绕和端点退出。宿主根据串口状态注入按键，日志保存在 `os/target/pipe/` 下。 [系统调用约定、实验判据和原理](../docs/experiments/anonymous-pipe.md)
+
+## 用 exec 替换进程映像
+
+```sh
+python os/build.py exec-test
+python os/build.py exec-test --release
+```
+
+`exec` 为原 PID 装载新 ELF 并生成入口参数栈。父进程通过管道收到新程序的结果，再通过 `wait` 取得原 PID 的退出状态。同一测试镜像在 3 MiB 与 4 MiB 的 QEMU 中运行，观察装载失败与成功时的页数及描述符行为。两种内存配置的串口日志保存在 `os/target/exec/` 下。 [系统调用约定、实验判据和原理](../docs/experiments/exec.md)
+
+## 匿名内存与按需分配
+
+```sh
+python os/build.py vmem-test
+python os/build.py vmem-test --release
+```
+
+`map_anon` 保留进程的虚拟地址范围。ring 3 程序首次读写时，CPU 产生缺页，内核为该页分配内存后恢复原指令。`unmap` 回收驻留页和空页表。串口日志保存在 `os/target/vmem/` 下。 [系统调用约定、缺页错误码和实验判据](../docs/experiments/demand-paging.md)
+
+## fork 与写时复制
+
+```sh
+python os/build.py fork-test
+python os/build.py fork-test --release
+```
+
+常规 QEMU 对照比较建立子进程、子进程写共享页及父进程复用独占帧时的页数。3 MiB 对照令子页表创建耗尽物理帧，再释放一段匿名内存重试。串口记录保存在 `os/target/fork/` 下。 [系统调用约定、页表原理和实测结果](../docs/experiments/fork-cow.md)
+
+## 匿名共享内存
+
+```sh
+python os/build.py shmem-test
+python os/build.py shmem-test --release
+```
+
+共享匿名区通过 `fork` 继承同一个匿名对象。QEMU 对照同一次 `fork` 后共享与私有写入的行为，并验证父子先后缺页时映射同一物理帧。串口记录位于 `os/target/shmem/`。 [共享对象、缺页与回收](../docs/experiments/shared-memory.md)
