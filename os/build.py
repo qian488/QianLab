@@ -15,7 +15,9 @@ import tempfile
 import time
 
 import elf_test
+import fs_test
 import keyboard_test
+import process_test
 import scheduler_test
 
 
@@ -30,6 +32,7 @@ MEMORY_IMAGE = TARGET_DIR / "memory.img"
 NATIVE_IMAGE = TARGET_DIR / "native.img"
 SCHEDULER_IMAGE = TARGET_DIR / "scheduler.img"
 ELF_IMAGE = TARGET_DIR / "elf.img"
+INITRAMFS_IMAGE = TARGET_DIR / "initramfs.img"
 DEFAULT_CARTRIDGE = HERE.parent / "examples" / "lantern.qian"
 BOOT_LINES = (
     "Hello OS",
@@ -71,7 +74,8 @@ def check(require_qemu):
 
 
 def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, native_programs=None,
-          scheduler_lab=False, keyboard_case=None, elf_programs=None, elf_failure_test=False):
+          scheduler_lab=False, keyboard_case=None, elf_programs=None, elf_failure_test=False,
+          initramfs=None):
     profile = "release" if release else "debug"
     image = CONSOLE_IMAGE if cartridge else IMAGE
     if replay:
@@ -86,6 +90,10 @@ def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, nativ
         image = TARGET_DIR / f"keyboard-{keyboard_case}.img"
     if elf_programs is not None:
         image = ELF_IMAGE
+    if initramfs is not None:
+        if not 0 < initramfs.stat().st_size <= 512 * 1024:
+            raise RuntimeError("Initramfs archive must contain 1 to 524288 bytes")
+        image = INITRAMFS_IMAGE
     environment = os.environ.copy()
     environment.pop("QIAN_OS_CARTRIDGE", None)
     environment.pop("QIAN_OS_REPLAY", None)
@@ -95,6 +103,7 @@ def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, nativ
     environment.pop("QIAN_OS_KEYBOARD_CASE", None)
     environment.pop("QIAN_OS_ELF_PROGRAMS", None)
     environment.pop("QIAN_OS_ELF_FAILURE_TEST", None)
+    environment.pop("QIAN_OS_INITRAMFS", None)
     if cartridge:
         environment["QIAN_OS_CARTRIDGE"] = str(cartridge)
     if replay:
@@ -111,6 +120,8 @@ def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, nativ
         environment["QIAN_OS_ELF_PROGRAMS"] = str(elf_programs)
     if elf_failure_test:
         environment["QIAN_OS_ELF_FAILURE_TEST"] = "1"
+    if initramfs is not None:
+        environment["QIAN_OS_INITRAMFS"] = str(initramfs.resolve())
     # Cargo passes trailing rustc arguments only to the kernel binary. The host
     # compiler and build scripts keep their normal linker configuration.
     command = ["cargo", "rustc", "--locked", "--target", TARGET, "--target-dir", str(TARGET_DIR)]
@@ -545,7 +556,8 @@ def replay_masks(value):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["check", "build", "run", "smoke", "replay", "memory-test",
-                                           "native-test", "scheduler-test", "keyboard-test", "elf-test", "clean"],
+                                           "native-test", "scheduler-test", "keyboard-test", "elf-test", "fs-test",
+                                           "process-test", "clean"],
                         nargs="?", default="check")
     parser.add_argument("--release", action="store_true")
     parser.add_argument("--count", type=int, choices=range(1, 21), default=5, metavar="1..20")
@@ -559,6 +571,8 @@ def main():
                         help="also compare native-test with a Linux x86-64 ELF linked by cc")
     parser.add_argument("--elf", type=Path, metavar="FILE.elf",
                         help="boot a statically linked QianOS ELF64 user program with run")
+    parser.add_argument("--initramfs", type=Path, metavar="FILE.cpio",
+                        help="boot /bin/init from an uncompressed cpio newc archive with run")
     args = parser.parse_args()
     if args.action == "replay" and args.buttons is None:
         parser.error("replay requires --buttons MASK,MASK,...")
@@ -572,6 +586,8 @@ def main():
         parser.error("--source and --linux require native-test")
     if args.elf is not None and (args.action != "run" or args.cartridge is not None):
         parser.error("--elf requires run and cannot be used with --cartridge")
+    if args.initramfs is not None and (args.action != "run" or args.cartridge is not None or args.elf is not None):
+        parser.error("--initramfs requires run and cannot be combined with --elf or --cartridge")
     if args.linux and (sys.platform != "linux" or platform.machine() != "x86_64"):
         parser.error("--linux requires a Linux x86-64 host")
     try:
@@ -582,7 +598,7 @@ def main():
                 shutil.rmtree(TARGET_DIR)
             return 0
         objcopy = check(args.action in ("run", "smoke", "replay", "memory-test", "native-test",
-                                      "scheduler-test", "keyboard-test", "elf-test"))
+                                      "scheduler-test", "keyboard-test", "elf-test", "fs-test", "process-test"))
         if args.action == "check":
             print(f"Build tools ready for {TARGET}")
             return 0
@@ -609,6 +625,20 @@ def main():
             elf_test.verify(image_for_cases, args.release, TARGET_DIR, qemu_monitor, wait_for,
                             linker=linker)
             return 0
+        if args.action in ("fs-test", "process-test"):
+            def image_for_archive(archive):
+                return build(args.release, objcopy, initramfs=archive)
+
+            linker = objcopy.with_name("rust-lld.exe" if os.name == "nt" else "rust-lld")
+            if not linker.is_file():
+                raise RuntimeError(f"Rust ELF linker not found: {linker}")
+            if args.action == "fs-test":
+                fs_test.verify(image_for_archive, args.release, TARGET_DIR, qemu_monitor,
+                               wait_for, linker=linker)
+            else:
+                process_test.verify(image_for_archive, args.release, TARGET_DIR, qemu_monitor,
+                                    wait_for, linker=linker, qmp_command=qmp_command)
+            return 0
         if args.elf is not None:
             with args.elf.open("rb") as source:
                 program = source.read(256 * 1024 + 1)
@@ -624,7 +654,8 @@ def main():
             if args.cartridge.suffix not in (".qbc", ".qian") or not args.cartridge.is_file():
                 raise RuntimeError("Cartridge must be a .qian source file or .qbc bytecode file")
         image = build(args.release, objcopy, args.cartridge, args.buttons,
-                      memory_lab=args.action == "memory-test", scheduler_lab=args.action == "scheduler-test")
+                      memory_lab=args.action == "memory-test", scheduler_lab=args.action == "scheduler-test",
+                      initramfs=args.initramfs)
         if args.action == "run":
             return subprocess.call(qemu_args(image) + ["-serial", "stdio", "-monitor", "none"])
         if args.action == "replay":

@@ -4,6 +4,8 @@ use core::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, null_mut};
 use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::elf::{Elf, STACK_SIZE, STACK_TOP};
+use crate::files::Files;
+use crate::initramfs::Archive;
 use crate::memory::{Memory, UserRoot};
 use crate::{interrupts, Serial};
 
@@ -15,7 +17,10 @@ const USER_DATA: u64 = 0x4000_4000;
 const PAGE: usize = 4096;
 const TSS_SIZE: usize = 104;
 const SAVED_RDI: usize = 9;
+const SAVED_RSI: usize = 10;
+const SAVED_RDX: usize = 11;
 const SAVED_RAX: usize = 14;
+const MAX_SPAWN_PATH: usize = 256;
 
 #[repr(C, packed)]
 struct GdtPointer {
@@ -108,9 +113,43 @@ impl Context {
     }
 }
 
+pub(crate) struct SpawnPath {
+    bytes: [u8; MAX_SPAWN_PATH],
+    length: usize,
+}
+
+impl SpawnPath {
+    fn read(memory: &Memory, root: u64, address: u64, length: u64) -> Result<Self, i64> {
+        if length == 0 {
+            return Err(-22);
+        }
+        if length > MAX_SPAWN_PATH as u64 {
+            return Err(-36);
+        }
+        let mut path = Self {
+            bytes: [0; MAX_SPAWN_PATH],
+            length: length as usize,
+        };
+        let bytes = &mut path.bytes[..path.length];
+        memory
+            .copy_from_user(root, address, bytes)
+            .map_err(|()| -14)?;
+        core::str::from_utf8(bytes).map_err(|_| -22)?;
+        Ok(path)
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.length]).expect("validated spawn path")
+    }
+}
+
+// Keep request storage inline so trapping into the kernel never allocates a path buffer.
+#[allow(clippy::large_enum_variant)]
 pub(crate) enum Slice {
     Preempted { tick: u64, rip: u64, syscalls: u64 },
     Blocked { tick: u64, syscalls: u64 },
+    Spawn(SpawnPath),
+    Wait(u64),
     Finished(Outcome),
 }
 
@@ -119,6 +158,7 @@ pub(crate) struct Task {
     context: Context,
     output: Option<i64>,
     syscalls: u64,
+    files: Files,
 }
 
 impl Task {
@@ -179,7 +219,12 @@ impl Task {
             context: Context::initial(entry, stack),
             output: None,
             syscalls: 0,
+            files: Files::default(),
         })
+    }
+
+    pub(crate) fn set_archive(&mut self, archive: &'static Archive<'static>) {
+        self.files.set_archive(archive);
     }
 
     pub fn root(&self) -> u64 {
@@ -192,22 +237,52 @@ impl Task {
         quantum: u8,
         older_key_waiter: bool,
     ) -> Result<Slice, &'static str> {
+        self.run_slice(memory, quantum, older_key_waiter, false)
+    }
+
+    pub(crate) fn process_slice(
+        &mut self,
+        memory: &Memory,
+        quantum: u8,
+        older_key_waiter: bool,
+    ) -> Result<Slice, &'static str> {
+        self.run_slice(memory, quantum, older_key_waiter, true)
+    }
+
+    fn run_slice(
+        &mut self,
+        memory: &Memory,
+        quantum: u8,
+        older_key_waiter: bool,
+        process_calls: bool,
+    ) -> Result<Slice, &'static str> {
         let mut state = RunState {
             output: self.output,
             syscalls: self.syscalls,
             ticks_left: quantum,
             scheduled: true,
             older_key_waiter,
+            process_calls,
             ..RunState::default()
         };
-        let result = execute(memory, &self.root, &mut self.context, &mut state);
+        let result = execute(
+            memory,
+            &self.root,
+            &mut self.context,
+            &mut self.files,
+            &mut state,
+        );
         self.output = state.output;
         self.syscalls = state.syscalls;
         result
     }
 
     pub fn deliver_key(&mut self, code: u8) {
-        self.context.registers[SAVED_RAX] = u64::from(code);
+        self.return_syscall(i64::from(code));
+    }
+
+    pub(crate) fn return_syscall(&mut self, value: i64) {
+        self.context.registers[SAVED_RAX] = value as u64;
     }
 
     pub fn release(self, memory: &mut Memory) {
@@ -218,18 +293,16 @@ impl Task {
 #[derive(Default)]
 struct RunState {
     output: Option<i64>,
-    stop: Option<Stop>,
+    stop: Option<Slice>,
     context: *mut Context,
+    memory: *const Memory,
+    root: u64,
+    files: *mut Files,
     ticks_left: u8,
     syscalls: u64,
     scheduled: bool,
     older_key_waiter: bool,
-}
-
-enum Stop {
-    Preempted(u64),
-    Blocked(u64),
-    Finished(Outcome),
+    process_calls: bool,
 }
 
 pub fn init() {
@@ -283,11 +356,15 @@ fn program(
 
 fn run(memory: &Memory, root: &UserRoot) -> Result<Outcome, &'static str> {
     let mut context = Context::initial(USER_CODE, USER_STACK + PAGE as u64);
+    let mut files = Files::default();
     let mut state = RunState::default();
-    match execute(memory, root, &mut context, &mut state)? {
+    match execute(memory, root, &mut context, &mut files, &mut state)? {
         Slice::Finished(outcome) => Ok(outcome),
         Slice::Preempted { .. } => Err("a synchronous user program was preempted"),
         Slice::Blocked { .. } => Err("a synchronous user program was blocked"),
+        Slice::Spawn(_) | Slice::Wait(_) => {
+            Err("a synchronous user program requested process work")
+        }
     }
 }
 
@@ -295,10 +372,14 @@ fn execute(
     memory: &Memory,
     root: &UserRoot,
     context: &mut Context,
+    files: &mut Files,
     state: &mut RunState,
 ) -> Result<Slice, &'static str> {
     let context = &raw mut *context;
     state.context = context;
+    state.memory = memory;
+    state.root = root.physical_address();
+    state.files = files;
     ACTIVE_RUN
         .compare_exchange(
             null_mut(),
@@ -307,27 +388,15 @@ fn execute(
             Ordering::Acquire,
         )
         .map_err(|_| "a ring 3 program is already running")?;
-    unsafe { qian_enter_task(context, root.physical_address(), memory.root()) };
+    unsafe { qian_enter_task(context, state.root, memory.root()) };
     ACTIVE_RUN.store(null_mut(), Ordering::Release);
     if crate::memory::read_cr3() != memory.root() {
         return Err("return from ring 3 did not restore kernel CR3");
     }
-    match state
+    state
         .stop
         .take()
-        .ok_or("user context resumed the kernel without an outcome")?
-    {
-        Stop::Preempted(tick) => Ok(Slice::Preempted {
-            tick,
-            rip: unsafe { (*context).rip },
-            syscalls: state.syscalls,
-        }),
-        Stop::Blocked(tick) => Ok(Slice::Blocked {
-            tick,
-            syscalls: state.syscalls,
-        }),
-        Stop::Finished(outcome) => Ok(Slice::Finished(outcome)),
-    }
+        .ok_or("user context resumed the kernel without an outcome")
 }
 
 pub(crate) fn built_in_body(
@@ -428,7 +497,7 @@ pub(crate) fn record_fault(vector: u64, error: u64, rip: u64, cr2: Option<u64>) 
     }
     // The boot CPU owns the context, and its interrupt gate masks external interrupts.
     unsafe {
-        (*state).stop = Some(Stop::Finished(Outcome::Fault {
+        (*state).stop = Some(Slice::Finished(Outcome::Fault {
             vector,
             error,
             rip,
@@ -452,7 +521,11 @@ pub(crate) unsafe fn on_user_tick(tick: u64, frame: *const Context) -> bool {
     // The interrupt gate excludes another interrupt on this CPU. Copy the
     // entire initialized frame off the shared TSS stack before rescheduling.
     copy_nonoverlapping(frame, state.context, 1);
-    state.stop = Some(Stop::Preempted(tick));
+    state.stop = Some(Slice::Preempted {
+        tick,
+        rip: (*frame).rip,
+        syscalls: state.syscalls,
+    });
     true
 }
 
@@ -475,7 +548,7 @@ extern "C" fn qian_user_dispatch(frame: *mut Context) -> bool {
         }
         0 => -22,
         1 => {
-            state.stop = Some(Stop::Finished(Outcome::Exit {
+            state.stop = Some(Slice::Finished(Outcome::Exit {
                 status: argument,
                 output: state.output,
             }));
@@ -496,11 +569,42 @@ extern "C" fn qian_user_dispatch(frame: *mut Context) -> bool {
             } else if state.scheduled {
                 // The CPU saved the instruction after INT 0x80. Delivery fills its RAX.
                 unsafe { copy_nonoverlapping(frame, state.context, 1) };
-                state.stop = Some(Stop::Blocked(interrupts::ticks()));
+                state.stop = Some(Slice::Blocked {
+                    tick: interrupts::ticks(),
+                    syscalls: state.syscalls,
+                });
                 return true;
             } else {
                 -11
             }
+        }
+        4..=6 => {
+            // These pointers borrow from execute until this user slice ends.
+            let (memory, files) = unsafe { (&*state.memory, &mut *state.files) };
+            let second = frame.registers[SAVED_RSI];
+            let third = frame.registers[SAVED_RDX];
+            match number {
+                4 => files.open(memory, state.root, argument, second),
+                5 => files.read(memory, state.root, argument, second, third),
+                _ => files.close(argument),
+            }
+        }
+        7 if state.process_calls => {
+            let memory = unsafe { &*state.memory };
+            let length = frame.registers[SAVED_RSI];
+            match SpawnPath::read(memory, state.root, argument, length) {
+                Ok(path) => {
+                    unsafe { copy_nonoverlapping(frame, state.context, 1) };
+                    state.stop = Some(Slice::Spawn(path));
+                    return true;
+                }
+                Err(error) => error,
+            }
+        }
+        8 if state.process_calls => {
+            unsafe { copy_nonoverlapping(frame, state.context, 1) };
+            state.stop = Some(Slice::Wait(argument));
+            return true;
         }
         _ => -38,
     };

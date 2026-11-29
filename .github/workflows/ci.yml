@@ -86,6 +86,8 @@ jobs:
       - run: /tmp/qian-memory-regions
       - run: rustc --edition=2021 --test os/src/elf.rs -o /tmp/qian-elf-parser
       - run: /tmp/qian-elf-parser
+      - run: rustc --edition=2021 --test os/src/initramfs.rs -o /tmp/qian-initramfs-parser
+      - run: /tmp/qian-initramfs-parser
       - run: python os/build.py memory-test
       - run: python os/build.py memory-test --release
       - run: python os/build.py native-test
@@ -96,6 +98,10 @@ jobs:
       - run: python os/build.py keyboard-test --release
       - run: python os/build.py elf-test
       - run: python os/build.py elf-test --release
+      - run: python os/build.py fs-test
+      - run: python os/build.py fs-test --release
+      - run: python os/build.py process-test
+      - run: python os/build.py process-test --release
       - run: python os/build.py smoke --count 5
       - run: python os/build.py smoke --count 5 --release
       - run: cargo build -p qian-cli --locked
@@ -114,6 +120,7 @@ jobs:
             os/target/scheduler.img
             os/target/keyboard-*.img
             os/target/elf.img
+            os/target/initramfs.img
             os/target/console.img
             os/target/smoke/
             os/target/memory/
@@ -121,6 +128,8 @@ jobs:
             os/target/scheduler/
             os/target/keyboard/
             os/target/elf/
+            os/target/fs/
+            os/target/process/
             os/target/replay/
             target/lantern.qbc
           if-no-files-found: ignore

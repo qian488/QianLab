@@ -246,6 +246,83 @@ impl Memory {
         Ok(pointer)
     }
 
+    pub(crate) fn copy_from_user(
+        &self,
+        root: u64,
+        address: u64,
+        destination: &mut [u8],
+    ) -> Result<(), ()> {
+        let mut copied = 0;
+        for (pointer, count) in self.user_chunks(root, address, destination.len(), false)? {
+            let pointer = pointer.ok_or(())?;
+            // The walker checks each present user mapping and the in-page bounds.
+            unsafe {
+                core::ptr::copy_nonoverlapping(
+                    pointer,
+                    destination.as_mut_ptr().add(copied),
+                    count,
+                );
+            }
+            copied += count;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn copy_to_user(&self, root: u64, address: u64, source: &[u8]) -> Result<(), ()> {
+        let chunks = self.user_chunks(root, address, source.len(), true)?;
+        if chunks.clone().any(|(pointer, _)| pointer.is_none()) {
+            return Err(());
+        }
+        // The caller holds the active task with interrupts masked. Its mappings
+        // stay fixed between validation and copying, including across pages.
+        let mut copied = 0;
+        for (pointer, count) in chunks {
+            let pointer = pointer.expect("validated user page");
+            unsafe {
+                core::ptr::copy_nonoverlapping(source.as_ptr().add(copied), pointer, count);
+            }
+            copied += count;
+        }
+        Ok(())
+    }
+
+    fn user_chunks(
+        &self,
+        root: u64,
+        address: u64,
+        length: usize,
+        writable: bool,
+    ) -> Result<impl Iterator<Item = (Option<*mut u8>, usize)> + Clone + '_, ()> {
+        let end = address.checked_add(length as u64).ok_or(())?;
+        if address < ALIAS_A || end > USER_END || read_cr3() != root || root == self.root {
+            return Err(());
+        }
+        let mut address = address;
+        Ok(core::iter::from_fn(move || {
+            if address == end {
+                return None;
+            }
+            let count = (PAGE_SIZE - address % PAGE_SIZE).min(end - address);
+            let pointer = self.user_pointer(root, address, writable);
+            address += count;
+            Some((pointer, count as usize))
+        }))
+    }
+
+    fn user_pointer(&self, root: u64, address: u64, writable: bool) -> Option<*mut u8> {
+        let required = PRESENT | USER | if writable { WRITABLE } else { 0 };
+        let mut physical = root;
+        for shift in [39, 30, 21, 12] {
+            // CR3 identifies the current task's root. Only the kernel creates its tables.
+            let entry = unsafe { self.table(physical).add(page_index(address, shift)).read() };
+            if entry & required != required || (shift != 12 && entry & HUGE != 0) {
+                return None;
+            }
+            physical = entry & PAGE_ADDRESS;
+        }
+        Some(direct_pointer(physical + address % PAGE_SIZE))
+    }
+
     pub fn activate_kernel_root(&self) {
         unsafe { write_cr3(self.root) };
     }

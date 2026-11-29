@@ -124,3 +124,22 @@ python os/build.py run --release --elf path/to/program.elf
 装载器接受使用 QianOS `int 0x80` ABI 的小端 x86-64 静态 `ET_EXEC` 文件。当前上限为 256 KiB、16 个程序头和 256 个装载页。装载器先校验入口和 `PT_LOAD`，再分配和映射用户页，按文件提供的入口进入 ring 3。未由文件填充的段内存初始为零，包括 `.bss`。栈使用独立的可写不可执行页，并保留一页保护区。
 
 测试用 NASM 和 Rust 工具链的 `rust-lld` 独立链接程序。用例覆盖跨页代码与数据、`.bss`、非法 ELF 拒绝、CPU 页权限和装载中途的物理页耗尽。串口日志位于 `os/target/elf/debug/serial.log` 和 `os/target/elf/release/serial.log`。 [样例汇编](tests/elf/program.asm) · [链接脚本](tests/elf/program.ld)
+
+## 只读 initramfs
+
+```sh
+python os/build.py fs-test
+python os/build.py fs-test --release
+python os/build.py run --release --initramfs os/target/fs/release/initramfs.cpio
+```
+
+内核读取内嵌的未压缩 cpio `newc` 归档，并从 `/bin/init` 装载使用 QianOS ABI 的静态 ELF64。测试生成的归档和串口日志保存在 `os/target/fs/` 的相应构建目录。自备归档可使用同一个 `run --initramfs` 入口，实际归档大小还受 BIOS 镜像装载窗口约束。 [文件 ABI、实验判据和实现原理](../docs/experiments/initramfs.md)
+
+## 按路径启动子进程
+
+```sh
+python os/build.py process-test
+python os/build.py process-test --release
+```
+
+在 initramfs 启动模式下，用户程序可以用 `spawn` 从归档启动子进程，得到 PID，再通过 `wait` 等待其退出。实验覆盖独立地址空间和描述符表、退出状态、异常终止与资源回收。测试生成的归档和日志在 `os/target/process/` 的相应构建目录。 [系统调用约定与验证原理](../docs/experiments/process-lifecycle.md)

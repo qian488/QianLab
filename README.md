@@ -74,6 +74,8 @@ python os/build.py native-test --release
 python os/build.py scheduler-test --release
 python os/build.py keyboard-test --release
 python os/build.py elf-test --release
+python os/build.py fs-test --release
+python os/build.py process-test --release
 cargo run -p qian-cli -- native crates/qian-cli/tests/fixtures/native-sum.qian -o target/sum.asm
 cargo run -p qian-raster -- scene web/playground/pixel-orbit.qian 16 target/orbit.ppm
 ```
@@ -87,4 +89,8 @@ cargo run -p qian-raster -- scene web/playground/pixel-orbit.qian 16 target/orbi
 `keyboard-test` 验证用户任务可在读取键盘时阻塞，并由 PS/2 按键中断唤醒。 [阻塞式键盘读取](os/README.md#阻塞式键盘读取)
 
 `elf-test` 验证静态 ELF64 的入口、跨页段、`.bss` 清零、页权限和分配失败回收。用 `run --elf` 可以加载独立链接的 QianOS 用户程序。 [静态 ELF64 程序](os/README.md#静态-elf64-程序)
+
+`fs-test` 从只读 initramfs 启动 `/bin/init`，验证用户程序按路径打开文件、跨页读取并关闭文件描述符。 [实验与原理](docs/experiments/initramfs.md)
+
+`process-test` 验证 `/bin/init` 能按路径启动子进程、等待指定 PID，并在子进程退出或发生异常后恢复运行。 [进程生命周期实验](docs/experiments/process-lifecycle.md)
 

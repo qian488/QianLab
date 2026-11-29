@@ -23,6 +23,7 @@ pub(crate) fn run_elf(memory: &mut Memory, mut task: Task) -> Result<Outcome, &'
                 interrupts::idle_until_key();
             },
             Ok(Slice::Finished(outcome)) => break Ok(outcome),
+            Ok(Slice::Spawn(_) | Slice::Wait(_)) => break Err("unexpected process request"),
             Err(error) => break Err(error),
         }
     };
@@ -227,6 +228,7 @@ fn round_robin<const N: usize>(
                     }
                     check_outcome(prefix, program, outcome)?;
                 }
+                Slice::Spawn(_) | Slice::Wait(_) => return Err("unexpected process request"),
             }
         }
         if waiting.iter().any(Option::is_some)

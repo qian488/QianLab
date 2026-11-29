@@ -10,8 +10,11 @@ mod console;
 mod demo;
 mod elf;
 mod elf_lab;
+mod files;
+mod initramfs;
 mod interrupts;
 mod memory;
+mod process;
 mod scheduler;
 mod screen;
 mod user;
@@ -19,6 +22,7 @@ mod user;
 const NATIVE_PROGRAMS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/native-programs.bin"));
 const KEYBOARD_CASE: &str = env!("QIAN_OS_KEYBOARD_CASE");
 const ELF_PROGRAMS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/elf-programs.bin"));
+const INITRAMFS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/initramfs.cpio"));
 
 global_asm!(
     ".section .text.entry,\"ax\",@progbits",
@@ -73,10 +77,18 @@ extern "C" fn kernel_main() -> ! {
         || !KEYBOARD_CASE.is_empty()
         || !NATIVE_PROGRAMS.is_empty()
         || !ELF_PROGRAMS.is_empty()
+        || !INITRAMFS.is_empty()
     {
         user::init();
     }
     interrupts::enable();
+
+    if !INITRAMFS.is_empty() {
+        if let Err(error) = boot_initramfs(&mut memory) {
+            writeln!(Serial, "fs: error {error}").ok();
+        }
+        halt();
+    }
 
     if cfg!(scheduler_lab) {
         lab_result(scheduler::verify(&mut memory));
@@ -146,6 +158,48 @@ fn lab_result<T>(result: Result<T, &'static str>) -> T {
             halt();
         }
     }
+}
+
+fn boot_initramfs(memory: &mut memory::Memory) -> Result<(), &'static str> {
+    use core::cell::OnceCell;
+
+    static mut ARCHIVE: OnceCell<initramfs::Archive<'static>> = OnceCell::new();
+    let parsed = initramfs::Archive::parse(INITRAMFS)?;
+    // Only the boot CPU initializes this archive. The index stays alive once mounted.
+    let archive = &raw const ARCHIVE;
+    let archive: &'static _ = unsafe { &*archive }.get_or_init(|| parsed);
+    let init = archive.find("/bin/init")?;
+    let pages = memory.available_pages();
+    writeln!(Serial, "fs: boot path={} pages={pages}", init.path).ok();
+    let task = user::Task::from_elf(memory, init.data)?;
+    let outcome = process::run(memory, task, archive)?;
+    if memory.available_pages() != pages {
+        return Err("initramfs process leaked a page");
+    }
+    match outcome {
+        user::Outcome::Exit {
+            status,
+            output: Some(value),
+        } => {
+            writeln!(
+                Serial,
+                "fs: complete status={status} output={value} pages={pages}"
+            )
+            .ok();
+        }
+        user::Outcome::Exit {
+            status,
+            output: None,
+        } => {
+            writeln!(
+                Serial,
+                "fs: complete status={status} output=none pages={pages}"
+            )
+            .ok();
+        }
+        user::Outcome::Fault { .. } => return Err("initramfs process faulted"),
+    }
+    Ok(())
 }
 
 fn memory_lab(memory: &mut memory::Memory) -> ! {

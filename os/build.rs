@@ -49,6 +49,15 @@ fn main() {
         None => Vec::new(),
     };
     fs::write(out.join("elf-programs.bin"), programs).expect("embed ELF programs");
+    println!("cargo:rerun-if-env-changed=QIAN_OS_INITRAMFS");
+    let archive = match env::var_os("QIAN_OS_INITRAMFS").map(PathBuf::from) {
+        Some(path) => {
+            println!("cargo:rerun-if-changed={}", path.display());
+            fs::read(path).expect("read initramfs archive")
+        }
+        None => Vec::new(),
+    };
+    fs::write(out.join("initramfs.cpio"), archive).expect("embed initramfs archive");
 
     println!("cargo:rerun-if-env-changed=QIAN_OS_CARTRIDGE");
     let embedded = out.join("cartridge.qbc");
