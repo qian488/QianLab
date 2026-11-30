@@ -30,7 +30,7 @@ const BSY: u8 = 0x80;
 const DF: u8 = 0x20;
 const DRQ: u8 = 0x08;
 const ERR: u8 = 0x01;
-const POLL_LIMIT: usize = 1_000_000;
+const STATUS_TIMEOUT_TICKS: u64 = 200; // Two seconds on the 100 Hz PIT.
 const SECTOR_SIZE: usize = 512;
 const MAX_REQUEST: usize = 8;
 const EIO: i64 = -5;
@@ -389,9 +389,10 @@ fn write_sector(lba: u32, buffer: &[u8; SECTOR_SIZE]) -> Result<u8, Failure> {
 }
 
 fn wait_status(drq: bool, check_error: bool) -> Result<u8, Failure> {
-    let mut status = 0;
-    for _ in 0..POLL_LIMIT {
-        status = inb(CONTROL);
+    let started = interrupts::ticks();
+    loop {
+        let tick = interrupts::ticks();
+        let status = inb(CONTROL);
         if matches!(status, 0 | 0xff) {
             return Err(Failure::NoDevice);
         }
@@ -406,9 +407,13 @@ fn wait_status(drq: bool, check_error: bool) -> Result<u8, Failure> {
                 return Ok(inb(STATUS));
             }
         }
-        core::hint::spin_loop();
+        if tick.wrapping_sub(started) >= STATUS_TIMEOUT_TICKS {
+            return Err(Failure::Timeout(status));
+        }
+        // These commands run on the boot CPU with the PIT enabled. While the
+        // device is busy, let the next tick wake us for another status check.
+        interrupts::idle_until_event(false, Some(tick));
     }
-    Err(Failure::Timeout(status))
 }
 
 fn delay() {
