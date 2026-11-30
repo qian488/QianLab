@@ -32,6 +32,7 @@ import pipe_test
 import poll_test
 import process_test
 import runtime_disk_test
+import memory_pressure_test
 import scheduler_test
 import shmem_test
 import smp_test
@@ -615,6 +616,7 @@ def main():
         "descriptor-test": descriptor_test,
         "file-mapping-test": file_mapping_test,
         "file-cache-budget-test": file_cache_budget_test,
+        "memory-pressure-test": memory_pressure_test,
         "runtime-disk-test": runtime_disk_test,
         "sync-test": sync_test,
         "storage-test": storage_test,
@@ -623,6 +625,7 @@ def main():
     tests_without_input = {"fs-test", "vmem-test", "file-mapping-test", "runtime-disk-test",
                            "storage-test", "async-disk-test", "execution-test", "paging-test",
                            "sync-test", "file-cache-budget-test"}
+    tests_without_input.add("memory-pressure-test")
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["check", "build", "run", "smoke", "replay", "memory-test",
                                            "native-test", "scheduler-test", "advanced-test", "keyboard-test", "elf-test", "smp-test",

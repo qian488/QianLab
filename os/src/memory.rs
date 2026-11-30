@@ -503,6 +503,17 @@ impl Memory {
         else {
             return false;
         };
+        let roots: alloc::vec::Vec<&UserRoot> = roots.into_iter().collect();
+        for root in &roots {
+            let dirty = self.private_page_slots(root).any(|(_, pte)| unsafe {
+                let entry = pte.read();
+                entry & PAGE_ADDRESS == frame && entry & DIRTY != 0
+            });
+            if dirty {
+                writeln!(Serial, "page-cache: skip-dirty id={id} offset={offset}").ok();
+                return false;
+            }
+        }
         for root in roots {
             loop {
                 let alias = self.private_page_slots(root).find_map(|(address, pte)| {
@@ -531,6 +542,20 @@ impl Memory {
         )
         .ok();
         true
+    }
+
+    /// Reclaim one resident clean file-cache page selected by the backing
+    /// table. This is intentionally a single-page operation so callers can
+    /// retry the allocation that caused pressure and retain deterministic
+    /// eviction traces.
+    pub(crate) fn reclaim_one_file_page<'a>(
+        &mut self,
+        roots: impl IntoIterator<Item = &'a UserRoot>,
+    ) -> bool {
+        let Some((id, offset)) = self.backings.first_resident_page() else {
+            return false;
+        };
+        self.reclaim_file_page(id, offset, roots)
     }
 
     fn swap_slot(&self, root: &UserRoot, address: u64) -> Option<usize> {

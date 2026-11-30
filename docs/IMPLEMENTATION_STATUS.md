@@ -111,11 +111,11 @@ QEMU 在同一次 `fork` 后验证共享页的写入可见性和私有页的写�
 | 16–17 | 匿名页经过 ATA 写出、回收和缺页换入后逐字节一致。磁盘文件在两个地址空间首次缺页时共用一张 I/O 票号和同一帧。首次设备错误的重试和持续失败的退出路径均通过 |
 | 18–20 | 辅助核在独立栈上处理 IPI。每组 10,000 轮的有序 store/load 对照均未出现两个读者同时读到旧值。远端失效确认前只能分配其他帧，确认后能取回旧帧，辅助核重读撤销地址时触发缺页 |
 
-## 下一阶段待实现：内存压力
+## 内存压力研究阶段
 
-下一阶段的研究问题是“文件页回收、匿名页换出和磁盘 I/O 如何共同影响任务调度”。当前代码已经提供显式文件页回收、显式匿名页换出、异步 ATA 请求和缺页合并路径，下一步把自动回收接入物理页分配失败路径。
+当前阶段研究“文件页回收、匿名页换出和磁盘 I/O 如何共同影响任务调度”。代码已经提供显式文件页回收、显式匿名页换出、异步 ATA 请求和缺页合并路径。R1-B 第一切片已接入缺页和换入失败后的自动干净文件页回收。
 
-首个实现切片只接入干净文件页自动回收。固定负载依次访问文件页 A、匿名页 X、文件页 B、再次访问 A、修改 X、访问文件页 C，分别使用 1、2、4 个可回收页预算，并比较显式回收与自动回收。实现顺序、日志字段和验收标准见 [内存压力实验计划](19-memory-pressure-plan.md)。
+固定压力夹具依次访问两个归档文件页和匿名页，耗尽 3 MiB 来宾的物理页后，自动回收两张干净文件页并重试原缺页。Debug 和 Release 均完成，启动与结束空闲页为 224，日志包含两次 `page-cache: reclaim` 和两次 `memory: pressure reclaim retry`。实现顺序、日志字段和后续验收标准见 [内存压力实验计划](19-memory-pressure-plan.md)。
 
 ### 计划验收指标
 
@@ -127,4 +127,4 @@ QEMU 在同一次 `fork` 后验证共享页的写入可见性和私有页的写�
 | 资源回收 | 启动与结束空闲物理页数一致 | 换页槽和物理帧最终全部归还 |
 | 调度 | 记录 I/O 等待期间的 PIT tick | 验证可运行计算任务持续推进 |
 
-计划入口为 `python os/build.py memory-pressure-test`，在 R1-B 完成时加入构建脚本和 CI。现有基线可用 `python os/build.py file-cache-budget-test`、`python os/build.py paging-test` 和 `python os/build.py advanced-test` 复现。
+复现入口为 `python os/build.py memory-pressure-test`，CI 后续会将该入口加入两种构建配置。现有基线可用 `python os/build.py file-cache-budget-test`、`python os/build.py paging-test` 和 `python os/build.py advanced-test` 复现。

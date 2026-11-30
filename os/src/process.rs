@@ -26,6 +26,10 @@ const EINVAL: i64 = -22;
 const ENFILE: i64 = -23;
 const EOVERFLOW: i64 = -75;
 const ETIMEDOUT: i64 = -110;
+// Keep a small reserve for page-table metadata and the faulting instruction.
+// A single clean file-cache page is reclaimed only when an allocation retry
+// observes this watermark.
+const FILE_RECLAIM_WATERMARK: usize = 8;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -208,6 +212,15 @@ impl Processes {
                 continue;
             };
             let event = self.run_task(memory, index, older_reader)?;
+            if matches!(&event, Slice::Stopped(_)) {
+                let Slice::Stopped(outcome) = event else {
+                    unreachable!("stopped event changed while dispatching");
+                };
+                if let Some(outcome) = self.handle_stopped(memory, index, outcome) {
+                    return Ok(outcome);
+                }
+                continue;
+            }
             let current = self.slots[index].as_mut().expect("ready process");
             let task = current.task.as_mut().expect("ready task");
             match event {
@@ -324,38 +337,106 @@ impl Processes {
                     self.disk.release_gate();
                     current.reply(0);
                 }
-                Slice::Stopped(outcome) => {
-                    if let Outcome::Fault {
-                        vector: 14,
-                        error,
-                        cr2: Some(address),
-                        ..
-                    } = outcome
-                    {
-                        let mut swapped = task.swap_in(memory, &mut self.disk, address, error);
-                        if swapped == Some(Err(EIO)) {
-                            swapped = task.swap_in(memory, &mut self.disk, address, error);
-                        }
-                        if let Some(result) = swapped {
-                            if result.is_ok() || result == Err(-16) {
-                                continue;
-                            }
-                        } else if task.resolve_page_fault(memory, current.pid, address, error) {
-                            continue;
-                        } else if let Some((backing, page, deferred)) =
-                            task.disk_page(address, error)
-                        {
-                            self.wait_file_page(memory, index, backing, page, deferred);
-                            continue;
-                        }
+                Slice::Stopped(_) => unreachable!("stopped event handled before dispatch"),
+            }
+        }
+    }
+
+    fn handle_stopped(
+        &mut self,
+        memory: &mut Memory,
+        index: usize,
+        outcome: Outcome,
+    ) -> Option<Outcome> {
+        let pid = self.slots[index].as_ref().expect("stopped process").pid;
+        if let Outcome::Fault {
+            vector: 14,
+            error,
+            cr2: Some(address),
+            ..
+        } = &outcome
+        {
+            let address = *address;
+            let error = *error;
+            let mut swapped = {
+                let process = self.slots[index].as_mut().expect("stopped process");
+                let task = process.task.as_mut().expect("stopped task");
+                task.swap_in(memory, &mut self.disk, address, error)
+            };
+            if swapped == Some(Err(EIO)) {
+                swapped = {
+                    let process = self.slots[index].as_mut().expect("stopped process");
+                    let task = process.task.as_mut().expect("stopped task");
+                    task.swap_in(memory, &mut self.disk, address, error)
+                };
+            }
+            if let Some(result) = swapped {
+                if result.is_ok() || result == Err(-16) {
+                    return None;
+                }
+                if result == Err(ENOMEM)
+                    && memory.available_pages() <= FILE_RECLAIM_WATERMARK
+                    && self.reclaim_one_file_page(memory)
+                {
+                    writeln!(
+                        Serial,
+                        "memory: pressure reclaim retry pid={pid} address={address:#x} pages={}",
+                        memory.available_pages()
+                    )
+                    .ok();
+                    let retry = {
+                        let process = self.slots[index].as_mut().expect("stopped process");
+                        let task = process.task.as_mut().expect("stopped task");
+                        task.swap_in(memory, &mut self.disk, address, error)
+                    };
+                    if retry.is_some_and(|result| result.is_ok() || result == Err(-16)) {
+                        return None;
                     }
-                    if current.pid == INIT_PID {
-                        Self::log_outcome(INIT_PID, &outcome);
-                        return Ok(outcome);
+                }
+            } else {
+                let resolved = {
+                    let process = self.slots[index].as_mut().expect("stopped process");
+                    let task = process.task.as_mut().expect("stopped task");
+                    task.resolve_page_fault(memory, pid, address, error)
+                };
+                if resolved {
+                    return None;
+                }
+                if memory.available_pages() <= FILE_RECLAIM_WATERMARK
+                    && self.reclaim_one_file_page(memory)
+                {
+                    writeln!(
+                        Serial,
+                        "memory: pressure reclaim retry pid={pid} address={address:#x} pages={}",
+                        memory.available_pages()
+                    )
+                    .ok();
+                    let resolved = {
+                        let process = self.slots[index].as_mut().expect("stopped process");
+                        let task = process.task.as_mut().expect("stopped task");
+                        task.resolve_page_fault(memory, pid, address, error)
+                    };
+                    if resolved {
+                        return None;
                     }
-                    self.finish_child(memory, index, outcome);
+                }
+                let page = {
+                    let process = self.slots[index].as_ref().expect("stopped process");
+                    let task = process.task.as_ref().expect("stopped task");
+                    task.disk_page(address, error)
+                };
+                if let Some((backing, page, deferred)) = page {
+                    self.wait_file_page(memory, index, backing, page, deferred);
+                    return None;
                 }
             }
+        }
+        if pid == INIT_PID {
+            Self::log_outcome(INIT_PID, &outcome);
+            Some(outcome)
+        } else {
+            self.finish_child(memory, index, outcome);
+            None
         }
     }
 
@@ -379,6 +460,16 @@ impl Processes {
         } else {
             self.slots[index].as_mut().unwrap().reply(EINVAL);
         }
+    }
+
+    fn reclaim_one_file_page(&mut self, memory: &mut Memory) -> bool {
+        let mut roots = [None; CAPACITY];
+        for (slot, proc) in roots.iter_mut().zip(&self.slots) {
+            *slot = proc
+                .as_ref()
+                .and_then(|proc| proc.task.as_ref().map(Task::user_root));
+        }
+        memory.reclaim_one_file_page(roots.into_iter().flatten())
     }
 
     fn wait_file_page(

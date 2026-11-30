@@ -238,4 +238,4 @@ python os/build.py paging-test
 python os/build.py advanced-test
 ```
 
-自动回收实现完成后加入 `python os/build.py memory-pressure-test`。该实验会记录缺页、文件页重新读取、匿名页换入换出、ATA 请求、回收页、换页槽、COW 校验、错误码、空闲物理页和 I/O 等待期间的 PIT tick。 [详细计划](../docs/19-memory-pressure-plan.md) · [阶段路线图](../docs/02-roadmap.md#下一阶段内存压力下的自动回收与换页)
+`python os/build.py memory-pressure-test` 已验证分配压力下自动回收干净归档页并重试缺页。该实验记录缺页、文件页重新读取、回收页、COW 校验、错误码和空闲物理页。后续 R1-C 再接入自动匿名页换出和换入。 [详细计划](../docs/19-memory-pressure-plan.md) · [阶段路线图](../docs/02-roadmap.md#下一阶段内存压力下的自动回收与换页)

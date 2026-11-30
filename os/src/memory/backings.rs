@@ -27,6 +27,23 @@ pub(super) struct Backings {
 }
 
 impl Backings {
+    /// Return the first resident file-cache page that can be considered for
+    /// pressure reclaim. The caller still has to remove all user mappings and
+    /// verify that no references remain before releasing the frame.
+    pub(super) fn first_resident_page(&self) -> Option<(BackingId, usize)> {
+        self.slots
+            .iter()
+            .flatten()
+            .filter(|backing| backing.source.is_some())
+            .find_map(|backing| {
+                backing
+                    .frames
+                    .iter()
+                    .position(Option::is_some)
+                    .map(|offset| (backing.id, offset))
+            })
+    }
+
     pub(super) fn reserve_disk(&mut self) -> Option<BackingId> {
         if let Some(id) = self.disk {
             self.get_mut(id).regions += 1;
