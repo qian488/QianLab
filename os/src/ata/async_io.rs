@@ -130,6 +130,12 @@ impl Disk {
         }
     }
 
+    pub(crate) fn release_gate_for(&mut self, ticket: u64) {
+        if self.active.as_ref().is_some_and(|request| request.ticket == ticket) {
+            self.release_gate();
+        }
+    }
+
     pub(crate) fn poll_read(&mut self, now: u64) -> Option<(u64, Result<usize, i64>)> {
         let request = self.active.as_mut()?;
         if request.capture_irq() && request.mode == ReadMode::Suppress {

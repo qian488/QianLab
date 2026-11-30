@@ -1,8 +1,5 @@
 """Run the advanced kernel mechanisms as one deterministic QEMU lab."""
 
-from pathlib import Path
-
-
 def verify(image, release, target_dir, qemu_monitor, wait_for):
     folder = target_dir / "advanced" / ("release" if release else "debug")
     folder.mkdir(parents=True, exist_ok=True)
@@ -13,14 +10,11 @@ def verify(image, release, target_dir, qemu_monitor, wait_for):
             if any(line.startswith(("kernel panic:", "memory: error", "exception:"))
                    for line in lines):
                 raise RuntimeError("advanced experiment reported a fatal guest event")
-            return lines if any(line.startswith("advanced: all experiments passed")
+            return lines if any(line.startswith("advanced: pte-ad complete")
                                 for line in lines) else None
 
         lines = wait_for(completed, process, "waiting for the advanced QianOS experiments")
-    expected = ("thread:", "syscall:", "pte-ad:", "tlb:", "file-cache:", "swap:",
-                "file-fault:", "advanced:")
-    seen = [line.split(" ", 1)[0] for line in lines if ":" in line]
-    missing = [prefix for prefix in expected if prefix not in seen]
-    if missing:
-        raise RuntimeError(f"advanced experiment did not report {', '.join(missing)}")
-    print("QEMU advanced lab verified threads/TLS, SYSCALL, PTE bits, TLB, cache, swap and file faults")
+    expected = "pte-ad: idle=0x0 read=0x20 write=0x60 clear=ok"
+    if lines.count(expected) != 2:
+        raise RuntimeError(f"Unexpected A/D trace: {lines}")
+    print("QEMU verified hardware accessed and dirty bits in two passes")

@@ -62,8 +62,6 @@ extern "C" {
     static qian_user_execute_end: u8;
     static qian_user_invalid_opcode_start: u8;
     static qian_user_invalid_opcode_end: u8;
-    static qian_user_syscall_program_start: u8;
-    static qian_user_syscall_program_end: u8;
 }
 
 pub enum Fault {
@@ -180,6 +178,8 @@ pub(crate) enum Slice {
         tls: u64,
     },
     SetTls(u64),
+    SwapOut(u64),
+    ReclaimFile(u64),
     Wait(u64),
     File(FileCall, u8),
     Pipe(pipe::Call),
@@ -496,6 +496,40 @@ impl Task {
         self.image.space.regions.borrow().futex_key(address)
     }
 
+    pub(crate) fn swap_out(&self, memory: &mut Memory, disk: &mut ata::Disk, address: u64) -> i64 {
+        self.image
+            .space
+            .regions
+            .borrow()
+            .swap_out(memory, disk, self.user_root(), address)
+    }
+
+    pub(crate) fn swap_in(
+        &self,
+        memory: &mut Memory,
+        disk: &mut ata::Disk,
+        address: u64,
+        error: u64,
+    ) -> Option<Result<(), i64>> {
+        self.image
+            .space
+            .regions
+            .borrow()
+            .swap_in(memory, disk, self.user_root(), address, error)
+    }
+
+    pub(crate) fn file_page(&self, address: u64) -> Option<(crate::memory::BackingId, usize)> {
+        self.image.space.regions.borrow().file_page(address)
+    }
+
+    pub(crate) fn disk_page(
+        &self,
+        address: u64,
+        error: u64,
+    ) -> Option<(crate::memory::BackingId, u64, bool)> {
+        self.image.space.regions.borrow().disk_page(address, error)
+    }
+
     pub(crate) fn resolve_page_fault(
         &self,
         memory: &mut Memory,
@@ -670,6 +704,8 @@ fn run(memory: &Memory, root: &UserRoot) -> Result<Outcome, &'static str> {
         | Slice::Fork
         | Slice::Thread { .. }
         | Slice::SetTls(_)
+        | Slice::SwapOut(_)
+        | Slice::ReclaimFile(_)
         | Slice::Wait(_)
         | Slice::File(..)
         | Slice::Pipe(_)
@@ -809,26 +845,6 @@ pub fn probe_fault(memory: &mut Memory, fault: Fault) -> Result<Outcome, &'stati
     };
     writeln!(Serial, "user: probing {label}").ok();
     run_native(memory, built_in_body(start, end)?)
-}
-
-pub fn verify_syscall(memory: &mut Memory) -> Result<(), &'static str> {
-    let start = addr_of!(qian_user_syscall_program_start);
-    let end = addr_of!(qian_user_syscall_program_end);
-    let outcome = run_native(memory, built_in_body(start, end)?)?;
-    match outcome {
-        Outcome::Exit {
-            status: 0,
-            output: Some(55),
-        } => {
-            writeln!(
-                Serial,
-                "syscall: entry=SYSCALL return=IRET rcx-r11=preserved status=0 output=55"
-            )
-            .ok();
-            Ok(())
-        }
-        _ => Err("SYSCALL experiment returned an unexpected result"),
-    }
 }
 
 pub(crate) unsafe fn record_fault(
@@ -1065,6 +1081,29 @@ extern "C" fn qian_user_dispatch(frame: *mut Context) -> bool {
             )
         }
         25 if state.process_calls => return state.stop_at_syscall(frame, Slice::SetTls(argument)),
+        26 if state.process_calls => {
+            return state.stop_at_syscall(
+                frame,
+                Slice::Vmem(vmem::Call::Protect {
+                    address: argument,
+                    length: frame.registers[SAVED_RSI],
+                    prot: frame.registers[SAVED_RDX],
+                }),
+            )
+        }
+        27 if state.process_calls => {
+            return state.stop_at_syscall(frame, Slice::ReclaimFile(argument))
+        }
+        28 if state.process_calls => return state.stop_at_syscall(frame, Slice::SwapOut(argument)),
+        29 if state.process_calls && frame.registers[SAVED_RSI] <= 1 => {
+            return state.stop_at_syscall(
+                frame,
+                Slice::Vmem(vmem::Call::MapDisk {
+                    address: argument,
+                    deferred: frame.registers[SAVED_RSI] != 0,
+                }),
+            )
+        }
         22 if state.process_calls => {
             let flags = frame.registers[SAVED_R9];
             if flags > 1 {

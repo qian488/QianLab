@@ -1,0 +1,144 @@
+bits 64
+global _start
+%ifndef FAST
+%define FAST 0
+%endif
+%macro call_os 1
+    mov eax, %1
+%if FAST
+    syscall
+%else
+    int 0x80
+%endif
+%endmacro
+section .text
+_start:
+    lea rdi, [rel main_tls]
+    call_os 25
+    test rax, rax
+    jnz fail
+    mov ecx, 0x123456
+    mov r11d, 0x654321
+    mov edx, 0x4532
+    mov r12, rsp
+    pushfq
+    pop r13
+    mov eax, 99
+%if FAST
+    syscall
+.return:
+    lea rdi, [rel .return]
+    cmp rcx, rdi
+    jne fail
+    cmp r11, r13
+%else
+    int 0x80
+    cmp ecx, 0x123456
+    jne fail
+    cmp r11d, 0x654321
+%endif
+    jne fail
+    cmp rsp, r12
+    jne fail
+    cmp edx, 0x4532
+    jne fail
+    cmp rax, -38
+    jne fail
+
+    xor edi, edi
+    xor esi, esi
+    mov edx, 3
+    call_os 20
+    test rax, rax
+    jnz fail
+
+    lfence
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    mov r14, rax
+    mov ebx, 1024
+.bench:
+    call_os 99
+    dec ebx
+    jnz .bench
+    lfence
+    rdtsc
+    shl rdx, 32
+    or rax, rdx
+    sub rax, r14
+    mov r15, rax
+    call_os 15
+    test rax, rax
+    js fail
+    jz fork_child
+    mov rdi, rax
+    call_os 8
+    cmp rax, 7
+    jne fail
+    cmp qword [rel value], 0
+    jne fail
+
+    lea rdi, [rel thread_child]
+    lea rsi, [rel child_stack_top]
+    lea rdx, [rel child_tls]
+    call_os 24
+    test rax, rax
+    jle fail
+    mov r14, rax
+    push 42
+    mov ecx, 2000000
+.spin:
+    pause
+    loop .spin
+    pop rcx
+    cmp rcx, 42
+    jne fail
+    cmp qword [fs:0], 101
+    jne fail
+    mov rdi, r14
+    call_os 8
+    cmp rax, 9
+    jne fail
+    cmp qword [rel value], 3
+    jne fail
+    cmp qword [fs:0], 101
+    jne fail
+    mov rdi, r15
+    call_os 2
+    xor edi, edi
+    call_os 1
+fork_child:
+    mov qword [rel value], 1
+    mov edi, 7
+    call_os 1
+thread_child:
+    cmp qword [fs:0], 202
+    jne fail
+    mov qword [rel value], 2
+    push 99
+    mov ecx, 2000000
+.spin:
+    pause
+    loop .spin
+    pop rcx
+    cmp rcx, 99
+    jne fail
+    cmp qword [fs:0], 202
+    jne fail
+    mov qword [rel value], 3
+    mov edi, 9
+    call_os 1
+fail:
+    mov edi, 101
+    call_os 1
+    ud2
+
+section .data
+value: dq 0
+main_tls: dq 101
+child_tls: dq 202
+section .bss
+align 4096
+resb 4096
+child_stack_top:

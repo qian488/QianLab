@@ -1,5 +1,6 @@
 use core::fmt::Write;
 
+use crate::ata::Disk;
 use crate::elf::{STACK_GUARD_SIZE, STACK_SIZE, STACK_TOP, USER_START};
 use crate::memory::{BackingId, Memory, UserRoot, PAGES_PER_BACKING, PAGE_SIZE};
 use crate::Serial;
@@ -11,6 +12,7 @@ const ENOMEM: i64 = -12;
 const EACCES: i64 = -13;
 const EEXIST: i64 = -17;
 const EINVAL: i64 = -22;
+pub(crate) const DISK_FILE_LBA: u64 = 8;
 
 pub(crate) struct Mapping {
     pub(crate) address: u64,
@@ -25,10 +27,28 @@ pub(crate) struct FileMapping {
     pub(crate) offset: u64,
 }
 
+enum Source {
+    Anonymous,
+    Archive(&'static [u8], u64),
+    Disk(bool),
+}
+
 pub(crate) enum Call {
     Map(Mapping),
     MapFile(FileMapping),
-    Unmap { address: u64, length: u64 },
+    Unmap {
+        address: u64,
+        length: u64,
+    },
+    Protect {
+        address: u64,
+        length: u64,
+        prot: u64,
+    },
+    MapDisk {
+        address: u64,
+        deferred: bool,
+    },
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,8 +62,10 @@ struct Region {
     start: u64,
     end: u64,
     writable: bool,
+    shared: bool,
     backing: Option<BackingId>,
     file_offset: Option<u64>,
+    disk_file: Option<bool>,
 }
 
 #[derive(Clone, Default)]
@@ -59,7 +81,7 @@ impl Regions {
             return None;
         }
         let region = self.find(address)?;
-        if region.file_offset.is_some() {
+        if region.file_offset.is_some() || region.disk_file.is_some() {
             return None;
         }
         Some(FutexKey {
@@ -76,16 +98,118 @@ impl Regions {
         call: Call,
     ) -> i64 {
         match call {
-            Call::Map(mapping) => self.reserve(memory, root, pid, mapping, None),
+            Call::Map(mapping) => self.reserve(memory, root, pid, mapping, Source::Anonymous),
             Call::MapFile(file) => self.reserve(
                 memory,
                 root,
                 pid,
                 file.mapping,
-                Some((file.data, file.offset)),
+                Source::Archive(file.data, file.offset),
             ),
             Call::Unmap { address, length } => self.unmap(memory, root, pid, address, length),
+            Call::Protect {
+                address,
+                length,
+                prot,
+            } => self.protect(memory, root, address, length, prot),
+            Call::MapDisk { address, deferred } => self.reserve(
+                memory,
+                root,
+                pid,
+                Mapping {
+                    address,
+                    length: PAGE_SIZE,
+                    prot: 1,
+                    shared: true,
+                },
+                Source::Disk(deferred),
+            ),
         }
+    }
+
+    fn protect(
+        &mut self,
+        memory: &mut Memory,
+        root: &UserRoot,
+        address: u64,
+        length: u64,
+        prot: u64,
+    ) -> i64 {
+        let Some(region) = self
+            .slots
+            .iter_mut()
+            .flatten()
+            .find(|region| region.start == address && region.end - region.start == length)
+        else {
+            return EINVAL;
+        };
+        if !matches!(prot, 1 | 3) {
+            return EINVAL;
+        }
+        if prot == 3
+            && (region.disk_file.is_some() || (region.shared && region.file_offset.is_some()))
+        {
+            return EACCES;
+        }
+        region.writable = prot == 3;
+        for page in (region.start..region.end).step_by(PAGE_SIZE as usize) {
+            memory.set_user_writable(root, page, region.writable);
+        }
+        writeln!(
+            Serial,
+            "vmem: protect root={:#x} address={address:#x} length={length:#x} prot={prot}",
+            root.physical_address()
+        )
+        .ok();
+        0
+    }
+
+    pub(crate) fn swap_out(
+        &self,
+        memory: &mut Memory,
+        disk: &mut Disk,
+        root: &UserRoot,
+        address: u64,
+    ) -> i64 {
+        if !address.is_multiple_of(PAGE_SIZE)
+            || self
+                .find(address)
+                .is_none_or(|region| region.backing.is_some())
+        {
+            return EINVAL;
+        }
+        memory.swap_out_page(disk, root, address).err().unwrap_or(0)
+    }
+
+    pub(crate) fn swap_in(
+        &self,
+        memory: &mut Memory,
+        disk: &mut Disk,
+        root: &UserRoot,
+        address: u64,
+        error: u64,
+    ) -> Option<Result<(), i64>> {
+        if !matches!(error, 4 | 6) {
+            return None;
+        }
+        let region = self.find(address)?;
+        if region.backing.is_some() || (error == 6 && !region.writable) {
+            return None;
+        }
+        memory.swap_in_page(disk, root, address & !(PAGE_SIZE - 1), region.writable)
+    }
+
+    pub(crate) fn file_page(&self, address: u64) -> Option<(BackingId, usize)> {
+        let region = self.find(address)?;
+        Some((
+            region.backing?,
+            ((region.file_offset? + address - region.start) / PAGE_SIZE) as usize,
+        ))
+    }
+
+    pub(crate) fn disk_page(&self, address: u64, error: u64) -> Option<(BackingId, u64, bool)> {
+        let region = self.find(address).filter(|_| error == 4)?;
+        Some((region.backing?, region.start, region.disk_file?))
     }
 
     fn reserve(
@@ -94,7 +218,7 @@ impl Regions {
         root: &UserRoot,
         pid: u64,
         mapping: Mapping,
-        file: Option<(&'static [u8], u64)>,
+        source: Source,
     ) -> i64 {
         let Mapping {
             address,
@@ -118,7 +242,7 @@ impl Regions {
         {
             return EINVAL;
         }
-        if let Some((_, offset)) = file {
+        if let Source::Archive(_, offset) = source {
             if !offset.is_multiple_of(PAGE_SIZE) || offset.checked_add(length).is_none() {
                 return EINVAL;
             }
@@ -141,23 +265,41 @@ impl Regions {
             return ENOMEM;
         };
         let before = memory.available_pages();
-        let backing = match file {
-            Some((bytes, _)) => memory.reserve_file_backing(bytes),
-            None if shared => memory.reserve_backing(),
-            None => None,
+        let backing = match source {
+            Source::Archive(bytes, _) => memory.reserve_file_backing(bytes),
+            Source::Disk(_) => memory.reserve_disk_backing(),
+            Source::Anonymous if shared => memory.reserve_backing(),
+            Source::Anonymous => None,
         };
-        if (file.is_some() || shared) && backing.is_none() {
+        if (shared || matches!(source, Source::Archive(..))) && backing.is_none() {
             return ENOMEM;
         }
-        let file_offset = file.map(|(_, offset)| offset);
+        let file_offset = match source {
+            Source::Archive(_, offset) => Some(offset),
+            _ => None,
+        };
+        let disk_file = match source {
+            Source::Disk(deferred) => Some(deferred),
+            _ => None,
+        };
         *slot = Some(Region {
             start: address,
             end,
             writable,
             backing,
             file_offset,
+            disk_file,
+            shared,
         });
         let after = memory.available_pages();
+        if let Some(deferred) = disk_file {
+            writeln!(
+                Serial,
+                "disk-file: reserve pid={pid} address={address:#x} deferred={deferred}"
+            )
+            .ok();
+            return address as i64;
+        }
         match (backing, file_offset) {
             (Some(id), Some(offset)) => writeln!(Serial, "filemap: reserve pid={pid} address={address:#x} length={length:#x} offset={offset:#x} prot={prot} shared={} id={id} pages-before={before} pages-after={after}", u8::from(shared)),
             (Some(id), None) => writeln!(Serial, "shmem: reserve pid={pid} address={address:#x} length={length:#x} id={id} pages-before={before} pages-after={after}"),
@@ -183,13 +325,19 @@ impl Regions {
             return EINVAL;
         };
         let region = slot.take().expect("matching memory region");
+        memory.release_swap_range(root, region.start, region.end);
         let before = memory.available_pages();
         let resident = (region.start..region.end)
             .step_by(PAGE_SIZE as usize)
             .filter(|&page| memory.unmap_user_page(root, page))
             .count();
         if let Some(id) = region.backing {
-            detach(memory, pid, id, region.file_offset.is_some());
+            detach(
+                memory,
+                pid,
+                id,
+                region.file_offset.is_some() || region.disk_file.is_some(),
+            );
         } else {
             writeln!(Serial, "vmem: unmap pid={pid} address={address:#x} length={length:#x} resident={resident} pages-before={before} pages-after={}", memory.available_pages()).ok();
         }
@@ -211,7 +359,12 @@ impl Regions {
     pub(crate) fn release(self, memory: &mut Memory, pid: u64) {
         for region in self.slots.into_iter().flatten() {
             if let Some(id) = region.backing {
-                detach(memory, pid, id, region.file_offset.is_some());
+                detach(
+                    memory,
+                    pid,
+                    id,
+                    region.file_offset.is_some() || region.disk_file.is_some(),
+                );
             }
         }
     }
@@ -230,6 +383,9 @@ impl Regions {
         let Some(region) = self.find(address) else {
             return false;
         };
+        if region.disk_file.is_some() {
+            return false;
+        }
         if error == 0x6 && !region.writable {
             return false;
         }

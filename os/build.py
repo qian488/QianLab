@@ -20,11 +20,13 @@ import advanced_test
 import descriptor_test
 import elf_test
 import exec_test
+import execution_test
 import file_mapping_test
 import fork_test
 import fs_test
 import futex_test
 import keyboard_test
+import paging_test
 import pipe_test
 import poll_test
 import process_test
@@ -600,6 +602,8 @@ def main():
         "process-test": process_test,
         "pipe-test": pipe_test,
         "exec-test": exec_test,
+        "execution-test": execution_test,
+        "paging-test": paging_test,
         "vmem-test": vmem_test,
         "fork-test": fork_test,
         "shmem-test": shmem_test,
@@ -614,7 +618,7 @@ def main():
         "async-disk-test": async_disk_test,
     }
     tests_without_input = {"fs-test", "vmem-test", "file-mapping-test", "runtime-disk-test",
-                           "storage-test", "async-disk-test"}
+                           "storage-test", "async-disk-test", "execution-test", "paging-test"}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["check", "build", "run", "smoke", "replay", "memory-test",
                                            "native-test", "scheduler-test", "sync-test", "advanced-test", "keyboard-test", "elf-test",

@@ -118,21 +118,3 @@ qian_user_execute_end:
 qian_user_invalid_opcode_start:
     ud2
 qian_user_invalid_opcode_end:
-
-.global qian_user_syscall_program_start
-.global qian_user_syscall_program_end
-qian_user_syscall_program_start:
-    mov eax, 2
-    mov edi, 55
-    syscall
-    test rax, rax
-    jne .Lsyscall_bad
-    xor edi, edi
-    jmp .Lsyscall_exit
-.Lsyscall_bad:
-    mov edi, 1
-.Lsyscall_exit:
-    mov eax, 1
-    int 0x80
-    ud2
-qian_user_syscall_program_end:

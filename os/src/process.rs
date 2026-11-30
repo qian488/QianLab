@@ -4,7 +4,7 @@ use crate::ata::{Disk, Read, ReadMode};
 use crate::exec_args::ExecArgs;
 use crate::files::{Descriptor, OpenFiles, EBADF, EMFILE, MAX_OPEN};
 use crate::initramfs::Archive;
-use crate::memory::Memory;
+use crate::memory::{BackingId, Memory, PAGE_SIZE};
 use crate::pipe::{Call, End, Pipes, Request, POLLERR, POLLHUP, POLLIN, POLLNVAL};
 use crate::user::{FileCall, Outcome, PollRequest, Slice, Task, MAX_POLL_FDS};
 use crate::vmem::{self, FutexKey};
@@ -34,6 +34,12 @@ enum State {
         read: Read,
         mode: ReadMode,
     },
+    WaitingFilePage {
+        ticket: u64,
+        backing: BackingId,
+        address: u64,
+        deferred: bool,
+    },
     WaitingChild(u64),
     WaitingPipe(Request),
     WaitingPoll(PollRequest),
@@ -43,6 +49,7 @@ enum State {
         deadline: Option<u64>,
     },
     Exited(i64),
+    FilePageFailed,
 }
 
 struct Process {
@@ -50,6 +57,7 @@ struct Process {
     parent: u64,
     state: State,
     task: Option<Task>,
+    file_page_retries: u8,
 }
 
 struct Processes {
@@ -139,6 +147,7 @@ impl Process {
             parent,
             state: State::Ready,
             task: Some(task),
+            file_page_retries: 0,
         }
     }
 
@@ -153,6 +162,16 @@ impl Processes {
         loop {
             let tick = interrupts::ticks();
             self.service_disk(memory, tick);
+            while let Some(index) = self.slots.iter().position(|slot| {
+                slot.as_ref()
+                    .is_some_and(|process| process.state == State::FilePageFailed)
+            }) {
+                let outcome = Outcome::Fault { vector: 14, error: 4, rip: 0, cr2: None };
+                if self.slots[index].as_ref().unwrap().pid == INIT_PID {
+                    return Err("init could not load its disk-backed page");
+                }
+                self.finish_child(memory, index, outcome);
+            }
             self.wake_futex_timeouts(tick);
             self.wake_readers();
             self.wake_pipe_waiters(memory);
@@ -210,6 +229,11 @@ impl Processes {
                     let result = task.set_tls(memory, base);
                     current.reply(result);
                 }
+                Slice::SwapOut(address) => {
+                    let result = task.swap_out(memory, &mut self.disk, address);
+                    current.reply(result);
+                }
+                Slice::ReclaimFile(address) => self.reclaim_file(memory, index, address),
                 Slice::Wait(pid) => self.wait(index, pid),
                 Slice::File(..) => unreachable!("file calls finish within the task slice"),
                 Slice::Pipe(call) => self.pipe_call(memory, index, call),
@@ -288,7 +312,20 @@ impl Processes {
                         ..
                     } = outcome
                     {
-                        if task.resolve_page_fault(memory, current.pid, address, error) {
+                        let mut swapped = task.swap_in(memory, &mut self.disk, address, error);
+                        if swapped == Some(Err(EIO)) {
+                            swapped = task.swap_in(memory, &mut self.disk, address, error);
+                        }
+                        if let Some(result) = swapped {
+                            if result.is_ok() || result == Err(-16) {
+                                continue;
+                            }
+                        } else if task.resolve_page_fault(memory, current.pid, address, error) {
+                            continue;
+                        } else if let Some((backing, page, deferred)) =
+                            task.disk_page(address, error)
+                        {
+                            self.wait_file_page(memory, index, backing, page, deferred);
                             continue;
                         }
                     }
@@ -302,11 +339,161 @@ impl Processes {
         }
     }
 
+    fn reclaim_file(&mut self, memory: &mut Memory, index: usize, address: u64) {
+        let page = self.slots[index]
+            .as_ref()
+            .and_then(|p| p.task.as_ref())
+            .and_then(|task| task.file_page(address));
+        let mut roots = [None; CAPACITY];
+        if let Some((id, offset)) = page {
+            for (slot, proc) in roots.iter_mut().zip(&self.slots) {
+                *slot = proc
+                    .as_ref()
+                    .and_then(|proc| proc.task.as_ref().map(Task::user_root));
+            }
+            let reclaimed = memory.reclaim_file_page(id, offset, roots.into_iter().flatten());
+            self.slots[index]
+                .as_mut()
+                .unwrap()
+                .reply(i64::from(reclaimed));
+        } else {
+            self.slots[index].as_mut().unwrap().reply(EINVAL);
+        }
+    }
+
+    fn wait_file_page(
+        &mut self,
+        memory: &mut Memory,
+        index: usize,
+        backing: BackingId,
+        address: u64,
+        deferred: bool,
+    ) {
+        if memory.disk_page_cached(backing) {
+            let proc = self.slots[index].as_mut().unwrap();
+            if memory
+                .map_disk_page(
+                    proc.task.as_ref().unwrap().user_root(),
+                    address,
+                    backing,
+                    None,
+                )
+                .is_ok()
+            {
+                proc.file_page_retries = 0;
+            } else {
+                proc.state = State::FilePageFailed;
+            }
+            return;
+        }
+        let existing = self
+            .slots
+            .iter()
+            .flatten()
+            .find_map(|proc| match proc.state {
+                State::WaitingFilePage {
+                    ticket,
+                    backing: id,
+                    ..
+                } if id == backing => Some(ticket),
+                _ => None,
+            });
+        let ticket = existing.unwrap_or_else(|| {
+            let ticket = self.next_disk;
+            self.next_disk += 1;
+            ticket
+        });
+        let proc = self.slots[index].as_mut().unwrap();
+        proc.state = State::WaitingFilePage {
+            ticket,
+            backing,
+            address,
+            deferred: deferred && proc.file_page_retries == 0,
+        };
+        let pid = proc.pid;
+        if existing.is_some() {
+            for waiter in self.slots.iter_mut().flatten() {
+                if let State::WaitingFilePage { ticket: pending, deferred, .. } = &mut waiter.state {
+                    if *pending == ticket {
+                        *deferred = false;
+                    }
+                }
+            }
+            self.disk.release_gate_for(ticket);
+        }
+        writeln!(
+            Serial,
+            "disk-file: block ticket={ticket} pid={} joined={}",
+            pid,
+            existing.is_some()
+        )
+        .ok();
+    }
+
+    fn finish_file_page(&mut self, memory: &mut Memory, ticket: u64, result: Result<usize, i64>) {
+        for proc in self.slots.iter_mut().flatten() {
+            let State::WaitingFilePage {
+                ticket: pending,
+                backing,
+                address,
+                ..
+            } = proc.state
+            else {
+                continue;
+            };
+            if pending != ticket {
+                continue;
+            }
+            let task = proc.task.as_ref().expect("faulting task");
+            let result = result.and_then(|count| {
+                if count != PAGE_SIZE as usize {
+                    return Err(EIO);
+                }
+                if memory.user_page_present(task.user_root(), address) {
+                    return Ok(());
+                }
+                let bytes = self.disk.read_result(count);
+                let frame = memory
+                    .map_disk_page(task.user_root(), address, backing, Some(bytes))
+                    .map_err(|_| ENOMEM)?;
+                writeln!(
+                    Serial,
+                    "disk-file: map ticket={ticket} pid={} address={address:#x} frame={frame:#x}",
+                    proc.pid
+                )
+                .ok();
+                Ok(())
+            });
+            match result {
+                Ok(()) => {
+                    proc.file_page_retries = 0;
+                    proc.state = State::Ready;
+                }
+                Err(error) => {
+                    // A hardware fault has no ABI return slot. A lab mapping's
+                    // failed load is retried at the saved instruction.
+                    writeln!(
+                        Serial,
+                        "disk-file: failed ticket={ticket} pid={} result={error}",
+                        proc.pid
+                    )
+                    .ok();
+                    proc.state = if error == EIO && proc.file_page_retries == 0 {
+                        proc.file_page_retries += 1;
+                        State::Ready
+                    } else {
+                        State::FilePageFailed
+                    };
+                }
+            }
+        }
+    }
+
     fn service_disk(&mut self, memory: &mut Memory, now: u64) {
         if let Some((completed, result)) = self.disk.poll_read(now) {
-            let proc = self.slots.iter_mut().flatten().find(|proc| {
+            if let Some(proc) = self.slots.iter_mut().flatten().find(|proc| {
                 matches!(proc.state, State::WaitingDisk { ticket, .. } if ticket == completed)
-            }).expect("disk request owner");
+            }) {
             let State::WaitingDisk { read, .. } = proc.state else {
                 unreachable!()
             };
@@ -328,30 +515,47 @@ impl Processes {
             )
             .ok();
             proc.reply(result);
+            } else {
+                self.finish_file_page(memory, completed, result);
+            }
         }
 
         while !self.disk.busy() {
-            let Some((ticket, proc)) = self
-                .slots
-                .iter_mut()
-                .flatten()
-                .filter_map(|proc| match proc.state {
-                    State::WaitingDisk { ticket, .. } => Some((ticket, proc)),
-                    _ => None,
-                })
-                .min_by_key(|(ticket, _)| *ticket)
+            let Some((ticket, proc)) =
+                self.slots
+                    .iter()
+                    .flatten()
+                    .filter_map(|proc| match proc.state {
+                        State::WaitingDisk { ticket, .. }
+                        | State::WaitingFilePage { ticket, .. } => Some((ticket, proc.state)),
+                        _ => None,
+                    })
+                    .min_by_key(|(ticket, _)| *ticket)
             else {
                 break;
             };
-            let State::WaitingDisk { read, mode, .. } = proc.state else {
-                unreachable!()
+            let (lba, sectors, mode) = match proc {
+                State::WaitingDisk { read, mode, .. } => (read.lba, read.sectors, mode),
+                State::WaitingFilePage { deferred, .. } => (
+                    vmem::DISK_FILE_LBA,
+                    8,
+                    if deferred {
+                        ReadMode::Deferred
+                    } else {
+                        ReadMode::Pio
+                    },
+                ),
+                _ => unreachable!(),
             };
-            match self
-                .disk
-                .begin_read(ticket, read.lba, read.sectors, mode, now)
-            {
+            match self.disk.begin_read(ticket, lba, sectors, mode, now) {
                 Ok(()) => break,
-                Err(error) => proc.reply(error),
+                Err(error) => {
+                    if let Some(waiter) = self.slots.iter_mut().flatten().find(|p| matches!(p.state, State::WaitingDisk { ticket: pending, .. } if pending == ticket)) {
+                        waiter.reply(error);
+                    } else {
+                        self.finish_file_page(memory, ticket, Err(error));
+                    }
+                }
             }
         }
     }
@@ -645,6 +849,9 @@ impl Processes {
         let index = self.slots.iter().position(Option::is_none).ok_or(EAGAIN)?;
         let pid = i64::try_from(self.next_pid).map_err(|_| EAGAIN)?;
         let parent = self.slots[parent_index].as_ref().expect("fork parent");
+        if memory.has_swapped_pages(parent.task.as_ref().expect("fork task").user_root()) {
+            return Err(-16);
+        }
         let before = memory.available_pages();
         let (child, shared) = match parent.task.as_ref().expect("fork task").fork(memory) {
             Ok(forked) => forked,

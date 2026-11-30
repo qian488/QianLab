@@ -23,9 +23,19 @@ pub(super) struct Backing {
 pub(super) struct Backings {
     slots: Vec<Option<Backing>>,
     last_id: u64,
+    disk: Option<BackingId>,
 }
 
 impl Backings {
+    pub(super) fn reserve_disk(&mut self) -> Option<BackingId> {
+        if let Some(id) = self.disk {
+            self.get_mut(id).regions += 1;
+            return Some(id);
+        }
+        let id = self.reserve()?;
+        self.disk = Some(id);
+        Some(id)
+    }
     pub(super) fn reserve(&mut self) -> Option<BackingId> {
         let id = NonZeroU64::new(self.last_id.checked_add(1)?)?;
         let index = match self.slots.iter().position(Option::is_none) {
@@ -78,7 +88,11 @@ impl Backings {
         let backing = slot.as_mut().expect("live shared object");
         backing.regions -= 1;
         if backing.regions == 0 {
-            (0, slot.take())
+            let dropped = slot.take();
+            if self.disk == Some(id) {
+                self.disk = None;
+            }
+            (0, dropped)
         } else {
             (backing.regions, None)
         }
