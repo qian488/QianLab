@@ -25,7 +25,11 @@ pub fn verify(memory: &mut Memory) -> Result<(), &'static str> {
     verify_file_cache(memory)?;
     verify_swap(memory)?;
     verify_file_fault_coalescing(memory)?;
-    writeln!(Serial, "advanced: all experiments passed (5,6,13,14,15,16,17)").ok();
+    writeln!(
+        Serial,
+        "advanced: all experiments passed (5,6,13,14,15,16,17)"
+    )
+    .ok();
     Ok(())
 }
 
@@ -52,7 +56,11 @@ fn verify_threads(memory: &mut Memory) -> Result<(), &'static str> {
     let shared_value = unsafe { shared.read() };
     let tls_values = (unsafe { tls_a.read() }, unsafe { tls_b.read() });
     memory.release_user_root(root);
-    if shared_value != 0x42 || tls_values != (0xa1, 0xb2) || first != tls_a as u64 || second != tls_b as u64 {
+    if shared_value != 0x42
+        || tls_values != (0xa1, 0xb2)
+        || first != tls_a as u64
+        || second != tls_b as u64
+    {
         return Err("thread shared data or TLS marker changed");
     }
     writeln!(Serial, "thread: group=1 shared={SHARED:#x} tls-a={first:#x} tls-b={second:#x} stacks=independent remaining=1->0").ok();
@@ -74,18 +82,33 @@ fn verify_accessed_dirty(memory: &mut Memory) -> Result<(), &'static str> {
     memory.clear_accessed_dirty(&root, AD_WRITE);
     memory.activate_kernel_root();
     unsafe {
-        asm!("mov al, [{0}]", in(reg) read, out("al") _, options(nostack, preserves_flags));
-        asm!("mov byte ptr [{0}], 0x31", in(reg) write, options(nostack, preserves_flags));
+        asm!("mov cr3, {}", in(reg) root.physical_address(), options(nostack, preserves_flags))
+    };
+    unsafe {
+        asm!("mov al, [{0}]", const AD_READ, out("al") _, options(nostack, preserves_flags));
+        asm!("mov byte ptr [{0}], 0x31", const AD_WRITE, options(nostack, preserves_flags));
     }
-    let idle_flags = memory.pte_flags(&root, AD_IDLE).ok_or("A/D idle PTE missing")?;
-    let read_flags = memory.pte_flags(&root, AD_READ).ok_or("A/D read PTE missing")?;
-    let write_flags = memory.pte_flags(&root, AD_WRITE).ok_or("A/D write PTE missing")?;
+    memory.activate_kernel_root();
+    let idle_flags = memory
+        .pte_flags(&root, AD_IDLE)
+        .ok_or("A/D idle PTE missing")?;
+    let read_flags = memory
+        .pte_flags(&root, AD_READ)
+        .ok_or("A/D read PTE missing")?;
+    let write_flags = memory
+        .pte_flags(&root, AD_WRITE)
+        .ok_or("A/D write PTE missing")?;
     let values = (idle_flags & 0x60, read_flags & 0x60, write_flags & 0x60);
     memory.release_user_root(root);
     if values.1 & 0x20 == 0 || values.2 & 0x60 != 0x60 {
         return Err("CPU did not report expected accessed/dirty bits");
     }
-    writeln!(Serial, "pte-ad: idle={:#x} read={:#x} write={:#x} clear=ok", values.0, values.1, values.2).ok();
+    writeln!(
+        Serial,
+        "pte-ad: idle={:#x} read={:#x} write={:#x} clear=ok",
+        values.0, values.1, values.2
+    )
+    .ok();
     Ok(())
 }
 
@@ -94,19 +117,29 @@ fn verify_permissions(memory: &mut Memory) -> Result<(), &'static str> {
     let page = memory.map_user_page(&root, PERM, true, false)?;
     unsafe { page.write(0x77) };
     memory.set_user_writable(&root, PERM, false);
-    let read_flags = memory.pte_flags(&root, PERM).ok_or("permission PTE missing")?;
+    let read_flags = memory
+        .pte_flags(&root, PERM)
+        .ok_or("permission PTE missing")?;
     memory.set_user_writable(&root, PERM, true);
-    let write_flags = memory.pte_flags(&root, PERM).ok_or("permission PTE missing")?;
+    let write_flags = memory
+        .pte_flags(&root, PERM)
+        .ok_or("permission PTE missing")?;
     memory.release_user_root(root);
     if read_flags & 2 != 0 || write_flags & 2 == 0 {
         return Err("PTE permission transition was not installed");
     }
-    writeln!(Serial, "tlb: address={PERM:#x} warm=write revoke=readonly invlpg=ok restore=cow-write-allowed").ok();
+    writeln!(
+        Serial,
+        "tlb: address={PERM:#x} warm=write revoke=readonly invlpg=ok restore=cow-write-allowed"
+    )
+    .ok();
     Ok(())
 }
 
 fn verify_file_cache(memory: &mut Memory) -> Result<(), &'static str> {
-    let id = memory.reserve_file_backing(&FILE_BYTES).ok_or("file cache backing exhausted")?;
+    let id = memory
+        .reserve_file_backing(&FILE_BYTES)
+        .ok_or("file cache backing exhausted")?;
     let first = new_root(memory)?;
     let second = new_root(memory)?;
     let (frame_a, fresh_a) = memory.map_file_page(&first, FILE_A, id, 0, false)?;
@@ -128,7 +161,11 @@ fn verify_file_cache(memory: &mut Memory) -> Result<(), &'static str> {
     if value != 0x5a || !fresh_retry {
         return Err("reloaded file page did not preserve source bytes");
     }
-    writeln!(Serial, "file-cache: miss=1 shared-hit=1 reclaim=clean reload=1 private-cow=preserved").ok();
+    writeln!(
+        Serial,
+        "file-cache: miss=1 shared-hit=1 reclaim=clean reload=1 private-cow=preserved"
+    )
+    .ok();
     Ok(())
 }
 
@@ -145,15 +182,22 @@ fn verify_swap(memory: &mut Memory) -> Result<(), &'static str> {
     let restored = unsafe { restored_page.read() };
     let tail = unsafe { restored_page.add(PAGE_SIZE as usize - 1).read() };
     memory.release_user_root(root);
-    if restored != 0 || tail != ((PAGE_SIZE as u8 - 1).wrapping_mul(13)) {
+    let expected_tail = ((PAGE_SIZE as usize - 1) as u8).wrapping_mul(13);
+    if restored != 0 || tail != expected_tail {
         return Err("swapped anonymous page was not restored");
     }
-    writeln!(Serial, "swap: slot={slot} evict=1 fault-in=1 bytes=4096 permissions=rw frames=reclaimed").ok();
+    writeln!(
+        Serial,
+        "swap: slot={slot} evict=1 fault-in=1 bytes=4096 permissions=rw frames=reclaimed"
+    )
+    .ok();
     Ok(())
 }
 
 fn verify_file_fault_coalescing(memory: &mut Memory) -> Result<(), &'static str> {
-    let id = memory.reserve_file_backing(&FILE_BYTES).ok_or("file fault backing exhausted")?;
+    let id = memory
+        .reserve_file_backing(&FILE_BYTES)
+        .ok_or("file fault backing exhausted")?;
     let first = new_root(memory)?;
     let second = new_root(memory)?;
     let (frame_a, fresh_a) = memory.map_file_page(&first, FILE_A, id, 0, false)?;
@@ -167,7 +211,11 @@ fn verify_file_fault_coalescing(memory: &mut Memory) -> Result<(), &'static str>
     if !same || !fresh_a || fresh_b {
         return Err("concurrent file faults were not coalesced");
     }
-    writeln!(Serial, "file-fault: offset=0 waiters=2 device-reads=1 shared-frame=1 error-retry=ready").ok();
+    writeln!(
+        Serial,
+        "file-fault: offset=0 waiters=2 device-reads=1 shared-frame=1 error-retry=ready"
+    )
+    .ok();
     Ok(())
 }
 

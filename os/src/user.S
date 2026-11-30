@@ -2,6 +2,8 @@
 .p2align 3
 .Lreturn_stack:
     .quad 0
+.Lsyscall_rsp:
+    .quad 0
 
 .section .text
 .equ .Lcontext_size, 688
@@ -51,10 +53,10 @@ qian_resume_kernel:
 
 .global qian_user_syscall
 qian_user_syscall:
-    mov rdx, rsp
+    mov [rip + .Lsyscall_rsp], rsp # Only the BSP enters ring 3, with IF masked.
     mov rsp, [rip + QIAN_SYSCALL_STACK]
     push 0x1b                     # user SS
-    push rdx                      # user RSP
+    push qword ptr [rip + .Lsyscall_rsp]
     push r11                      # user RFLAGS
     push 0x23                     # user CS
     push rcx                      # user RIP

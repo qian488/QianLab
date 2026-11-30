@@ -187,6 +187,19 @@ impl Processes {
                         .expect("fork parent")
                         .reply(result);
                 }
+                Slice::Thread { entry, stack, tls } => {
+                    let result = self
+                        .spawn_thread(memory, index, entry, stack, tls)
+                        .unwrap_or_else(|error| error);
+                    self.slots[index]
+                        .as_mut()
+                        .expect("thread creator")
+                        .reply(result);
+                }
+                Slice::SetTls(base) => {
+                    let result = task.set_tls(memory, base);
+                    current.reply(result);
+                }
                 Slice::Wait(pid) => self.wait(index, pid),
                 Slice::File(..) => unreachable!("file calls finish within the task slice"),
                 Slice::Pipe(call) => self.pipe_call(memory, index, call),
@@ -558,6 +571,34 @@ impl Processes {
         self.slots[index] = Some(Process::new(pid as u64, parent_pid, child));
         self.next_pid += 1;
         writeln!(Serial, "process: fork parent={parent_pid} pid={pid} shared={shared} pages-before={before} pages-after={}", memory.available_pages()).ok();
+        Ok(pid)
+    }
+
+    fn spawn_thread(
+        &mut self,
+        memory: &Memory,
+        parent_index: usize,
+        entry: u64,
+        stack: u64,
+        tls: u64,
+    ) -> Result<i64, i64> {
+        let index = self.slots.iter().position(Option::is_none).ok_or(EAGAIN)?;
+        let pid = i64::try_from(self.next_pid).map_err(|_| EAGAIN)?;
+        let parent = self.slots[parent_index].as_ref().expect("thread creator");
+        let child = parent
+            .task
+            .as_ref()
+            .expect("live task")
+            .thread(memory, entry, stack, tls)?;
+        let parent_pid = parent.pid;
+        let root = child.root();
+        self.files.duplicate(child.files());
+        for end in child.files().pipe_ends() {
+            self.pipes.duplicate(end);
+        }
+        self.slots[index] = Some(Process::new(pid as u64, parent_pid, child));
+        self.next_pid += 1;
+        writeln!(Serial, "thread: create parent={parent_pid} pid={pid} root={root:#x} stack={stack:#x} tls={tls:#x}").ok();
         Ok(pid)
     }
 

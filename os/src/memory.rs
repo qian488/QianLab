@@ -405,6 +405,11 @@ impl Memory {
             .is_some()
     }
 
+    pub(crate) fn user_executable(&self, root: &UserRoot, address: u64) -> bool {
+        self.pte_flags(root, address)
+            .is_some_and(|flags| flags & NX == 0)
+    }
+
     pub(crate) fn pte_flags(&self, root: &UserRoot, address: u64) -> Option<u64> {
         let slot = self.user_leaf(root.physical_address(), address, false)?;
         Some(unsafe { slot.read() } & !PAGE_ADDRESS)
@@ -487,7 +492,12 @@ impl Memory {
             self.swap.used[index] = false;
             return Err("swap source page disappeared");
         }
-        writeln!(Serial, "swap: out address={:#x} slot={index} frame={frame:#x}", address & !(PAGE_SIZE - 1)).ok();
+        writeln!(
+            Serial,
+            "swap: out address={:#x} slot={index} frame={frame:#x}",
+            address & !(PAGE_SIZE - 1)
+        )
+        .ok();
         Ok(index)
     }
 
@@ -510,7 +520,12 @@ impl Memory {
             );
         }
         self.swap.used[slot] = false;
-        writeln!(Serial, "swap: in address={:#x} slot={slot}", address & !(PAGE_SIZE - 1)).ok();
+        writeln!(
+            Serial,
+            "swap: in address={:#x} slot={slot}",
+            address & !(PAGE_SIZE - 1)
+        )
+        .ok();
         Ok(pointer)
     }
 

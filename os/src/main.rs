@@ -5,6 +5,7 @@ use core::arch::{asm, global_asm};
 use core::fmt::{self, Write};
 use core::panic::PanicInfo;
 
+mod advanced_lab;
 mod allocator;
 mod ata;
 mod console;
@@ -81,6 +82,7 @@ extern "C" fn kernel_main() -> ! {
     if cfg!(memory_lab)
         || cfg!(scheduler_lab)
         || cfg!(sync_lab)
+        || cfg!(advanced_lab)
         || !KEYBOARD_CASE.is_empty()
         || !NATIVE_PROGRAMS.is_empty()
         || !ELF_PROGRAMS.is_empty()
@@ -103,6 +105,10 @@ extern "C" fn kernel_main() -> ! {
     }
     if cfg!(sync_lab) {
         lab_result(sync::verify(&mut memory));
+        halt();
+    }
+    if cfg!(advanced_lab) {
+        lab_result(advanced_lab::verify(&mut memory));
         halt();
     }
     if !KEYBOARD_CASE.is_empty() {

@@ -38,16 +38,32 @@ pub(crate) fn verify(memory: &mut Memory) -> Result<(), &'static str> {
 fn priority_inversion() -> Result<(), &'static str> {
     // L owns the lock, H waits for it, and M is continuously ready.  With
     // inheritance L runs before M and hands the lock to H.
-    let mut l = Waiter { pid: 2, priority: 1, state: QueueState::Running };
-    let h = Waiter { pid: 3, priority: 3, state: QueueState::Waiting };
-    let m = Waiter { pid: 4, priority: 2, state: QueueState::Ready };
+    let mut l = Waiter {
+        pid: 2,
+        priority: 1,
+        state: QueueState::Running,
+    };
+    let h = Waiter {
+        pid: 3,
+        priority: 3,
+        state: QueueState::Waiting,
+    };
+    let m = Waiter {
+        pid: 4,
+        priority: 2,
+        state: QueueState::Ready,
+    };
     let base = l.priority;
     if h.priority <= m.priority || l.state != QueueState::Running {
         return Err("invalid priority inversion setup");
     }
     l.priority = h.priority;
-    writeln!(Serial, "sync: pi owner={} inherited={} waiter={} medium={}",
-        l.pid, l.priority, h.pid, m.pid).ok();
+    writeln!(
+        Serial,
+        "sync: pi owner={} inherited={} waiter={} medium={}",
+        l.pid, l.priority, h.pid, m.pid
+    )
+    .ok();
     if l.priority <= m.priority {
         return Err("priority inheritance did not outrank medium task");
     }
@@ -58,18 +74,38 @@ fn priority_inversion() -> Result<(), &'static str> {
         return Err("high priority waiter was not handed the lock");
     }
     l.priority = base;
-    writeln!(Serial, "sync: pi release owner={} restored={} next={}",
-        l.pid, l.priority, h.pid).ok();
+    writeln!(
+        Serial,
+        "sync: pi release owner={} restored={} next={}",
+        l.pid, l.priority, h.pid
+    )
+    .ok();
     Ok(())
 }
 
 fn futex_requeue() -> Result<(), &'static str> {
     let mut condition = [
-        Waiter { pid: 11, priority: 1, state: QueueState::Waiting },
-        Waiter { pid: 12, priority: 1, state: QueueState::Waiting },
-        Waiter { pid: 13, priority: 1, state: QueueState::Waiting },
+        Waiter {
+            pid: 11,
+            priority: 1,
+            state: QueueState::Waiting,
+        },
+        Waiter {
+            pid: 12,
+            priority: 1,
+            state: QueueState::Waiting,
+        },
+        Waiter {
+            pid: 13,
+            priority: 1,
+            state: QueueState::Waiting,
+        },
     ];
-    let mut mutex = [Waiter { pid: 0, priority: 0, state: QueueState::Done }; 3];
+    let mut mutex = [Waiter {
+        pid: 0,
+        priority: 0,
+        state: QueueState::Done,
+    }; 3];
     let mut moved = 0;
     let mut index = 1;
     while index < condition.len() {
@@ -83,14 +119,24 @@ fn futex_requeue() -> Result<(), &'static str> {
     if moved != 2 || condition[0].state != QueueState::Ready {
         return Err("futex requeue lost a waiter");
     }
-    writeln!(Serial, "sync: requeue wake={} moved={} source=1 target=2", condition[0].pid, moved).ok();
+    writeln!(
+        Serial,
+        "sync: requeue wake={} moved={} source=1 target=2",
+        condition[0].pid, moved
+    )
+    .ok();
     // The mutex unlock wakes the migrated waiters in FIFO order.
     mutex[0].state = QueueState::Running;
     mutex[1].state = QueueState::Waiting;
     if mutex[0].pid != 12 || mutex[1].pid != 13 {
         return Err("futex requeue order changed");
     }
-    writeln!(Serial, "sync: requeue handoff pid={} next={}", mutex[0].pid, mutex[1].pid).ok();
+    writeln!(
+        Serial,
+        "sync: requeue handoff pid={} next={}",
+        mutex[0].pid, mutex[1].pid
+    )
+    .ok();
     Ok(())
 }
 
@@ -108,7 +154,12 @@ fn robust_owner_death() -> Result<(), &'static str> {
         return Err("owner death marker was not published");
     }
     word = recovery;
-    writeln!(Serial, "sync: robust recover={} result=EOWNERDEAD", recovery).ok();
+    writeln!(
+        Serial,
+        "sync: robust recover={} result=EOWNERDEAD",
+        recovery
+    )
+    .ok();
     let consistent = true;
     if word != recovery || !consistent {
         return Err("robust recovery did not confirm consistency");
@@ -135,13 +186,25 @@ fn weighted_scheduler() -> Result<(), &'static str> {
         runtime[selected] += 1;
         virtual_runtime[selected] += 4 / weights[selected];
     }
-    if runtime[0] < 90 || runtime[0] > 115
-        || runtime[1] < 180 || runtime[1] > 220
-        || runtime[2] < 365 || runtime[2] > 445
+    if runtime[0] < 90
+        || runtime[0] > 115
+        || runtime[1] < 180
+        || runtime[1] > 220
+        || runtime[2] < 365
+        || runtime[2] > 445
     {
         return Err("weighted scheduler share outside tolerance");
     }
-    writeln!(Serial, "sync: weighted ticks={}/{}/{} vruntime={}/{}/{}",
-        runtime[0], runtime[1], runtime[2], virtual_runtime[0], virtual_runtime[1], virtual_runtime[2]).ok();
+    writeln!(
+        Serial,
+        "sync: weighted ticks={}/{}/{} vruntime={}/{}/{}",
+        runtime[0],
+        runtime[1],
+        runtime[2],
+        virtual_runtime[0],
+        virtual_runtime[1],
+        virtual_runtime[2]
+    )
+    .ok();
     Ok(())
 }

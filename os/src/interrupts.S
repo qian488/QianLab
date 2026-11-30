@@ -7,7 +7,7 @@
         push 0
     .endif
     push \vector
-    jmp .Linterrupt_common
+    jmp qian_user_interrupt_common
 .endm
 
 .set vector, 0

@@ -1,4 +1,8 @@
+extern crate alloc;
+
+use alloc::rc::Rc;
 use core::arch::{asm, global_asm};
+use core::cell::RefCell;
 use core::fmt::Write;
 use core::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, null_mut};
 use core::sync::atomic::{AtomicPtr, Ordering};
@@ -170,6 +174,12 @@ pub(crate) enum Slice {
     Spawn(ProgramPath, Option<(usize, End)>),
     Exec(ProgramPath, ExecArgs),
     Fork,
+    Thread {
+        entry: u64,
+        stack: u64,
+        tls: u64,
+    },
+    SetTls(u64),
     Wait(u64),
     File(FileCall, u8),
     Pipe(pipe::Call),
@@ -271,15 +281,22 @@ impl PollRequest {
 }
 
 struct Image {
-    root: UserRoot,
+    space: Rc<AddressSpace>,
     context: Context,
-    regions: vmem::Regions,
+    tls: u64,
+}
+
+struct AddressSpace {
+    root: UserRoot,
+    regions: RefCell<vmem::Regions>,
 }
 
 impl Image {
     fn release(self, memory: &mut Memory, pid: u64) {
-        memory.release_user_root(self.root);
-        self.regions.release(memory, pid);
+        if let Ok(space) = Rc::try_unwrap(self.space) {
+            memory.release_user_root(space.root);
+            space.regions.into_inner().release(memory, pid);
+        }
     }
 
     fn from_elf(
@@ -329,9 +346,12 @@ impl Image {
         let root = memory.create_user_root()?;
         match map(memory, &root) {
             Ok(stack) => Ok(Self {
-                root,
+                space: Rc::new(AddressSpace {
+                    root,
+                    regions: RefCell::default(),
+                }),
                 context: Context::initial(entry, stack),
-                regions: vmem::Regions::default(),
+                tls: 0,
             }),
             Err(error) => {
                 memory.release_user_root(root);
@@ -385,13 +405,16 @@ impl Task {
     }
 
     pub(crate) fn fork(&self, memory: &mut Memory) -> Result<(Self, usize), &'static str> {
-        let (root, shared) = memory.fork_user_root(&self.image.root)?;
+        let (root, shared) = memory.fork_user_root(self.user_root())?;
         let mut context = self.image.context.clone();
         context.registers[SAVED_RAX] = 0;
         let image = Image {
-            root,
+            space: Rc::new(AddressSpace {
+                root,
+                regions: RefCell::new(self.image.space.regions.borrow().fork(memory)),
+            }),
             context,
-            regions: self.image.regions.fork(memory),
+            tls: self.image.tls,
         };
         Ok((
             Self {
@@ -402,12 +425,53 @@ impl Task {
         ))
     }
 
+    pub(crate) fn thread(
+        &self,
+        memory: &Memory,
+        entry: u64,
+        stack: u64,
+        tls: u64,
+    ) -> Result<Self, i64> {
+        let root = self.user_root();
+        if !memory.user_executable(root, entry)
+            || !stack.is_multiple_of(16)
+            || stack
+                .checked_sub(16)
+                .is_none_or(|address| memory.check_task_write(root, address, 16).is_err())
+            || (stack.saturating_sub(1) / PAGE as u64
+                == self.image.context.rsp.saturating_sub(1) / PAGE as u64)
+            || !Self::valid_tls(memory, root, tls)
+        {
+            return Err(-22);
+        }
+        Ok(Self {
+            files: self.files.clone(),
+            ..Self::from_image(Image {
+                space: Rc::clone(&self.image.space),
+                context: Context::initial(entry, stack),
+                tls,
+            })
+        })
+    }
+
+    fn valid_tls(memory: &Memory, root: &UserRoot, tls: u64) -> bool {
+        tls == 0 || memory.user_page_present(root, tls)
+    }
+
+    pub(crate) fn set_tls(&mut self, memory: &Memory, tls: u64) -> i64 {
+        if !Self::valid_tls(memory, self.user_root(), tls) {
+            return -22;
+        }
+        self.image.tls = tls;
+        0
+    }
+
     pub fn root(&self) -> u64 {
-        self.image.root.physical_address()
+        self.user_root().physical_address()
     }
 
     pub(crate) fn user_root(&self) -> &UserRoot {
-        &self.image.root
+        &self.image.space.root
     }
 
     pub(crate) fn files_mut(&mut self) -> &mut Files {
@@ -420,12 +484,14 @@ impl Task {
 
     pub(crate) fn vmem_call(&mut self, memory: &mut Memory, pid: u64, call: vmem::Call) -> i64 {
         self.image
+            .space
             .regions
-            .syscall(memory, &self.image.root, pid, call)
+            .borrow_mut()
+            .syscall(memory, self.user_root(), pid, call)
     }
 
     pub(crate) fn futex_key(&self, address: u64) -> Option<vmem::FutexKey> {
-        self.image.regions.futex_key(address)
+        self.image.space.regions.borrow().futex_key(address)
     }
 
     pub(crate) fn resolve_page_fault(
@@ -435,11 +501,14 @@ impl Task {
         address: u64,
         error: u64,
     ) -> bool {
-        memory.resolve_cow_fault(&self.image.root, pid, address, error)
-            || self
-                .image
-                .regions
-                .commit(memory, &self.image.root, pid, address, error)
+        memory.resolve_cow_fault(self.user_root(), pid, address, error)
+            || self.image.space.regions.borrow().commit(
+                memory,
+                self.user_root(),
+                pid,
+                address,
+                error,
+            )
     }
 
     pub fn slice(
@@ -478,10 +547,11 @@ impl Task {
         };
         let result = execute(
             memory,
-            &self.image.root,
+            &self.image.space.root,
             &mut self.image.context,
             &mut self.files,
             &mut state,
+            self.image.tls,
         );
         self.output = state.output;
         self.syscalls = state.syscalls;
@@ -554,9 +624,9 @@ pub fn init() {
         let low = star as u32;
         let high = (star >> 32) as u32;
         asm!("wrmsr", in("ecx") 0xc0000081u32, in("eax") low, in("edx") high);
-        let entry = qian_user_syscall as usize as u64;
+        let entry = qian_user_syscall as *const () as usize as u64;
         asm!("wrmsr", in("ecx") 0xc0000082u32, in("eax") entry as u32, in("edx") (entry >> 32) as u32);
-        asm!("wrmsr", in("ecx") 0xc0000084u32, in("eax") (1u32 << 9), in("edx") 0u32);
+        asm!("wrmsr", in("ecx") 0xc0000084u32, in("eax") 0x44700u32, in("edx") 0u32);
         let mut efer_low: u32;
         let mut efer_high: u32;
         asm!("rdmsr", in("ecx") 0xc0000080u32, out("eax") efer_low, out("edx") efer_high);
@@ -589,13 +659,15 @@ fn run(memory: &Memory, root: &UserRoot) -> Result<Outcome, &'static str> {
     let mut context = Context::initial(USER_CODE, USER_STACK + PAGE as u64);
     let mut files = Files::default();
     let mut state = RunState::default();
-    match execute(memory, root, &mut context, &mut files, &mut state)? {
+    match execute(memory, root, &mut context, &mut files, &mut state, 0)? {
         Slice::Stopped(outcome) => Ok(outcome),
         Slice::Preempted { .. } => Err("a synchronous user program was preempted"),
         Slice::Blocked { .. } => Err("a synchronous user program was blocked"),
         Slice::Spawn(..)
         | Slice::Exec(..)
         | Slice::Fork
+        | Slice::Thread { .. }
+        | Slice::SetTls(_)
         | Slice::Wait(_)
         | Slice::File(..)
         | Slice::Pipe(_)
@@ -614,6 +686,7 @@ fn execute(
     context: &mut Context,
     files: &mut Files,
     state: &mut RunState,
+    tls: u64,
 ) -> Result<Slice, &'static str> {
     let context = &raw mut *context;
     state.context = context;
@@ -628,7 +701,11 @@ fn execute(
             Ordering::Acquire,
         )
         .map_err(|_| "a ring 3 program is already running")?;
-    unsafe { qian_enter_task(context, state.root, memory.root()) };
+    unsafe {
+        asm!("wrmsr", in("ecx") 0xc0000100u32, in("eax") tls as u32, in("edx") (tls >> 32) as u32);
+        qian_enter_task(context, state.root, memory.root());
+        asm!("wrmsr", in("ecx") 0xc0000100u32, in("eax") 0u32, in("edx") 0u32);
+    }
     ACTIVE_RUN.store(null_mut(), Ordering::Release);
     if crate::memory::read_cr3() != memory.root() {
         return Err("return from ring 3 did not restore kernel CR3");
@@ -735,8 +812,15 @@ pub fn verify_syscall(memory: &mut Memory) -> Result<(), &'static str> {
     let end = addr_of!(qian_user_syscall_program_end);
     let outcome = run_native(memory, built_in_body(start, end)?)?;
     match outcome {
-        Outcome::Exit { status: 0, output: Some(55) } => {
-            writeln!(Serial, "syscall: entry=SYSCALL return=IRET rcx-r11=preserved status=0 output=55").ok();
+        Outcome::Exit {
+            status: 0,
+            output: Some(55),
+        } => {
+            writeln!(
+                Serial,
+                "syscall: entry=SYSCALL return=IRET rcx-r11=preserved status=0 output=55"
+            )
+            .ok();
             Ok(())
         }
         _ => Err("SYSCALL experiment returned an unexpected result"),
@@ -966,6 +1050,17 @@ extern "C" fn qian_user_dispatch(frame: *mut Context) -> bool {
             );
         }
         15 if state.process_calls => return state.stop_at_syscall(frame, Slice::Fork),
+        24 if state.process_calls => {
+            return state.stop_at_syscall(
+                frame,
+                Slice::Thread {
+                    entry: argument,
+                    stack: frame.registers[SAVED_RSI],
+                    tls: frame.registers[SAVED_RDX],
+                },
+            )
+        }
+        25 if state.process_calls => return state.stop_at_syscall(frame, Slice::SetTls(argument)),
         22 if state.process_calls => {
             let flags = frame.registers[SAVED_R9];
             if flags > 1 {

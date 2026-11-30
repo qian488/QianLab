@@ -27,6 +27,8 @@ pub(crate) fn run_elf(memory: &mut Memory, mut task: Task) -> Result<Outcome, &'
                 Slice::Spawn(..)
                 | Slice::Exec(..)
                 | Slice::Fork
+                | Slice::Thread { .. }
+                | Slice::SetTls(_)
                 | Slice::Wait(_)
                 | Slice::File(..)
                 | Slice::Pipe(_)
@@ -244,6 +246,8 @@ fn round_robin<const N: usize>(
                 Slice::Spawn(..)
                 | Slice::Exec(..)
                 | Slice::Fork
+                | Slice::Thread { .. }
+                | Slice::SetTls(_)
                 | Slice::Wait(_)
                 | Slice::File(..)
                 | Slice::Pipe(_)
