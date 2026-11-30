@@ -296,16 +296,29 @@ recover:
     fork worker, 3
     mov ebx, 4
     fork worker, 4
+%ifdef PERIODIC
+    fork sleeper, 5
+%endif
     syscall 19, AUX, 0, 1
     check -110
+%ifdef PERIODIC
+    cmp dword [READY], 4
+%else
     cmp dword [READY], 3
+%endif
     jne fail
     syscall 36, 0, WEIGHTED
     check 0
     syscall 38, 700
     check 0
+%ifdef PERIODIC
+    syscall 18, GATE, 4
+    check 4
+    wait_child 5, 65
+%else
     syscall 18, GATE, 3
     check 3
+%endif
     wait_child 2, 62
     wait_child 3, 62
     wait_child 4, 62
@@ -325,6 +338,34 @@ worker:
     test rax, rax
     jnz .loop
     exit 62
+
+%ifdef PERIODIC
+sleeper:
+    park
+    mov r12d, 8
+.period:
+    syscall 19, AUX, 0, 8
+    check -110
+    syscall 39, 0
+    cmp rax, 255
+    ja fail
+    mov rdi, rax
+    syscall 0, rdi
+    check 0
+    mov ecx, 1250000
+.burn:
+    dec ecx
+    jnz .burn
+    dec r12d
+    jnz .period
+    syscall 37, 0
+    cmp rax, 255
+    ja fail
+    mov rdi, rax
+    syscall 0, rdi
+    check 0
+    exit 65
+%endif
 %endif
 
 fail:

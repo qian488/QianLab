@@ -21,6 +21,8 @@ CASES = {
     "robust-poisoned": ("ROBUST=2", 330),
     "round-robin": ("WEIGHTED=0", 370),
     "weighted": ("WEIGHTED=3", 370),
+    "round-robin-sleeper": ("WEIGHTED=0", "PERIODIC=1", 370),
+    "weighted-sleeper": ("WEIGHTED=3", "PERIODIC=1", 370),
 }
 
 
@@ -40,8 +42,8 @@ def verify(image_for_archive, release, target_dir, qemu_monitor, wait_for, *, li
     directory.mkdir(parents=True, exist_ok=True)
     logs = {}
     outputs = {}
-    for name, (define, expected) in CASES.items():
-        binary = fs_test.link_program(linker, directory, name, PROGRAM, (define,))
+    for name, (*defines, expected) in CASES.items():
+        binary = fs_test.link_program(linker, directory, name, PROGRAM, defines)
         archive = fs_test.write_entries(directory / f"{name}.cpio", [
             ("bin", stat.S_IFDIR | 0o755, b""),
             ("bin/init", stat.S_IFREG | 0o755, binary),
@@ -124,3 +126,22 @@ def verify(image_for_archive, release, target_dir, qemu_monitor, wait_for, *, li
           f"timeout={outputs['inheritance-timeout']}")
     print(f"QEMU requeue unnecessary sleeps={attempts}, migrated deadlines and robust recovery verified")
     print(f"QEMU ring 3 CPU ticks round-robin={samples['round-robin']} weighted={samples['weighted']}")
+    for name in ("round-robin-sleeper", "weighted-sleeper"):
+        lines = logs[name]
+        blocked = events(lines, r"futex: block pid=5 object=\d+ offset=0x28 value=0 deadline=(\d+)")
+        timed_out = events(lines, r"futex: timeout pid=5 object=\d+ offset=0x28 deadline=(\d+) tick=(\d+)")
+        markers = [int(match[1], 16) for line in lines
+                   if (match := re.fullmatch(r"user: write_byte=0x([0-9a-f]{2})", line))]
+        tasks = dict(events(lines, r"scheduler: sample pid=(\d+) ticks=(\d+)"))
+        if (len(blocked) != 8 or timed_out != [(deadline, deadline) for deadline, in blocked]
+                or len(markers) != 9 or set(tasks) != {2, 3, 4, 5} or sum(tasks.values()) != 700):
+            raise RuntimeError(f"{name}: invalid periodic wakeup evidence")
+        resumed = markers[:-1]
+        delays = [observed - deadline for observed, (deadline,) in zip(resumed, blocked)]
+        cpu_ticks = markers[-1]
+        interval = max(later - earlier for earlier, later in zip(resumed, resumed[1:]))
+        if (min(delays) < 0 or max(delays) > 8 or not 0 < cpu_ticks < 8 * len(blocked)
+                or cpu_ticks != tasks[5]):
+            raise RuntimeError(f"{name}: unexpected wakeup delays {delays} or CPU ticks {cpu_ticks}")
+        print(f"QEMU {name}: wakeup delays={delays}, longest resume interval={interval}, "
+              f"sleeper CPU ticks={cpu_ticks}")
