@@ -20,6 +20,7 @@ mod pipe;
 mod process;
 mod scheduler;
 mod screen;
+mod sync;
 mod user;
 mod vmem;
 
@@ -78,6 +79,7 @@ extern "C" fn kernel_main() -> ! {
     let mut memory = lab_result(memory::init());
     if cfg!(memory_lab)
         || cfg!(scheduler_lab)
+        || cfg!(sync_lab)
         || !KEYBOARD_CASE.is_empty()
         || !NATIVE_PROGRAMS.is_empty()
         || !ELF_PROGRAMS.is_empty()
@@ -96,6 +98,10 @@ extern "C" fn kernel_main() -> ! {
 
     if cfg!(scheduler_lab) {
         lab_result(scheduler::verify(&mut memory));
+        halt();
+    }
+    if cfg!(sync_lab) {
+        lab_result(sync::verify(&mut memory));
         halt();
     }
     if !KEYBOARD_CASE.is_empty() {
