@@ -22,6 +22,7 @@ const EFAULT: i64 = -14;
 const EINVAL: i64 = -22;
 const ENFILE: i64 = -23;
 const EOVERFLOW: i64 = -75;
+const ETIMEDOUT: i64 = -110;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
@@ -29,7 +30,11 @@ enum State {
     WaitingKey(u64),
     WaitingChild(u64),
     WaitingPipe(Request),
-    WaitingFutex { key: FutexKey, ticket: u64 },
+    WaitingFutex {
+        key: FutexKey,
+        ticket: u64,
+        deadline: Option<u64>,
+    },
     Exited(i64),
 }
 
@@ -134,11 +139,12 @@ impl Process {
 impl Processes {
     fn schedule(&mut self, memory: &mut Memory) -> Result<Outcome, &'static str> {
         loop {
+            self.wake_futex_timeouts();
             self.wake_readers();
             self.wake_pipe_waiters(memory);
             let older_reader = self.oldest_reader().is_some();
             let Some(index) = self.next_ready() else {
-                if !older_reader {
+                if !older_reader && !self.has_futex_waiters() {
                     return Err("process table has no runnable process or device waiter");
                 }
                 interrupts::idle_until_key();
@@ -180,8 +186,12 @@ impl Processes {
                     let result = task.vmem_call(memory, current.pid, call);
                     current.reply(result);
                 }
-                Slice::FutexWait { address, expected } => {
-                    self.futex_wait(memory, index, address, expected);
+                Slice::FutexWait {
+                    address,
+                    expected,
+                    timeout,
+                } => {
+                    self.futex_wait(memory, index, address, expected, timeout);
                 }
                 Slice::FutexWake { address, limit } => self.futex_wake(index, address, limit),
                 Slice::Stopped(outcome) => {
@@ -273,7 +283,14 @@ impl Processes {
         }
     }
 
-    fn futex_wait(&mut self, memory: &Memory, index: usize, address: u64, expected: u32) {
+    fn futex_wait(
+        &mut self,
+        memory: &Memory,
+        index: usize,
+        address: u64,
+        expected: u32,
+        timeout: Option<u64>,
+    ) {
         let process = self.slots[index].as_mut().expect("futex caller");
         let task = process.task.as_ref().expect("live task");
         let Some(FutexKey { object, offset }) = task.futex_key(address) else {
@@ -295,18 +312,91 @@ impl Processes {
             writeln!(Serial, "futex: mismatch pid={pid} object={object} offset={offset:#x} expected={expected} actual={actual}").ok();
             return;
         }
+        let deadline = match timeout {
+            Some(duration) => match interrupts::ticks().checked_add(duration) {
+                Some(deadline) => Some(deadline),
+                None => {
+                    process.reply(EINVAL);
+                    return;
+                }
+            },
+            None => None,
+        };
+        if deadline == Some(interrupts::ticks()) {
+            process.reply(ETIMEDOUT);
+            writeln!(
+                Serial,
+                "futex: timeout pid={pid} object={object} offset={offset:#x} deadline={} tick={}",
+                deadline.expect("zero timeout deadline"),
+                interrupts::ticks()
+            )
+            .ok();
+            return;
+        }
         // This scheduler runs on one CPU. No user writer or futex wake can
         // run between reading the word and marking the caller as waiting.
         process.state = State::WaitingFutex {
             key: FutexKey { object, offset },
             ticket: self.next_futex,
+            deadline,
         };
         self.next_futex += 1;
-        writeln!(
-            Serial,
-            "futex: block pid={pid} object={object} offset={offset:#x} value={expected}"
-        )
+        match deadline {
+            Some(deadline) => writeln!(
+                Serial,
+                "futex: block pid={pid} object={object} offset={offset:#x} value={expected} deadline={deadline}"
+            ),
+            None => writeln!(
+                Serial,
+                "futex: block pid={pid} object={object} offset={offset:#x} value={expected}"
+            ),
+        }
         .ok();
+    }
+
+    fn has_futex_waiters(&self) -> bool {
+        self.slots.iter().flatten().any(|process| {
+            matches!(process.state, State::WaitingFutex { .. })
+        })
+    }
+
+    fn wake_futex_timeouts(&mut self) {
+        let now = interrupts::ticks();
+        loop {
+            let due = self
+                .slots
+                .iter()
+                .enumerate()
+                .filter_map(|(index, slot)| {
+                    let process = slot.as_ref()?;
+                    let State::WaitingFutex {
+                        deadline: Some(deadline),
+                        ticket,
+                        ..
+                    } = process.state
+                    else {
+                        return None;
+                    };
+                    (deadline <= now).then_some((deadline, ticket, index))
+                })
+                .min();
+            let Some((deadline, _, index)) = due else {
+                return;
+            };
+            let process = self.slots[index].as_mut().expect("timed futex waiter");
+            let pid = process.pid;
+            let State::WaitingFutex { key, .. } = process.state else {
+                unreachable!("timed futex waiter changed state");
+            };
+            process.reply(ETIMEDOUT);
+            writeln!(
+                Serial,
+                "futex: timeout pid={pid} object={} offset={:#x} deadline={deadline} tick={now}",
+                key.object,
+                key.offset
+            )
+            .ok();
+        }
     }
 
     fn futex_wake(&mut self, index: usize, address: u64, limit: u32) {
@@ -327,6 +417,7 @@ impl Processes {
                     State::WaitingFutex {
                         key: waiting_key,
                         ticket,
+                        ..
                     } if waiting_key == key => Some((ticket, process)),
                     _ => None,
                 })

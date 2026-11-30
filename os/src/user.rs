@@ -159,8 +159,14 @@ pub(crate) enum Slice {
     File(FileCall, u8),
     Pipe(pipe::Call),
     Vmem(vmem::Call),
-    FutexWait { address: u64, expected: u32 },
+    FutexWait {
+        address: u64,
+        expected: u32,
+        timeout: Option<u64>,
+    },
     FutexWake { address: u64, limit: u32 },
+    Poll(PollRequest),
+    Dup2 { old: u64, new: u64 },
     Stopped(Outcome),
 }
 
@@ -170,6 +176,55 @@ pub(crate) enum FileCall {
     Open(ProgramPath),
     Read(FileRead),
     Close(u64),
+}
+
+const MAX_POLL_FDS: usize = 8;
+
+#[derive(Clone, Copy)]
+pub(crate) struct PollFd {
+    pub(crate) fd: u64,
+    pub(crate) events: u16,
+    pub(crate) revents: u16,
+}
+
+impl PollFd {
+    const EMPTY: Self = Self {
+        fd: 0,
+        events: 0,
+        revents: 0,
+    };
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct PollRequest {
+    pub(crate) address: u64,
+    pub(crate) count: usize,
+    pub(crate) timeout: i64,
+    pub(crate) fds: [PollFd; MAX_POLL_FDS],
+}
+
+impl PollRequest {
+    fn read(memory: &Memory, root: u64, address: u64, count: u64, timeout: u64) -> Result<Self, i64> {
+        let count = usize::try_from(count).map_err(|_| -22)?;
+        if count > MAX_POLL_FDS {
+            return Err(-22);
+        }
+        let mut request = Self {
+            address,
+            count,
+            timeout: timeout as i64,
+            fds: [PollFd::EMPTY; MAX_POLL_FDS],
+        };
+        for (index, fd) in request.fds[..count].iter_mut().enumerate() {
+            let offset = (index as u64).checked_mul(8).ok_or(-14)?;
+            let pointer = address.checked_add(offset).ok_or(-14)?;
+            let mut bytes = [0; 8];
+            memory.copy_from_user(root, pointer, &mut bytes).map_err(|_| -14)?;
+            fd.fd = u32::from_le_bytes(bytes[..4].try_into().expect("poll fd")) as u64;
+            fd.events = u16::from_le_bytes(bytes[4..6].try_into().expect("poll events"));
+        }
+        Ok(request)
+    }
 }
 
 struct Image {
@@ -836,12 +891,13 @@ extern "C" fn qian_user_dispatch(frame: *mut Context) -> bool {
             );
         }
         15 if state.process_calls => return state.stop_at_syscall(frame, Slice::Fork),
-        17 | 18 if state.process_calls => {
+        17 | 18 | 19 if state.process_calls => {
             if let Ok(value) = u32::try_from(frame.registers[SAVED_RSI]) {
-                let request = if number == 17 {
+                let request = if number == 17 || number == 19 {
                     Slice::FutexWait {
                         address: argument,
                         expected: value,
+                        timeout: (number == 19).then_some(frame.registers[SAVED_RDX]),
                     }
                 } else {
                     Slice::FutexWake {
