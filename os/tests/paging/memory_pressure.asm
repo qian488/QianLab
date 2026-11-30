@@ -10,6 +10,7 @@ global _start
 %define REGION_SPAN 0x200000
 %define PREALLOC 0x50040000
 %define PRESSURE 0x50800000
+%define PRESSURE2 0x52000000
 
 %macro map_anon 2
     mov rdi, %1
@@ -43,6 +44,14 @@ global _start
     mov eax, 14
     int 0x80
     test rax, rax
+    jne fail
+%endmacro
+
+%macro reclaim 1
+    mov edi, %1
+    mov eax, 27
+    int 0x80
+    cmp rax, 1
     jne fail
 %endmacro
 
@@ -101,8 +110,18 @@ touch_prealloc:
     dec ecx
     jnz touch_prealloc
 
+    reclaim CLEAN
+    reclaim CLEAN + PAGE
+
     map_anon PRESSURE, 1
     mov byte [abs PRESSURE], 123
+
+    ; A second page table leaves no clean file page. The allocator must
+    ; automatically swap a private anonymous page before retrying this fault.
+    map_anon PRESSURE2, 1
+    mov byte [abs PRESSURE2], 124
+    cmp byte [abs PRESSURE2], 124
+    jne fail
 
     ; Reclaim must have removed only the clean cache page. Its next access
     ; faults and reloads the original archive bytes.
@@ -113,6 +132,7 @@ touch_prealloc:
     unmap KEEP, 1
     unmap PREALLOC, 1
     unmap PRESSURE, 1
+    unmap PRESSURE2, 1
     mov r12d, FIRST_REGION
     mov r13d, 4
 unmap_region:

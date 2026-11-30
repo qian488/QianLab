@@ -207,6 +207,11 @@ impl Regions {
         ))
     }
 
+    pub(crate) fn is_private_anonymous(&self, address: u64) -> bool {
+        self.find(address)
+            .is_some_and(|region| region.backing.is_none())
+    }
+
     pub(crate) fn disk_page(&self, address: u64, error: u64) -> Option<(BackingId, u64, bool)> {
         let region = self.find(address).filter(|_| error == 4)?;
         Some((region.backing?, region.start, region.disk_file?))

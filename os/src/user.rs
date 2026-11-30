@@ -534,6 +534,18 @@ impl Task {
         self.image.space.regions.borrow().file_page(address)
     }
 
+    pub(crate) fn anonymous_swap_candidate(&self, memory: &Memory, exclude: u64) -> Option<u64> {
+        memory
+            .first_private_writable_page(self.user_root(), exclude)
+            .filter(|address| {
+                self.image
+                    .space
+                    .regions
+                    .borrow()
+                    .is_private_anonymous(*address)
+            })
+    }
+
     pub(crate) fn disk_page(
         &self,
         address: u64,

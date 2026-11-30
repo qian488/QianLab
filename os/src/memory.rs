@@ -436,6 +436,20 @@ impl Memory {
             .is_some()
     }
 
+    pub(crate) fn first_private_writable_page(&self, root: &UserRoot, exclude: u64) -> Option<u64> {
+        self.private_page_slots(root)
+            .filter_map(|(address, slot)| {
+                if address == exclude {
+                    return None;
+                }
+                let entry = unsafe { slot.read() };
+                let usable =
+                    entry & (PRESENT | USER | WRITABLE | COW | SHARED) == PRESENT | USER | WRITABLE;
+                usable.then_some(address)
+            })
+            .next()
+    }
+
     pub(crate) fn user_executable(&self, root: &UserRoot, address: u64) -> bool {
         self.pte_flags(root, address)
             .is_some_and(|flags| flags & NX == 0)

@@ -376,7 +376,7 @@ impl Processes {
                 }
                 if result == Err(ENOMEM)
                     && memory.available_pages() <= FILE_RECLAIM_WATERMARK
-                    && self.reclaim_one_file_page(memory)
+                    && self.pressure_reclaim(memory, address)
                 {
                     writeln!(
                         Serial,
@@ -403,7 +403,7 @@ impl Processes {
                     return None;
                 }
                 if memory.available_pages() <= FILE_RECLAIM_WATERMARK
-                    && self.reclaim_one_file_page(memory)
+                    && self.pressure_reclaim(memory, address)
                 {
                     writeln!(
                         Serial,
@@ -470,6 +470,37 @@ impl Processes {
                 .and_then(|proc| proc.task.as_ref().map(Task::user_root));
         }
         memory.reclaim_one_file_page(roots.into_iter().flatten())
+    }
+
+    fn reclaim_one_anonymous_page(&mut self, memory: &mut Memory, exclude: u64) -> bool {
+        for index in 0..CAPACITY {
+            let candidate = self.slots[index]
+                .as_ref()
+                .and_then(|process| process.task.as_ref())
+                .and_then(|task| task.anonymous_swap_candidate(memory, exclude));
+            let Some(address) = candidate else {
+                continue;
+            };
+            let result = self.slots[index]
+                .as_mut()
+                .and_then(|process| process.task.as_mut())
+                .map(|task| task.swap_out(memory, &mut self.disk, address));
+            if result == Some(0) {
+                writeln!(
+                    Serial,
+                    "memory: pressure swap-out pid={} address={address:#x} pages={}",
+                    self.slots[index].as_ref().expect("swap process").pid,
+                    memory.available_pages()
+                )
+                .ok();
+                return true;
+            }
+        }
+        false
+    }
+
+    fn pressure_reclaim(&mut self, memory: &mut Memory, exclude: u64) -> bool {
+        self.reclaim_one_file_page(memory) || self.reclaim_one_anonymous_page(memory, exclude)
     }
 
     fn wait_file_page(
