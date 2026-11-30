@@ -1,18 +1,19 @@
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::process::Command;
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 fn temp_path(extension: &str) -> PathBuf {
+    static NEXT_PATH: AtomicUsize = AtomicUsize::new(0);
+    let index = NEXT_PATH.fetch_add(1, Ordering::Relaxed);
     let stamp = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .expect("system clock must be after the Unix epoch")
         .as_nanos();
     std::env::temp_dir().join(format!(
-        "qian-cli-{}-{}.{}",
+        "qian-cli-{}-{stamp}-{index}.{extension}",
         std::process::id(),
-        stamp,
-        extension
     ))
 }
 
@@ -59,7 +60,11 @@ fn compile_and_disassemble_round_trip() {
     let bytecode_path = bytecode.to_string_lossy().into_owned();
 
     let compiled = run_cli(&["compile", &source_path, "-o", &bytecode_path]);
-    assert!(compiled.status.success(), "stderr: {:?}", compiled.stderr);
+    assert!(
+        compiled.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&compiled.stderr)
+    );
     assert!(bytecode.exists());
 
     let disassembled = run_cli(&["disasm", &bytecode_path]);
