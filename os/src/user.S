@@ -31,7 +31,11 @@ qian_enter_task:
     mov ecx, .Lcontext_size / 8
     cld
     rep movsq
+    mov rdx, cr3
+    cmp rdx, rax
+    je .Ltask_root_active
     mov cr3, rax
+.Ltask_root_active:
     jmp qian_restore_context
 
 .global qian_resume_kernel

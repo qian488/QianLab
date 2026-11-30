@@ -21,6 +21,7 @@ import descriptor_test
 import elf_test
 import exec_test
 import execution_test
+import file_cache_budget_test
 import file_mapping_test
 import fork_test
 import fs_test
@@ -613,13 +614,15 @@ def main():
         "poll-test": poll_test,
         "descriptor-test": descriptor_test,
         "file-mapping-test": file_mapping_test,
+        "file-cache-budget-test": file_cache_budget_test,
         "runtime-disk-test": runtime_disk_test,
         "sync-test": sync_test,
         "storage-test": storage_test,
         "async-disk-test": async_disk_test,
     }
     tests_without_input = {"fs-test", "vmem-test", "file-mapping-test", "runtime-disk-test",
-                           "storage-test", "async-disk-test", "execution-test", "paging-test", "sync-test"}
+                           "storage-test", "async-disk-test", "execution-test", "paging-test",
+                           "sync-test", "file-cache-budget-test"}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["check", "build", "run", "smoke", "replay", "memory-test",
                                            "native-test", "scheduler-test", "advanced-test", "keyboard-test", "elf-test", "smp-test",

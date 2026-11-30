@@ -56,7 +56,7 @@ enum State {
         deadline: Option<u64>,
     },
     Exited(i64),
-    FilePageFailed,
+    FilePageFailed(u64),
 }
 
 struct Process {
@@ -173,13 +173,19 @@ impl Processes {
         loop {
             let tick = interrupts::ticks();
             self.service_disk(memory, tick);
-            while let Some(index) = self.slots.iter().position(|slot| {
-                slot.as_ref()
-                    .is_some_and(|process| process.state == State::FilePageFailed)
-            }) {
-                let outcome = Outcome::Fault { vector: 14, error: 4, rip: 0, cr2: None };
-                if self.slots[index].as_ref().unwrap().pid == INIT_PID {
-                    return Err("init could not load its disk-backed page");
+            while let Some((index, outcome)) =
+                self.slots.iter().enumerate().find_map(|(index, slot)| {
+                    let process = slot.as_ref()?;
+                    let State::FilePageFailed(address) = process.state else {
+                        return None;
+                    };
+                    let task = process.task.as_ref().expect("faulting task");
+                    Some((index, task.disk_page_failure(address)))
+                })
+            {
+                if index == 0 {
+                    Self::log_outcome(INIT_PID, &outcome);
+                    return Ok(outcome);
                 }
                 self.finish_child(memory, index, outcome);
             }
@@ -396,7 +402,7 @@ impl Processes {
             {
                 proc.file_page_retries = 0;
             } else {
-                proc.state = State::FilePageFailed;
+                proc.state = State::FilePageFailed(address);
             }
             return;
         }
@@ -427,7 +433,12 @@ impl Processes {
         let pid = proc.pid;
         if existing.is_some() {
             for waiter in self.slots.iter_mut().flatten() {
-                if let State::WaitingFilePage { ticket: pending, deferred, .. } = &mut waiter.state {
+                if let State::WaitingFilePage {
+                    ticket: pending,
+                    deferred,
+                    ..
+                } = &mut waiter.state
+                {
                     if *pending == ticket {
                         *deferred = false;
                     }
@@ -459,6 +470,14 @@ impl Processes {
                 continue;
             }
             let task = proc.task.as_ref().expect("faulting task");
+            if task
+                .disk_page(address, 4)
+                .is_none_or(|(id, page, _)| id != backing || page != address)
+            {
+                proc.file_page_retries = 0;
+                proc.state = State::Ready;
+                continue;
+            }
             let result = result.and_then(|count| {
                 if count != PAGE_SIZE as usize {
                     return Err(EIO);
@@ -496,7 +515,7 @@ impl Processes {
                         proc.file_page_retries += 1;
                         State::Ready
                     } else {
-                        State::FilePageFailed
+                        State::FilePageFailed(address)
                     };
                 }
             }

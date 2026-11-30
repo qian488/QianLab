@@ -9,7 +9,6 @@ global_asm!(include_str!("interrupts.S"));
 const IRQ_BASE: u8 = 32;
 const PIC_MASTER_COMMAND: u16 = 0x20;
 const PIC_SLAVE_COMMAND: u16 = 0xa0;
-const IDE_VECTOR: u8 = IRQ_BASE + 15;
 const KEY_QUEUE_SIZE: usize = 16;
 static TICKS: AtomicU64 = AtomicU64::new(0);
 static KEY_QUEUE: [AtomicU8; KEY_QUEUE_SIZE] = [const { AtomicU8::new(0) }; KEY_QUEUE_SIZE];
@@ -19,11 +18,7 @@ static KEY_EXTENDED: AtomicBool = AtomicBool::new(false);
 static KEYS_HELD: AtomicU16 = AtomicU16::new(0);
 
 extern "C" {
-<<<<<<< ours
-    static qian_interrupt_handlers: [usize; IDE_VECTOR as usize + 1];
-=======
     static qian_interrupt_handlers: [usize; 256];
->>>>>>> theirs
 }
 
 #[repr(C)]
@@ -249,6 +244,14 @@ extern "C" fn qian_interrupt_dispatch(
             }
         }
         _ => {
+            if cfg!(advanced_lab) && vector == 14 && cs & 3 == 0 {
+                if let Some(resume) =
+                    crate::advanced_lab::recover_permission_fault(error, instruction, address)
+                {
+                    unsafe { user::Context::set_kernel_resume(frame.cast_mut(), resume) };
+                    return false;
+                }
+            }
             #[cfg(smp_lab)]
             if vector == 14 {
                 if let Some(resume) = crate::smp::recover_probe(error, instruction, address) {

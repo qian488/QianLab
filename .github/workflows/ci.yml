@@ -126,6 +126,12 @@ jobs:
       - run: python os/build.py file-mapping-test --release
       - run: python os/build.py runtime-disk-test
       - run: python os/build.py runtime-disk-test --release
+      - name: Run QianOS experiments
+        run: |
+          for lab in sync execution async-disk storage file-cache-budget advanced paging smp; do
+            python os/build.py "${lab}-test"
+            python os/build.py "${lab}-test" --release
+          done
       - run: python os/build.py smoke --count 5
       - run: python os/build.py smoke --count 5 --release
       - run: cargo build -p qian-cli --locked
@@ -166,6 +172,14 @@ jobs:
             os/target/descriptor/
             os/target/file-mapping/
             os/target/runtime-disk/
+            os/target/sync/
+            os/target/execution/
+            os/target/async-disk/
+            os/target/storage/
+            os/target/file-cache-budget/
+            os/target/advanced/
+            os/target/paging/
+            os/target/smp/
             os/target/replay/
             target/lantern.qbc
           if-no-files-found: ignore

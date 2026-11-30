@@ -48,6 +48,9 @@ _start:
     xor ecx, ecx
 .verify:
     imul eax, ecx, 13
+    mov edx, ecx
+    shr edx, 9
+    add eax, edx
     add eax, 5
     cmp [rdi + rcx], al
     jne fail

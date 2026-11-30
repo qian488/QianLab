@@ -21,7 +21,9 @@ def verify(image, release, target_dir, qemu_monitor, wait_for, *, linker):
     folder = target_dir / "paging" / ("release" if release else "debug")
     folder.mkdir(parents=True, exist_ok=True)
     backing = bytearray(64 * 512)
-    backing[8 * 512:16 * 512] = bytes((index * 13 + 5) & 255 for index in range(4096))
+    backing[8 * 512:16 * 512] = bytes(
+        (index * 13 + (index >> 9) + 5) & 255 for index in range(4096)
+    )
     for name, fixture, init_defines, child_defines, fault in VARIANTS:
         binary = fs_test.link_program(linker, folder, name, FIXTURES / f"{fixture}.asm",
                                       defines=init_defines)
@@ -43,11 +45,9 @@ def verify(image, release, target_dir, qemu_monitor, wait_for, *, linker):
                      if name == "swap-read-error" else "")
             state = 'state = "2"\n' if armed else ""
             config.write_text(f'[inject-error]\nevent = "{event}"\nerrno = "5"\n'
-                              f'sector = "{sector}"\n{once_setting}immediately = "on"\n',
+                              f'sector = "{sector}"\n{once_setting}immediately = "on"\n'
+                              f'{state}{armed}',
                               encoding="ascii")
-            if armed:
-                with config.open("a", encoding="ascii") as config_file:
-                    config_file.write(state + armed)
             drive = {"driver": "blkdebug", "config": str(config),
                      "image": {"driver": "file", "filename": str(raw)}}
         with qemu_monitor(image(archive), folder / f"{name}.log",
@@ -58,7 +58,7 @@ def verify(image, release, target_dir, qemu_monitor, wait_for, *, linker):
                 if any(line.startswith(("kernel panic:", "fs: error", "memory: error"))
                        for line in report.splitlines()):
                     raise RuntimeError(report)
-                return report if "fs: complete " in report else None
+                return report if re.search(r"^fs: complete .*\n", report, re.MULTILINE) else None
             report = wait_for(complete, process, f"running paging case {name}")
         verify_trace(name, report)
     print("QEMU paging verified ATA swap, sector errors, coalesced faults and bounded retries")
@@ -87,7 +87,10 @@ def verify_trace(name, report):
                       "process: reap parent=1 pid=2 result=-5" in report)
         else:
             expected_issues = 2 if name == "file-read-error" else 1
+            winner = maps[0][0] if maps else ""
+            lbas = re.findall(rf"ata-async: issue ticket={winner} lba=(\d+) mode=", report)
             checks = (joined, len(set(issues)) == expected_issues, len(maps) == 2,
+                      list(map(int, lbas)) == list(range(8, 16)),
                       {entry[2] for entry in maps} == {"0x60001000", "0x70002000"},
                       len({entry[3] for entry in maps}) == 1,
                       len(errors) == 2 * (name == "file-read-error"))

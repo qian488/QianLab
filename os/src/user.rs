@@ -109,7 +109,6 @@ const _: () = {
 };
 
 impl Context {
-    #[cfg(smp_lab)]
     pub(crate) unsafe fn set_kernel_resume(frame: *mut Self, rip: u64) {
         unsafe { core::ptr::addr_of_mut!((*frame).rip).write(rip) };
     }
@@ -616,6 +615,16 @@ impl Task {
         self.image.context.registers[SAVED_RAX] = value as u64;
     }
 
+    pub(crate) fn disk_page_failure(&self, address: u64) -> Outcome {
+        let context = &self.image.context;
+        Outcome::Fault {
+            vector: context.vector,
+            error: context.error,
+            rip: context.rip,
+            cr2: Some(address),
+        }
+    }
+
     pub fn release(self, memory: &mut Memory) {
         self.image.release(memory, 0);
     }
@@ -686,7 +695,7 @@ pub fn init() {
     interrupts::install_user_gate(qian_user_interrupt as *const () as usize);
 }
 
-fn program(
+pub(crate) fn program(
     memory: &mut Memory,
     root: &UserRoot,
     body: &[u8],
@@ -705,7 +714,7 @@ fn program(
     Ok(())
 }
 
-fn run(memory: &Memory, root: &UserRoot) -> Result<Outcome, &'static str> {
+pub(crate) fn run(memory: &Memory, root: &UserRoot) -> Result<Outcome, &'static str> {
     let mut context = Context::initial(USER_CODE, USER_STACK + PAGE as u64);
     let mut files = Files::default();
     let mut state = RunState::default();

@@ -210,3 +210,18 @@ python os/build.py futex-test --release
 | `python os/build.py descriptor-test` | [描述符重定向及管线退出](../docs/experiments/descriptor-pipeline.md) |
 | `python os/build.py file-mapping-test` | [文件页复用与私有写入](../docs/experiments/file-mapping.md) |
 | `python os/build.py runtime-disk-test` | [从单独的 IDE 数据盘读取指定扇区](../docs/experiments/runtime-disk.md) |
+
+## QianOS 实验索引
+
+下表对应后续设计的 20 项实验。每条命令默认运行 Debug 镜像，加 `--release` 切换配置。CI 执行两种配置并保存各用例的串口日志。 [实验设计](../docs/18-qianos-experiment-designs.md) · [实测记录](../docs/IMPLEMENTATION_STATUS.md#qianos-内核实验)
+
+| 编号 | 实验和复现命令 |
+| --- | --- |
+| 1–4 | `python os/build.py sync-test` · [优先级继承、futex 迁移、持锁者死亡与加权调度](../docs/experiments/sync-scheduling.md) |
+| 5–6 | `python os/build.py execution-test` · [用户线程、TLS 和两种系统调用入口](../docs/experiments/user-execution.md) |
+| 7–9 | `python os/build.py async-disk-test` · [ATA IRQ、超时与 DMA](../docs/experiments/ata-async-dma.md) |
+| 10–12 | `python os/build.py storage-test` · [块缓存、刷盘和跨扇区恢复](../docs/experiments/storage-cache-write-recovery.md) |
+| 13 | `python os/build.py file-cache-budget-test` · [文件页回收与 COW](../docs/experiments/paging-and-tlb.md#13-文件干净页与私有-cow-页) |
+| 14–15 | `python os/build.py advanced-test` · [A/D 位和保持 CR3 的本地 TLB 失效](../docs/experiments/paging-and-tlb.md#14-硬件-accessed-与-dirty-位) |
+| 16–17 | `python os/build.py paging-test` · [匿名页换出与磁盘文件缺页合并](../docs/experiments/paging-and-tlb.md#16-匿名页换入与换出) |
+| 18–20 | `python os/build.py smp-test` · [双核启动、内存顺序与 TLB shootdown](../docs/experiments/smp.md) |

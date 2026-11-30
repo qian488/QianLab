@@ -68,6 +68,8 @@ python os/build.py run --cartridge
 
 裸机内核可以分配物理页、维护页表，并运行两个有独立地址空间的 ring 3 程序。原生编译器把 Qian 整数脚本转换为 Linux x86-64 汇编。CPU 软件渲染器可以将旋转立方体或 `.qian` 场景的指定帧输出成 PPM。 [底层实验路线](docs/16-low-level-roadmap.md) · [裸机内存管理设计](docs/17-kernel-memory-design.md)
 
+QianOS 的 20 项后续实验覆盖用户线程、同步、ATA 与分页，以及两个 vCPU 之间的内存顺序和 TLB 失效。可从命令索引找到每组实验的复现入口和串口日志。 [QianOS 实验索引](os/README.md#qianos-实验索引)
+
 ```sh
 python os/build.py memory-test --release
 python os/build.py native-test --release

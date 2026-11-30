@@ -63,3 +63,5 @@
 | [描述符重定向与管线](experiments/descriptor-pipeline.md) | 父进程保留或关闭最后一个多余写端 | 重定向后的数据流和 EOF 时机 |
 | [文件按需分页](experiments/file-mapping.md) | 不同进程映射同一文件页，关闭描述符后读写 | 物理帧地址、尾页补零和 COW |
 | [运行期磁盘读取](experiments/runtime-disk.md) | 用同一启动镜像读取两份只差一个扇区的数据盘 | ATA 状态、目标扇区校验和和越界返回 |
+
+后续 20 项实验从同步与调度延伸到用户线程、ATA、磁盘分页和多核。每项有 QEMU 对照、串口记录和复现命令。 [实验设计](18-qianos-experiment-designs.md) · [复现索引](../os/README.md#qianos-实验索引)

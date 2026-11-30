@@ -131,7 +131,11 @@ impl Disk {
     }
 
     pub(crate) fn release_gate_for(&mut self, ticket: u64) {
-        if self.active.as_ref().is_some_and(|request| request.ticket == ticket) {
+        if self
+            .active
+            .as_ref()
+            .is_some_and(|request| request.ticket == ticket)
+        {
             self.release_gate();
         }
     }

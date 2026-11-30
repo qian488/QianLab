@@ -10,11 +10,13 @@ def verify(image, release, target_dir, qemu_monitor, wait_for):
             if any(line.startswith(("kernel panic:", "memory: error", "exception:"))
                    for line in lines):
                 raise RuntimeError("advanced experiment reported a fatal guest event")
-            return lines if any(line.startswith("advanced: pte-ad complete")
+            return lines if any(line.startswith("advanced: page-table checks complete")
                                 for line in lines) else None
 
         lines = wait_for(completed, process, "waiting for the advanced QianOS experiments")
     expected = "pte-ad: idle=0x0 read=0x20 write=0x60 clear=ok"
-    if lines.count(expected) != 2:
+    if lines.count(expected) != 2 or not any(
+            line.startswith("tlb-local: ") and line.endswith("invlpg read=1 write-fault=0x3")
+            for line in lines):
         raise RuntimeError(f"Unexpected A/D trace: {lines}")
-    print("QEMU verified hardware accessed and dirty bits in two passes")
+    print("QEMU verified hardware accessed/dirty bits and write protection after local invalidation")
