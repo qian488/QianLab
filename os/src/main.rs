@@ -15,6 +15,7 @@ mod exec_args;
 mod files;
 mod initramfs;
 mod interrupts;
+mod journal;
 mod memory;
 mod pipe;
 mod process;

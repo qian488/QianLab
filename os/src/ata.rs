@@ -18,6 +18,8 @@ const LBA: u8 = 0x40;
 const DISABLE_IRQ: u8 = 0x02;
 const IDENTIFY: u8 = 0xec;
 const READ_SECTORS: u8 = 0x20;
+const WRITE_SECTORS: u8 = 0x30;
+const FLUSH_CACHE: u8 = 0xe7;
 const BSY: u8 = 0x80;
 const DF: u8 = 0x20;
 const DRQ: u8 = 0x08;
@@ -30,6 +32,7 @@ const ENODEV: i64 = -19;
 const EINVAL: i64 = -22;
 const EFAULT: i64 = -14;
 
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct Read {
     pub(crate) lba: u64,
     pub(crate) address: u64,
@@ -39,6 +42,13 @@ pub(crate) struct Read {
 #[derive(Default)]
 pub(crate) struct Disk {
     capacity: Option<u32>,
+    // Oldest to newest. The second slot is most recently used.
+    cache: [Option<CacheEntry>; 2],
+}
+
+struct CacheEntry {
+    lba: u32,
+    data: [u8; SECTOR_SIZE],
 }
 
 #[derive(Debug)]
@@ -91,33 +101,10 @@ impl Disk {
         if !(1..=MAX_REQUEST as u64).contains(&sectors) {
             return EINVAL;
         }
-        let capacity = match self.capacity {
-            Some(capacity) => u64::from(capacity),
-            None => match identify() {
-                Ok(capacity) => {
-                    self.capacity = Some(capacity);
-                    writeln!(
-                        Serial,
-                        "ata: identify channel=secondary drive=master sectors={capacity}"
-                    )
-                    .ok();
-                    u64::from(capacity)
-                }
-                Err(error) => {
-                    error.log(lba);
-                    return error.errno();
-                }
-            },
+        let count = match self.readable_count(lba, sectors) {
+            Ok(count) => count,
+            Err(error) => return error,
         };
-        if lba >= capacity {
-            writeln!(
-                Serial,
-                "ata: range lba={lba} sectors={sectors} capacity={capacity}"
-            )
-            .ok();
-            return EINVAL;
-        }
-        let count = sectors.min(capacity - lba) as usize;
         let mut buffer = [0; MAX_REQUEST * SECTOR_SIZE];
         let bytes = &mut buffer[..count * SECTOR_SIZE];
         for (index, sector) in bytes
@@ -129,12 +116,7 @@ impl Disk {
             let sector_lba = (lba + index as u64) as u32;
             match read_sector(sector_lba, sector) {
                 Ok(status) => {
-                    let checksum: u32 = sector.iter().map(|byte| u32::from(*byte)).sum();
-                    writeln!(
-                        Serial,
-                        "ata: sector lba={sector_lba} status={status:#04x} checksum={checksum}"
-                    )
-                    .ok();
+                    log_sector(sector_lba, status, sector);
                 }
                 Err(error) => {
                     error.log(u64::from(sector_lba));
@@ -157,6 +139,149 @@ impl Disk {
         )
         .ok();
         result as i64
+    }
+    fn capacity(&mut self, lba: u64) -> Result<u64, i64> {
+        match self.capacity {
+            Some(capacity) => Ok(u64::from(capacity)),
+            None => match identify() {
+                Ok(capacity) => {
+                    self.capacity = Some(capacity);
+                    writeln!(
+                        Serial,
+                        "ata: identify channel=secondary drive=master sectors={capacity}"
+                    )
+                    .ok();
+                    Ok(u64::from(capacity))
+                }
+                Err(error) => {
+                    error.log(lba);
+                    Err(error.errno())
+                }
+            },
+        }
+    }
+
+    fn readable_count(&mut self, lba: u64, sectors: u64) -> Result<usize, i64> {
+        let capacity = self.capacity(lba)?;
+        if lba >= capacity {
+            writeln!(
+                Serial,
+                "ata: range lba={lba} sectors={sectors} capacity={capacity}"
+            )
+            .ok();
+            return Err(EINVAL);
+        }
+        Ok(sectors.min(capacity - lba) as usize)
+    }
+
+    pub(crate) fn read_cached(
+        &mut self,
+        memory: &mut Memory,
+        root: &UserRoot,
+        pid: u64,
+        request: Read,
+    ) -> i64 {
+        if request.sectors != 1 {
+            return EINVAL;
+        }
+        if let Err(error) = self.readable_count(request.lba, 1) {
+            return error;
+        }
+        let lba = request.lba as u32;
+        let data = if let Some(index) = self
+            .cache
+            .iter()
+            .position(|entry| entry.as_ref().is_some_and(|entry| entry.lba == lba))
+        {
+            self.cache.swap(index, 1);
+            writeln!(Serial, "ata-cache: hit lba={lba}").ok();
+            &self.cache[1].as_ref().expect("cache hit").data
+        } else {
+            let mut data = [0; SECTOR_SIZE];
+            writeln!(Serial, "ata-cache: miss lba={lba}").ok();
+            if let Err(error) = self.read_block(request.lba, &mut data) {
+                return error;
+            }
+            if let Some(evicted) = self.cache[0].take() {
+                writeln!(Serial, "ata-cache: evict lba={}", evicted.lba).ok();
+            }
+            self.cache[0] = self.cache[1].replace(CacheEntry { lba, data });
+            &self.cache[1].as_ref().expect("cached sector").data
+        };
+        match memory.copy_to_task(root, request.address, data, pid) {
+            Ok(()) => SECTOR_SIZE as i64,
+            Err(()) => EFAULT,
+        }
+    }
+
+    pub(crate) fn write(&mut self, memory: &Memory, root: &UserRoot, request: Read) -> i64 {
+        if request.sectors != 1 {
+            return EINVAL;
+        }
+        let mut data = [0; SECTOR_SIZE];
+        if memory
+            .copy_from_task(root, request.address, &mut data)
+            .is_err()
+        {
+            return EFAULT;
+        }
+        match self.write_block(request.lba, &data) {
+            Ok(()) => SECTOR_SIZE as i64,
+            Err(error) => error,
+        }
+    }
+
+    pub(crate) fn read_block(&mut self, lba: u64, data: &mut [u8; SECTOR_SIZE]) -> Result<(), i64> {
+        self.readable_count(lba, 1)?;
+        let sector = lba as u32;
+        let status = read_sector(sector, data).map_err(|error| {
+            error.log(lba);
+            error.errno()
+        })?;
+        log_sector(sector, status, data);
+        Ok(())
+    }
+
+    pub(crate) fn write_block(&mut self, lba: u64, data: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
+        self.readable_count(lba, 1)?;
+        let sector = lba as u32;
+        for entry in &mut self.cache {
+            if entry.as_ref().is_some_and(|entry| entry.lba == sector) {
+                *entry = None;
+            }
+        }
+        if self.cache[1].is_none() {
+            self.cache.swap(0, 1);
+        }
+        let status = write_sector(sector, data).map_err(|error| {
+            error.log(lba);
+            error.errno()
+        })?;
+        writeln!(Serial, "ata: write lba={lba} status={status:#04x}").ok();
+        Ok(())
+    }
+
+    pub(crate) fn flush(&mut self) -> i64 {
+        if let Err(error) = self.capacity(0) {
+            return error;
+        }
+        let result = (|| {
+            wait_status(false, false)?;
+            outb(STATUS, FLUSH_CACHE);
+            delay();
+            wait_status(false, true)
+        })();
+        match result {
+            Ok(status) => {
+                writeln!(Serial, "ata: flush status={status:#04x}").ok();
+                0
+            }
+            Err(error) => {
+                writeln!(Serial, "ata: flush failed").ok();
+                error.log(0);
+                error.errno()
+            }
+        }
     }
 }
 
@@ -190,20 +315,49 @@ fn identify() -> Result<u32, Failure> {
     Ok(capacity)
 }
 
-fn read_sector(lba: u32, buffer: &mut [u8; SECTOR_SIZE]) -> Result<u8, Failure> {
+fn log_sector(lba: u32, status: u8, sector: &[u8; SECTOR_SIZE]) {
+    let checksum: u32 = sector.iter().map(|byte| u32::from(*byte)).sum();
+    writeln!(
+        Serial,
+        "ata: sector lba={lba} status={status:#04x} checksum={checksum}"
+    )
+    .ok();
+}
+
+fn select_sector(lba: u32, count: u8) -> Result<(), Failure> {
     let [low, mid, high, head] = lba.to_le_bytes();
     outb(DEVICE, MASTER | LBA | head);
     delay();
     wait_status(false, false)?;
-    outb(SECTOR_COUNT, 1);
+    outb(SECTOR_COUNT, count);
     outb(LBA_LOW, low);
     outb(LBA_MID, mid);
     outb(LBA_HIGH, high);
+    Ok(())
+}
+
+fn read_sector(lba: u32, buffer: &mut [u8; SECTOR_SIZE]) -> Result<u8, Failure> {
+    select_sector(lba, 1)?;
     outb(STATUS, READ_SECTORS);
     delay();
     wait_status(true, true)?;
     for bytes in buffer.as_chunks_mut::<2>().0 {
         *bytes = data_word().to_le_bytes();
+    }
+    delay();
+    wait_status(false, true)
+}
+
+fn write_sector(lba: u32, buffer: &[u8; SECTOR_SIZE]) -> Result<u8, Failure> {
+    select_sector(lba, 1)?;
+    outb(STATUS, WRITE_SECTORS);
+    delay();
+    wait_status(true, true)?;
+    for bytes in buffer.as_chunks::<2>().0 {
+        let word = u16::from_le_bytes(*bytes);
+        unsafe {
+            asm!("out dx, ax", in("dx") DATA, in("ax") word, options(nomem, nostack, preserves_flags))
+        };
     }
     delay();
     wait_status(false, true)

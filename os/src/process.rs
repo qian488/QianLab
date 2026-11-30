@@ -8,7 +8,7 @@ use crate::memory::Memory;
 use crate::pipe::{Call, End, Pipes, Request, POLLERR, POLLHUP, POLLIN, POLLNVAL};
 use crate::user::{FileCall, Outcome, PollRequest, Slice, Task, MAX_POLL_FDS};
 use crate::vmem::{self, FutexKey};
-use crate::{interrupts, Serial};
+use crate::{interrupts, journal, Serial};
 
 pub(crate) const CAPACITY: usize = 8;
 const INIT_PID: u64 = 1;
@@ -276,6 +276,16 @@ impl Processes {
                     self.disk
                         .read(memory, task.user_root(), process.pid, request)
                 }
+                FileCall::ReadCachedDisk(request) => {
+                    self.disk
+                        .read_cached(memory, task.user_root(), process.pid, request)
+                }
+                FileCall::WriteDisk(request) => self.disk.write(memory, task.user_root(), request),
+                FileCall::FlushDisk => self.disk.flush(),
+                FileCall::CommitDisk(address) => {
+                    journal::commit(&mut self.disk, memory, task.user_root(), address)
+                }
+                FileCall::RecoverDisk => journal::recover(&mut self.disk),
             };
             // File I/O runs under the kernel root so it can update COW mappings.
             // Complete it within the same quantum as a synchronous syscall.

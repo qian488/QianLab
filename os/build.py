@@ -29,6 +29,7 @@ import process_test
 import runtime_disk_test
 import scheduler_test
 import shmem_test
+import storage_test
 import timed_futex_test
 import vmem_test
 
@@ -171,15 +172,18 @@ def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, nativ
     return image
 
 
-def qemu_args(image, memory_mib=32, *, data_drive=None):
+def qemu_args(image, memory_mib=32, *, data_drive=None, persistent_data=False):
     # QEMU treats a comma inside a -drive value as a separator unless doubled.
     image = str(image).replace(",", ",,")
+    boot_drive = f"format=raw,file={image}" + (",snapshot=on" if persistent_data else "")
     command = ["qemu-system-x86_64", "-machine", "pc,accel=tcg", "-m", f"{memory_mib}M",
-               "-drive", f"format=raw,file={image}", "-boot", "c", "-no-reboot", "-snapshot"]
+               "-drive", boot_drive, "-boot", "c", "-no-reboot"]
+    if not persistent_data:
+        command += ["-snapshot"]
     if isinstance(data_drive, dict):
         block = {"driver": "raw", "node-name": "qian-data", "file": data_drive}
         command += ["-blockdev", json.dumps(block),
-                    "-device", "ide-hd,drive=qian-data,bus=ide.1,unit=0"]
+                    "-device", "ide-hd,drive=qian-data,bus=ide.1,unit=0,werror=report"]
     elif data_drive is not None:
         filename = str(data_drive).replace(",", ",,")
         command += ["-drive", f"if=ide,index=2,media=disk,format=raw,file={filename}"]
@@ -232,12 +236,14 @@ def image_pixels(file):
 
 
 @contextmanager
-def qemu_monitor(image, serial, errors, memory_mib=32, *, deterministic=False, data_drive=None):
+def qemu_monitor(image, serial, errors, memory_mib=32, *, deterministic=False,
+                 data_drive=None, persistent_data=False):
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
         port = reserved.getsockname()[1]
     serial.write_text("", encoding="utf-8")
-    command = qemu_args(image, memory_mib, data_drive=data_drive) + [
+    command = qemu_args(image, memory_mib, data_drive=data_drive,
+                        persistent_data=persistent_data) + [
         "-display", "none", "-serial", "file:" + str(serial), "-monitor", "none",
         "-qmp", f"tcp:127.0.0.1:{port},server=on,wait=off",
     ]
@@ -595,8 +601,10 @@ def main():
         "descriptor-test": descriptor_test,
         "file-mapping-test": file_mapping_test,
         "runtime-disk-test": runtime_disk_test,
+        "storage-test": storage_test,
     }
-    tests_without_input = {"fs-test", "vmem-test", "file-mapping-test", "runtime-disk-test"}
+    tests_without_input = {"fs-test", "vmem-test", "file-mapping-test", "runtime-disk-test",
+                           "storage-test"}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["check", "build", "run", "smoke", "replay", "memory-test",
                                            "native-test", "scheduler-test", "sync-test", "keyboard-test", "elf-test",

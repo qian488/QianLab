@@ -203,6 +203,11 @@ pub(crate) enum FileCall {
     Read(FileRead),
     Close(u64),
     ReadDisk(ata::Read),
+    ReadCachedDisk(ata::Read),
+    WriteDisk(ata::Read),
+    FlushDisk,
+    CommitDisk(u64),
+    RecoverDisk,
 }
 
 pub(crate) const MAX_POLL_FDS: usize = 8;
@@ -1023,18 +1028,22 @@ extern "C" fn qian_user_dispatch(frame: *mut Context) -> bool {
                 },
             );
         }
-        23 if state.process_calls => {
-            return state.stop_at_syscall(
-                frame,
-                Slice::File(
-                    FileCall::ReadDisk(ata::Read {
-                        lba: argument,
-                        address: frame.registers[SAVED_RSI],
-                        sectors: frame.registers[SAVED_RDX],
-                    }),
-                    state.ticks_left,
-                ),
-            );
+        23 | 43..=47 if state.process_calls => {
+            let request = ata::Read {
+                lba: argument,
+                address: frame.registers[SAVED_RSI],
+                sectors: frame.registers[SAVED_RDX],
+            };
+            let call = match number {
+                23 => FileCall::ReadDisk(request),
+                43 => FileCall::ReadCachedDisk(request),
+                44 => FileCall::WriteDisk(request),
+                45 => FileCall::FlushDisk,
+                46 => FileCall::CommitDisk(argument),
+                47 => FileCall::RecoverDisk,
+                _ => unreachable!(),
+            };
+            return state.stop_at_syscall(frame, Slice::File(call, state.ticks_left));
         }
         _ => -38,
     };
