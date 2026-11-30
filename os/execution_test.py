@@ -1,4 +1,4 @@
-"""Compare both syscall entry paths, preempted TLS threads, and fork COW."""
+"""Compare syscall dispatch and wakeups, preempted TLS threads, and fork COW."""
 
 from pathlib import Path
 import re
@@ -29,10 +29,26 @@ def verify(image, release, target_dir, qemu_monitor, wait_for, *, linker):
         report = "\n".join(lines)
         done = re.search(r"fs: complete status=0 output=(\d+) pages=(\d+)", report)
         boot = re.search(r"fs: boot path=/bin/init pages=(\d+)", report)
-        checkpoints = ("poll: block pid=1", "poll: wake pid=1 result=0",
-                       "cow: write pid=2", "thread: create parent=1 pid=3",
-                       "process: reap parent=1 pid=3 result=9")
-        if not done or not boot or boot[1] != done[2] or int(done[1]) == 0 or any(
-                checkpoint not in report for checkpoint in checkpoints):
+        checkpoints = (
+            r"poll: block pid=1 nfds=0 deadline=(\d+)",
+            r"poll: wake pid=1 result=0 tick=\1",
+            r"cow: write pid=2 .*",
+            r"futex: block pid=1 object=(\d+) offset=0x0 value=0 deadline=\d+",
+            r"futex: ready pid=1 object=\2 offset=0x0",
+            r"futex: wake pid=2 object=\2 offset=0x0 limit=1 woken=1 tick=\d+",
+            r"process: reap parent=1 pid=2 result=7",
+            r"thread: create parent=1 pid=3 .*",
+            r"user: write_byte=0x(43|50)",
+            r"user: write_byte=0x44",
+            r"user: write_byte=0x52",
+            r"process: reap parent=1 pid=3 result=9",
+        )
+        ordered = re.search(r"\n(?:[^\n]*\n)*?".join(f"^{event}$" for event in checkpoints),
+                            report, re.MULTILINE)
+        thread_markers = re.findall(r"^user: write_byte=0x(43|50|44|52)$", report, re.MULTILINE)
+        if (not done or not boot or boot[1] != done[2] or int(done[1]) == 0 or not ordered
+                or sorted(thread_markers[:2]) != ["43", "50"]
+                or thread_markers[2:] != ["44", "52"]):
             raise RuntimeError(report)
-        print(f"QEMU {name}: 1024 empty calls took {done[1]} guest TSC units")
+        print(f"QEMU {name}: peer wakeup and thread order verified, "
+              f"1024 empty calls took {done[1]} guest TSC units")

@@ -1,8 +1,10 @@
 bits 64
+default abs
 global _start
 %ifndef FAST
 %define FAST 0
 %endif
+%define WAKE_WORD 0x60500000
 %macro call_os 1
     mov eax, %1
 %if FAST
@@ -68,11 +70,33 @@ _start:
     or rax, rdx
     sub rax, r14
     mov r15, rax
+
+    mov edi, WAKE_WORD
+    mov esi, 4096
+    mov edx, 3
+    call_os 16
+    cmp rax, WAKE_WORD
+    jne fail
+    mov dword [WAKE_WORD], 0
+
     call_os 15
     test rax, rax
     js fail
     jz fork_child
-    mov rdi, rax
+    mov r14, rax
+    mov edi, WAKE_WORD
+    xor esi, esi
+    mov edx, 30
+    push 73
+    call_os 19
+    test rax, rax
+    jnz fail
+    pop rdx
+    cmp rdx, 73
+    jne fail
+    cmp dword [WAKE_WORD], 29
+    jne fail
+    mov rdi, r14
     call_os 8
     cmp rax, 7
     jne fail
@@ -87,15 +111,24 @@ _start:
     jle fail
     mov r14, rax
     push 42
-    mov ecx, 2000000
-.spin:
+    mov edi, 'P'
+    call_os 0
+    mov dword [rel parent_started], 1
+    mov ecx, 16000000
+.wait_child:
+    cmp qword [rel value], 3
+    je .child_done
     pause
-    loop .spin
+    loop .wait_child
+    jmp fail
+.child_done:
     pop rcx
     cmp rcx, 42
     jne fail
     cmp qword [fs:0], 101
     jne fail
+    mov edi, 'R'
+    call_os 0
     mov rdi, r14
     call_os 8
     cmp rax, 9
@@ -110,22 +143,42 @@ _start:
     call_os 1
 fork_child:
     mov qword [rel value], 1
+    xor edi, edi
+    xor esi, esi
+    mov edx, 2
+    call_os 20
+    test rax, rax
+    jnz fail
+    mov dword [WAKE_WORD], 29
+    mov edi, WAKE_WORD
+    mov esi, 1
+    call_os 18
+    cmp rax, 1
+    jne fail
     mov edi, 7
     call_os 1
 thread_child:
     cmp qword [fs:0], 202
     jne fail
     mov qword [rel value], 2
+    mov edi, 'C'
+    call_os 0
     push 99
-    mov ecx, 2000000
-.spin:
+    mov ecx, 16000000
+.wait_parent:
+    cmp dword [rel parent_started], 1
+    je .parent_ran
     pause
-    loop .spin
+    loop .wait_parent
+    jmp fail
+.parent_ran:
     pop rcx
     cmp rcx, 99
     jne fail
     cmp qword [fs:0], 202
     jne fail
+    mov edi, 'D'
+    call_os 0
     mov qword [rel value], 3
     mov edi, 9
     call_os 1
@@ -138,6 +191,7 @@ section .data
 value: dq 0
 main_tls: dq 101
 child_tls: dq 202
+parent_started: dd 0
 section .bss
 align 4096
 resb 4096
