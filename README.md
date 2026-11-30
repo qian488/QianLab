@@ -1,6 +1,8 @@
 # Qian Lab 千言实验室
 
-Qian Lab 是一台用 `.qian` 编写游戏的虚拟游戏机，也是一个底层技术实验项目。Playground 可以试玩、编辑和分享卡带，并查看脚本的执行过程。QEMU 中的 Rust 内核复用同一套 Qian VM，通过 VGA 显示卡带画面。 [游戏机路线图](docs/14-console-roadmap.md)
+Qian Lab 是一台用 `.qian` 编写游戏的虚拟游戏机，也是一个可复现的底层技术实验平台。项目的最终目的，是让使用者从同一份脚本出发，逐层观察编译器、虚拟机、渲染管线和 QianOS 如何工作，并用固定输入、串口日志和资源计数验证每个结论。Playground 可以试玩、编辑和分享卡带，并查看脚本的执行过程。QEMU 中的 Rust 内核复用同一套 Qian VM，通过 VGA 显示卡带画面。 [产品简报](docs/00-product-brief.md) · [游戏机路线图](docs/14-console-roadmap.md)
+
+当前已完成产品闭环和 QianOS 20 项基础实验。QianOS 是研究型实验内核，当前目标是研究可观察、可复现的机制，支持范围以 QEMU 夹具和实验文档为准。
 
 ## 先读什么
 
@@ -69,6 +71,8 @@ python os/build.py run --cartridge
 裸机内核可以分配物理页、维护页表，并运行两个有独立地址空间的 ring 3 程序。原生编译器把 Qian 整数脚本转换为 Linux x86-64 汇编。CPU 软件渲染器可以将旋转立方体或 `.qian` 场景的指定帧输出成 PPM。 [底层实验路线](docs/16-low-level-roadmap.md) · [裸机内存管理设计](docs/17-kernel-memory-design.md)
 
 QianOS 的 20 项后续实验覆盖用户线程、同步、ATA 与分页，以及两个 vCPU 之间的内存顺序和 TLB 失效。可从命令索引找到每组实验的复现入口和串口日志。 [QianOS 实验索引](os/README.md#qianos-实验索引)
+
+下一阶段推进内存压力实验。固定负载依次访问文件页 A、匿名页 X、文件页 B、再次访问 A、修改 X、访问文件页 C，比较 1、2、4 个可回收页预算。第一步把干净文件页回收接入物理页分配失败路径，再接入匿名页换出，最后比较 FIFO、Clock 和 I/O 等待期间的调度进展。验收数据包括缺页、文件重读、匿名页换入换出、ATA 请求、回收页、换页槽、COW 校验、错误码、空闲物理页和 PIT tick。 [内存压力实验计划](docs/19-memory-pressure-plan.md) · [阶段路线图](docs/02-roadmap.md#下一阶段内存压力下的自动回收与换页)
 
 ```sh
 python os/build.py memory-test --release

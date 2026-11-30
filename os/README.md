@@ -225,3 +225,17 @@ python os/build.py futex-test --release
 | 14–15 | `python os/build.py advanced-test` · [A/D 位和保持 CR3 的本地 TLB 失效](../docs/experiments/paging-and-tlb.md#14-硬件-accessed-与-dirty-位) |
 | 16–17 | `python os/build.py paging-test` · [匿名页换出与磁盘文件缺页合并](../docs/experiments/paging-and-tlb.md#16-匿名页换入与换出) |
 | 18–20 | `python os/build.py smp-test` · [双核启动、内存顺序与 TLB shootdown](../docs/experiments/smp.md) |
+
+## 下一阶段：内存压力
+
+20 项基础实验完成后，下一阶段研究文件页回收、匿名页换出、磁盘 I/O 与任务调度的关系。首个实现切片把干净文件页回收接入物理页分配失败路径，固定负载依次访问文件页 A、匿名页 X、文件页 B、再次访问 A、修改 X、访问文件页 C，并比较 1、2、4 个可回收页预算。
+
+当前可复现的显式回收和换页基线如下。
+
+```sh
+python os/build.py file-cache-budget-test
+python os/build.py paging-test
+python os/build.py advanced-test
+```
+
+自动回收实现完成后加入 `python os/build.py memory-pressure-test`。该实验会记录缺页、文件页重新读取、匿名页换入换出、ATA 请求、回收页、换页槽、COW 校验、错误码、空闲物理页和 I/O 等待期间的 PIT tick。 [详细计划](../docs/19-memory-pressure-plan.md) · [阶段路线图](../docs/02-roadmap.md#下一阶段内存压力下的自动回收与换页)
