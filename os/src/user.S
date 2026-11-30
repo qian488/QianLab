@@ -49,6 +49,19 @@ qian_resume_kernel:
     popfq
     ret
 
+.global qian_user_syscall
+qian_user_syscall:
+    mov rdx, rsp
+    mov rsp, [rip + QIAN_SYSCALL_STACK]
+    push 0x1b                     # user SS
+    push rdx                      # user RSP
+    push r11                      # user RFLAGS
+    push 0x23                     # user CS
+    push rcx                      # user RIP
+    push 0                        # synthetic error code
+    push 0x81                     # synthetic vector
+    jmp qian_user_interrupt_common
+
 .section .rodata
 .global qian_user_program_start
 .global qian_user_program_end
@@ -103,3 +116,21 @@ qian_user_execute_end:
 qian_user_invalid_opcode_start:
     ud2
 qian_user_invalid_opcode_end:
+
+.global qian_user_syscall_program_start
+.global qian_user_syscall_program_end
+qian_user_syscall_program_start:
+    mov eax, 2
+    mov edi, 55
+    syscall
+    test rax, rax
+    jne .Lsyscall_bad
+    xor edi, edi
+    jmp .Lsyscall_exit
+.Lsyscall_bad:
+    mov edi, 1
+.Lsyscall_exit:
+    mov eax, 1
+    int 0x80
+    ud2
+qian_user_syscall_program_end:

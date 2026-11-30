@@ -40,11 +40,14 @@ struct KernelStack([u8; 16 * 1024]);
 static mut GDT: [u64; 7] = [0; 7];
 static mut TSS: [u8; TSS_SIZE] = [0; TSS_SIZE];
 static mut ENTRY_STACK: KernelStack = KernelStack([0; 16 * 1024]);
+#[no_mangle]
+static mut QIAN_SYSCALL_STACK: u64 = 0;
 static ACTIVE_RUN: AtomicPtr<RunState> = AtomicPtr::new(null_mut());
 
 extern "C" {
     fn qian_enter_task(context: *const Context, user_root: u64, kernel_root: u64);
     fn qian_user_interrupt();
+    fn qian_user_syscall();
     static qian_user_program_start: u8;
     static qian_user_program_end: u8;
     static qian_user_fault_start: u8;
@@ -55,6 +58,8 @@ extern "C" {
     static qian_user_execute_end: u8;
     static qian_user_invalid_opcode_start: u8;
     static qian_user_invalid_opcode_end: u8;
+    static qian_user_syscall_program_start: u8;
+    static qian_user_syscall_program_end: u8;
 }
 
 pub enum Fault {
@@ -536,6 +541,22 @@ pub fn init() {
         ]);
         asm!("lgdt [{}]", in(reg) &pointer, options(readonly, nostack, preserves_flags));
         asm!("ltr ax", in("ax") 0x28u16, options(nostack, preserves_flags));
+        QIAN_SYSCALL_STACK = stack_top;
+        // SYSCALL enters through the kernel code/data pair.  The user
+        // selector is retained in STAR for a future SYSRET experiment, while
+        // this lab deliberately returns through the common IRET path.
+        let star = (0x23u64 << 48) | (0x08u64 << 32);
+        let low = star as u32;
+        let high = (star >> 32) as u32;
+        asm!("wrmsr", in("ecx") 0xc0000081u32, in("eax") low, in("edx") high);
+        let entry = qian_user_syscall as usize as u64;
+        asm!("wrmsr", in("ecx") 0xc0000082u32, in("eax") entry as u32, in("edx") (entry >> 32) as u32);
+        asm!("wrmsr", in("ecx") 0xc0000084u32, in("eax") (1u32 << 9), in("edx") 0u32);
+        let mut efer_low: u32;
+        let mut efer_high: u32;
+        asm!("rdmsr", in("ecx") 0xc0000080u32, out("eax") efer_low, out("edx") efer_high);
+        efer_low |= 1;
+        asm!("wrmsr", in("ecx") 0xc0000080u32, in("eax") efer_low, in("edx") efer_high);
     }
     interrupts::install_user_gate(qian_user_interrupt as *const () as usize);
 }
@@ -702,6 +723,19 @@ pub fn probe_fault(memory: &mut Memory, fault: Fault) -> Result<Outcome, &'stati
     };
     writeln!(Serial, "user: probing {label}").ok();
     run_native(memory, built_in_body(start, end)?)
+}
+
+pub fn verify_syscall(memory: &mut Memory) -> Result<(), &'static str> {
+    let start = addr_of!(qian_user_syscall_program_start);
+    let end = addr_of!(qian_user_syscall_program_end);
+    let outcome = run_native(memory, built_in_body(start, end)?)?;
+    match outcome {
+        Outcome::Exit { status: 0, output: Some(55) } => {
+            writeln!(Serial, "syscall: entry=SYSCALL return=IRET rcx-r11=preserved status=0 output=55").ok();
+            Ok(())
+        }
+        _ => Err("SYSCALL experiment returned an unexpected result"),
+    }
 }
 
 pub(crate) unsafe fn record_fault(

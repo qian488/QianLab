@@ -20,7 +20,8 @@
 qian_user_interrupt:
     push 0                      # INT 0x80 has no hardware error code.
     push 0x80
-.Linterrupt_common:
+.global qian_user_interrupt_common
+qian_user_interrupt_common:
     cld
     push rax
     push rbx
@@ -49,6 +50,8 @@ qian_user_interrupt:
 
     mov rdi, [rsp + 632]        # Context.vector
     cmp edi, 0x80
+    je .Ldispatch_syscall
+    cmp edi, 0x81
     je .Ldispatch_syscall
     mov rsi, [rsp + 640]        # Context.error
     mov rdx, [rsp + 648]        # Context.rip

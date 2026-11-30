@@ -26,6 +26,8 @@ const HUGE: u64 = 1 << 7;
 const COW: u64 = 1 << 9; // Available to software in a present 4 KiB PTE.
 const SHARED: u64 = 1 << 10; // Preserve shared mapping permissions across fork.
 const NX: u64 = 1 << 63;
+const ACCESSED: u64 = 1 << 5;
+const DIRTY: u64 = 1 << 6;
 const TABLE_COUNT: usize = 16;
 const ALIAS_A: u64 = 0x4000_0000;
 pub const FAULT_ADDRESS: u64 = ALIAS_A + PAGE_SIZE;
@@ -39,6 +41,22 @@ struct Table([u64; 512]);
 static mut BOOTSTRAP_TABLES: [Table; TABLE_COUNT] = [Table([0; 512]); TABLE_COUNT];
 
 struct Frame(u64);
+
+const SWAP_SLOTS: usize = 4;
+
+struct SwapArea {
+    used: [bool; SWAP_SLOTS],
+    pages: [[u8; PAGE_SIZE as usize]; SWAP_SLOTS],
+}
+
+impl Default for SwapArea {
+    fn default() -> Self {
+        Self {
+            used: [false; SWAP_SLOTS],
+            pages: [[0; PAGE_SIZE as usize]; SWAP_SLOTS],
+        }
+    }
+}
 
 struct Frames {
     regions: Regions,
@@ -93,6 +111,7 @@ pub struct Memory {
     tables_used: usize,
     direct_active: bool,
     nx_enabled: bool,
+    swap: SwapArea,
 }
 
 pub struct UserRoot {
@@ -121,6 +140,7 @@ pub fn init() -> Result<Memory, &'static str> {
         tables_used: 0,
         direct_active: false,
         nx_enabled: nx,
+        swap: SwapArea::default(),
     };
     memory.root = memory.allocate_table()?.0;
     memory.map(memory.root, 0, 0, WRITABLE | HUGE)?;
@@ -169,6 +189,10 @@ impl Memory {
 
     pub fn root(&self) -> u64 {
         self.root
+    }
+
+    pub(crate) fn frame_pointer(&self, physical: u64) -> *mut u8 {
+        direct_pointer(physical)
     }
 
     pub fn verify_aliases(&mut self) -> Result<(), &'static str> {
@@ -379,6 +403,115 @@ impl Memory {
     pub(crate) fn user_page_present(&self, root: &UserRoot, address: u64) -> bool {
         self.user_leaf(root.physical_address(), address, false)
             .is_some()
+    }
+
+    pub(crate) fn pte_flags(&self, root: &UserRoot, address: u64) -> Option<u64> {
+        let slot = self.user_leaf(root.physical_address(), address, false)?;
+        Some(unsafe { slot.read() } & !PAGE_ADDRESS)
+    }
+
+    pub(crate) fn clear_accessed_dirty(&mut self, root: &UserRoot, address: u64) -> bool {
+        let Some(slot) = self.user_leaf(root.physical_address(), address, false) else {
+            return false;
+        };
+        unsafe { slot.write(slot.read() & !(ACCESSED | DIRTY)) };
+        if read_cr3() == root.physical_address() {
+            invalidate(address);
+        }
+        true
+    }
+
+    pub(crate) fn set_user_writable(
+        &mut self,
+        root: &UserRoot,
+        address: u64,
+        writable: bool,
+    ) -> bool {
+        let Some(slot) = self.user_leaf(root.physical_address(), address, false) else {
+            return false;
+        };
+        unsafe {
+            let mut entry = slot.read();
+            if writable {
+                entry |= WRITABLE;
+            } else {
+                entry &= !WRITABLE;
+            }
+            slot.write(entry);
+        }
+        if read_cr3() == root.physical_address() {
+            invalidate(address);
+        }
+        true
+    }
+
+    pub(crate) fn reclaim_file_page(&mut self, id: BackingId, offset: usize) -> bool {
+        let Some(frame) = self.backings.take_frame(id, offset) else {
+            return false;
+        };
+        if self.shared_frames.contains(frame) {
+            // A live mapping still owns this frame. Restore the cache entry so
+            // callers can retry after unmapping all aliases.
+            self.backings.get_mut(id).frames[offset] =
+                Some(core::num::NonZeroU64::new(frame).expect("frame is nonzero"));
+            return false;
+        }
+        self.frames.release(Frame(frame));
+        true
+    }
+
+    pub(crate) fn swap_out_page(
+        &mut self,
+        root: &UserRoot,
+        address: u64,
+    ) -> Result<usize, &'static str> {
+        let slot = self
+            .user_leaf(root.physical_address(), address, false)
+            .ok_or("swap source page is not mapped")?;
+        let frame = unsafe { slot.read() } & PAGE_ADDRESS;
+        let index = self
+            .swap
+            .used
+            .iter()
+            .position(|used| !*used)
+            .ok_or("swap area is full")?;
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                direct_pointer(frame),
+                self.swap.pages[index].as_mut_ptr(),
+                PAGE_SIZE as usize,
+            );
+        }
+        self.swap.used[index] = true;
+        if !self.unmap_user_page(root, address & !(PAGE_SIZE - 1)) {
+            self.swap.used[index] = false;
+            return Err("swap source page disappeared");
+        }
+        writeln!(Serial, "swap: out address={:#x} slot={index} frame={frame:#x}", address & !(PAGE_SIZE - 1)).ok();
+        Ok(index)
+    }
+
+    pub(crate) fn swap_in_page(
+        &mut self,
+        root: &UserRoot,
+        address: u64,
+        slot: usize,
+        writable: bool,
+    ) -> Result<*mut u8, &'static str> {
+        if slot >= SWAP_SLOTS || !self.swap.used[slot] {
+            return Err("swap slot is not allocated");
+        }
+        let pointer = self.map_user_page(root, address & !(PAGE_SIZE - 1), writable, false)?;
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                self.swap.pages[slot].as_ptr(),
+                pointer,
+                PAGE_SIZE as usize,
+            );
+        }
+        self.swap.used[slot] = false;
+        writeln!(Serial, "swap: in address={:#x} slot={slot}", address & !(PAGE_SIZE - 1)).ok();
+        Ok(pointer)
     }
 
     pub(crate) fn unmap_user_page(&mut self, root: &UserRoot, address: u64) -> bool {

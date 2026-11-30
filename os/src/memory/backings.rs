@@ -65,6 +65,14 @@ impl Backings {
         self.slot(id).as_mut().expect("live shared object")
     }
 
+    pub(super) fn take_frame(&mut self, id: BackingId, offset: usize) -> Option<u64> {
+        self.get_mut(id)
+            .frames
+            .get_mut(offset)
+            .and_then(Option::take)
+            .map(|frame| frame.get())
+    }
+
     pub(super) fn release(&mut self, id: BackingId) -> (usize, Option<Backing>) {
         let slot = self.slot(id);
         let backing = slot.as_mut().expect("live shared object");
