@@ -18,6 +18,7 @@ import elf_test
 import exec_test
 import fork_test
 import fs_test
+import futex_test
 import keyboard_test
 import pipe_test
 import process_test
@@ -563,7 +564,7 @@ def main():
     parser.add_argument("action", choices=["check", "build", "run", "smoke", "replay", "memory-test",
                                            "native-test", "scheduler-test", "keyboard-test", "elf-test", "fs-test",
                                            "process-test", "pipe-test", "exec-test", "vmem-test", "fork-test",
-                                           "shmem-test", "clean"],
+                                           "shmem-test", "futex-test", "clean"],
                         nargs="?", default="check")
     parser.add_argument("--release", action="store_true")
     parser.add_argument("--count", type=int, choices=range(1, 21), default=5, metavar="1..20")
@@ -605,7 +606,8 @@ def main():
             return 0
         objcopy = check(args.action in ("run", "smoke", "replay", "memory-test", "native-test",
                                       "scheduler-test", "keyboard-test", "elf-test", "fs-test", "process-test",
-                                      "pipe-test", "exec-test", "vmem-test", "fork-test", "shmem-test"))
+                                      "pipe-test", "exec-test", "vmem-test", "fork-test", "shmem-test",
+                                      "futex-test"))
         if args.action == "check":
             print(f"Build tools ready for {TARGET}")
             return 0
@@ -633,7 +635,7 @@ def main():
                             linker=linker)
             return 0
         if args.action in ("fs-test", "process-test", "pipe-test", "exec-test", "vmem-test", "fork-test",
-                           "shmem-test"):
+                           "shmem-test", "futex-test"):
             def image_for_archive(archive):
                 return build(args.release, objcopy, initramfs=archive)
 
@@ -647,7 +649,7 @@ def main():
             else:
                 experiment = {"process-test": process_test, "pipe-test": pipe_test,
                               "exec-test": exec_test, "fork-test": fork_test,
-                              "shmem-test": shmem_test}[args.action]
+                              "shmem-test": shmem_test, "futex-test": futex_test}[args.action]
                 experiment.verify(image_for_archive, args.release, TARGET_DIR, qemu_monitor,
                                   wait_for, linker=linker, qmp_command=qmp_command)
             return 0

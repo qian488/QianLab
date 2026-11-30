@@ -23,6 +23,12 @@ pub(crate) enum Call {
     Unmap { address: u64, length: u64 },
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct FutexKey {
+    pub(crate) object: BackingId,
+    pub(crate) offset: u64,
+}
+
 #[derive(Clone)]
 struct Region {
     start: u64,
@@ -37,6 +43,19 @@ pub(crate) struct Regions {
 }
 
 impl Regions {
+    pub(crate) fn futex_key(&self, address: u64) -> Option<FutexKey> {
+        // The region boundaries are page-aligned. A naturally aligned u32
+        // starting in the region fits entirely inside it and inside one page.
+        if !address.is_multiple_of(4) {
+            return None;
+        }
+        let region = self.find(address)?;
+        Some(FutexKey {
+            object: region.backing?,
+            offset: address - region.start,
+        })
+    }
+
     pub(crate) fn syscall(
         &mut self,
         memory: &mut Memory,
@@ -174,12 +193,7 @@ impl Regions {
         if !matches!(error, 0x4 | 0x6) {
             return false;
         }
-        let Some(region) = self
-            .slots
-            .iter()
-            .flatten()
-            .find(|region| (region.start..region.end).contains(&address))
-        else {
+        let Some(region) = self.find(address) else {
             return false;
         };
         if error == 0x6 && !region.writable {
@@ -210,6 +224,13 @@ impl Regions {
             memory.available_pages()
         ).ok();
         true
+    }
+
+    fn find(&self, address: u64) -> Option<&Region> {
+        self.slots
+            .iter()
+            .flatten()
+            .find(|region| (region.start..region.end).contains(&address))
     }
 }
 

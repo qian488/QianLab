@@ -188,3 +188,12 @@ python os/build.py shmem-test --release
 ```
 
 共享匿名区通过 `fork` 继承同一个匿名对象。QEMU 对照同一次 `fork` 后共享与私有写入的行为，并验证父子先后缺页时映射同一物理帧。串口记录位于 `os/target/shmem/`。 [共享对象、缺页与回收](../docs/experiments/shared-memory.md)
+
+## 共享内存上的 futex
+
+```sh
+python os/build.py futex-test
+python os/build.py futex-test --release
+```
+
+`futex_wait` 比较共享字的值，并在匹配时阻塞调用进程。`futex_wake` 按共享对象和字节偏移匹配等待者。实验覆盖写者先发布与读者先入队的两种顺序，串口记录位于 `os/target/futex/`。 [系统调用约定、交错与验证](../docs/experiments/futex.md)

@@ -6,6 +6,7 @@ use crate::initramfs::Archive;
 use crate::memory::Memory;
 use crate::pipe::{Call, End, Pipes, Request};
 use crate::user::{FileCall, Outcome, Slice, Task};
+use crate::vmem::FutexKey;
 use crate::{interrupts, Serial};
 
 pub(crate) const CAPACITY: usize = 8;
@@ -28,6 +29,7 @@ enum State {
     WaitingKey(u64),
     WaitingChild(u64),
     WaitingPipe(Request),
+    WaitingFutex { key: FutexKey, ticket: u64 },
     Exited(i64),
 }
 
@@ -42,6 +44,7 @@ struct Processes {
     slots: [Option<Process>; CAPACITY],
     next_pid: u64,
     next_reader: u64,
+    next_futex: u64,
     cursor: usize,
     archive: &'static Archive<'static>,
     pipes: Pipes,
@@ -57,6 +60,7 @@ pub(crate) fn run(
         slots: [const { None }; CAPACITY],
         next_pid: INIT_PID + 1,
         next_reader: 0,
+        next_futex: 0,
         cursor: 0,
         archive,
         pipes: Pipes::default(),
@@ -176,6 +180,10 @@ impl Processes {
                     let result = task.vmem_call(memory, current.pid, call);
                     current.reply(result);
                 }
+                Slice::FutexWait { address, expected } => {
+                    self.futex_wait(memory, index, address, expected);
+                }
+                Slice::FutexWake { address, limit } => self.futex_wake(index, address, limit),
                 Slice::Stopped(outcome) => {
                     if let Outcome::Fault {
                         vector: 14,
@@ -263,6 +271,87 @@ impl Processes {
             reader.reply(i64::from(code));
             writeln!(Serial, "process: wake pid={} key={code:#x}", reader.pid).ok();
         }
+    }
+
+    fn futex_wait(&mut self, memory: &Memory, index: usize, address: u64, expected: u32) {
+        let process = self.slots[index].as_mut().expect("futex caller");
+        let task = process.task.as_ref().expect("live task");
+        let Some(FutexKey { object, offset }) = task.futex_key(address) else {
+            process.reply(EINVAL);
+            return;
+        };
+        let mut value = [0; 4];
+        if memory
+            .copy_from_task(task.user_root(), address, &mut value)
+            .is_err()
+        {
+            process.reply(EFAULT);
+            return;
+        }
+        let actual = u32::from_le_bytes(value);
+        let pid = process.pid;
+        if actual != expected {
+            process.reply(EAGAIN);
+            writeln!(Serial, "futex: mismatch pid={pid} object={object} offset={offset:#x} expected={expected} actual={actual}").ok();
+            return;
+        }
+        // This scheduler runs on one CPU. No user writer or futex wake can
+        // run between reading the word and marking the caller as waiting.
+        process.state = State::WaitingFutex {
+            key: FutexKey { object, offset },
+            ticket: self.next_futex,
+        };
+        self.next_futex += 1;
+        writeln!(
+            Serial,
+            "futex: block pid={pid} object={object} offset={offset:#x} value={expected}"
+        )
+        .ok();
+    }
+
+    fn futex_wake(&mut self, index: usize, address: u64, limit: u32) {
+        let process = self.slots[index].as_mut().expect("futex caller");
+        let task = process.task.as_ref().expect("live task");
+        let Some(key @ FutexKey { object, offset }) = task.futex_key(address) else {
+            process.reply(EINVAL);
+            return;
+        };
+        let pid = process.pid;
+        let mut woken = 0;
+        while woken < limit {
+            let oldest = self
+                .slots
+                .iter_mut()
+                .flatten()
+                .filter_map(|process| match process.state {
+                    State::WaitingFutex {
+                        key: waiting_key,
+                        ticket,
+                    } if waiting_key == key => Some((ticket, process)),
+                    _ => None,
+                })
+                .min_by_key(|(ticket, _)| *ticket);
+            let Some((_, waiter)) = oldest else {
+                break;
+            };
+            waiter.reply(0);
+            writeln!(
+                Serial,
+                "futex: ready pid={} object={object} offset={offset:#x}",
+                waiter.pid
+            )
+            .ok();
+            woken += 1;
+        }
+        self.slots[index]
+            .as_mut()
+            .expect("futex caller")
+            .reply(i64::from(woken));
+        writeln!(
+            Serial,
+            "futex: wake pid={pid} object={object} offset={offset:#x} limit={limit} woken={woken}"
+        )
+        .ok();
     }
 
     fn spawn(

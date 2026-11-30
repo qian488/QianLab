@@ -159,6 +159,8 @@ pub(crate) enum Slice {
     File(FileCall, u8),
     Pipe(pipe::Call),
     Vmem(vmem::Call),
+    FutexWait { address: u64, expected: u32 },
+    FutexWake { address: u64, limit: u32 },
     Stopped(Outcome),
 }
 
@@ -324,6 +326,10 @@ impl Task {
             .syscall(memory, &self.image.root, pid, call)
     }
 
+    pub(crate) fn futex_key(&self, address: u64) -> Option<vmem::FutexKey> {
+        self.image.regions.futex_key(address)
+    }
+
     pub(crate) fn resolve_page_fault(
         &self,
         memory: &mut Memory,
@@ -479,7 +485,9 @@ fn run(memory: &Memory, root: &UserRoot) -> Result<Outcome, &'static str> {
         | Slice::Wait(_)
         | Slice::File(..)
         | Slice::Pipe(_)
-        | Slice::Vmem(_) => Err("a synchronous user program requested process work"),
+        | Slice::Vmem(_)
+        | Slice::FutexWait { .. }
+        | Slice::FutexWake { .. } => Err("a synchronous user program requested process work"),
     }
 }
 
@@ -828,6 +836,23 @@ extern "C" fn qian_user_dispatch(frame: *mut Context) -> bool {
             );
         }
         15 if state.process_calls => return state.stop_at_syscall(frame, Slice::Fork),
+        17 | 18 if state.process_calls => {
+            if let Ok(value) = u32::try_from(frame.registers[SAVED_RSI]) {
+                let request = if number == 17 {
+                    Slice::FutexWait {
+                        address: argument,
+                        expected: value,
+                    }
+                } else {
+                    Slice::FutexWake {
+                        address: argument,
+                        limit: value,
+                    }
+                };
+                return state.stop_at_syscall(frame, request);
+            }
+            -22
+        }
         _ => -38,
     };
     frame.registers[SAVED_RAX] = result as u64;

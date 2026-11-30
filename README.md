@@ -81,6 +81,7 @@ python os/build.py exec-test --release
 python os/build.py vmem-test --release
 python os/build.py fork-test --release
 python os/build.py shmem-test --release
+python os/build.py futex-test --release
 cargo run -p qian-cli -- native crates/qian-cli/tests/fixtures/native-sum.qian -o target/sum.asm
 cargo run -p qian-raster -- scene web/playground/pixel-orbit.qian 16 target/orbit.ppm
 ```
@@ -108,4 +109,6 @@ cargo run -p qian-raster -- scene web/playground/pixel-orbit.qian 16 target/orbi
 `fork-test` 验证父子进程共享已有物理页、写入时分离、共享文件偏移，以及物理页不足时的创建回滚。 [写时复制实验](docs/experiments/fork-cow.md)
 
 `shmem-test` 对照共享区与私有区的父子写入，验证按需分配、同一物理帧的复用，以及 `unmap` 和 `exec` 引起的对象回收。 [共享内存实验](docs/experiments/shared-memory.md)
+
+`futex-test` 控制共享内存上的发布与等待顺序，验证按条件入队、限量唤醒和等待键隔离。 [同步实验](docs/experiments/futex.md)
 

@@ -56,3 +56,4 @@
 | [按需分页](experiments/demand-paging.md) | 保留八页，只访问跨 2 MiB 边界的两页 | 缺页错误码、数据页与页表开销 |
 | [`fork` 与写时复制](experiments/fork-cow.md) | 共享期间写入、最后一个引用写入、低内存创建 | 复制与复用的帧数、`ENOMEM` 回收 |
 | [匿名共享内存](experiments/shared-memory.md) | 在同一对父子进程中写共享页和私有页，再撤销映射 | 写入可见性、物理帧地址、最后一次释放的页数 |
+| [共享内存上的 futex](experiments/futex.md) | 写者先发布、读者先入队、两个读者按序等待，并改变对象或偏移 | `EAGAIN`、实际唤醒个数及顺序、共享负载 |
