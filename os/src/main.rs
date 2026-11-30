@@ -6,6 +6,7 @@ use core::fmt::{self, Write};
 use core::panic::PanicInfo;
 
 mod allocator;
+mod ata;
 mod console;
 mod demo;
 mod elf;

@@ -3,7 +3,7 @@ use crate::memory::{Memory, UserRoot};
 use crate::pipe::End;
 use crate::process::CAPACITY;
 
-const MAX_OPEN: usize = 8;
+pub(crate) const MAX_OPEN: usize = 8;
 const ENOENT: i64 = -2;
 pub(crate) const EBADF: i64 = -9;
 const ENFILE: i64 = -23;
@@ -100,10 +100,21 @@ impl OpenFiles {
         0
     }
 
+    pub(crate) fn mapping_source(&self, files: &Files, fd: u64) -> Option<&'static [u8]> {
+        let Descriptor::File(id) = files.descriptor(fd)? else {
+            return None;
+        };
+        Some(self.0[id].as_ref().expect("open file description").bytes)
+    }
+
     pub(crate) fn duplicate(&mut self, files: &Files) {
         for id in files.file_ids() {
-            self.0[id].as_mut().expect("open file description").refs += 1;
+            self.retain(id);
         }
+    }
+
+    pub(crate) fn retain(&mut self, id: usize) {
+        self.0[id].as_mut().expect("open file description").refs += 1;
     }
 
     pub(crate) fn release_all(&mut self, files: &Files) {
@@ -112,7 +123,7 @@ impl OpenFiles {
         }
     }
 
-    fn release(&mut self, id: usize) {
+    pub(crate) fn release(&mut self, id: usize) {
         let file = self.0[id].as_mut().expect("open file description");
         file.refs -= 1;
         if file.refs == 0 {
@@ -122,7 +133,7 @@ impl OpenFiles {
 }
 
 #[derive(Clone, Copy)]
-enum Descriptor {
+pub(crate) enum Descriptor {
     File(usize),
     Pipe(End),
 }
@@ -140,11 +151,15 @@ impl Files {
         })
     }
 
-    fn descriptor(&self, fd: u64) -> Option<Descriptor> {
+    pub(crate) fn descriptor(&self, fd: u64) -> Option<Descriptor> {
         self.descriptors
             .get(usize::try_from(fd).ok()?)
             .copied()
             .flatten()
+    }
+
+    pub(crate) fn replace(&mut self, fd: usize, descriptor: Descriptor) -> Option<Descriptor> {
+        self.descriptors[fd].replace(descriptor)
     }
 
     pub(crate) fn pipe_end(&self, descriptor: u64) -> Option<End> {

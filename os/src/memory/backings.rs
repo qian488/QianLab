@@ -3,7 +3,11 @@ extern crate alloc;
 use alloc::vec::Vec;
 use core::num::NonZeroU64;
 
+use super::PAGE_SIZE;
+use crate::initramfs::MAX_ARCHIVE_SIZE;
+
 pub(crate) const PAGES_PER_BACKING: usize = 64;
+const MAX_FILE_PAGES: usize = MAX_ARCHIVE_SIZE.div_ceil(PAGE_SIZE as usize);
 const MAX_BACKINGS: usize = 64;
 
 pub(crate) type BackingId = NonZeroU64;
@@ -11,7 +15,8 @@ pub(crate) type BackingId = NonZeroU64;
 pub(super) struct Backing {
     id: BackingId,
     pub(super) regions: usize,
-    pub(super) frames: [Option<NonZeroU64>; PAGES_PER_BACKING],
+    pub(super) frames: [Option<NonZeroU64>; MAX_FILE_PAGES],
+    pub(super) source: Option<&'static [u8]>,
 }
 
 #[derive(Default)]
@@ -35,9 +40,24 @@ impl Backings {
         self.slots[index] = Some(Backing {
             id,
             regions: 1,
-            frames: [None; PAGES_PER_BACKING],
+            frames: [None; MAX_FILE_PAGES],
+            source: None,
         });
         self.last_id = id.get();
+        Some(id)
+    }
+
+    pub(super) fn reserve_file(&mut self, data: &'static [u8]) -> Option<BackingId> {
+        if let Some(backing) = self.slots.iter_mut().flatten().find(|backing| {
+            backing
+                .source
+                .is_some_and(|source| core::ptr::eq(source, data))
+        }) {
+            backing.regions += 1;
+            return Some(backing.id);
+        }
+        let id = self.reserve()?;
+        self.get_mut(id).source = Some(data);
         Some(id)
     }
 

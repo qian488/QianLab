@@ -8,6 +8,7 @@ const RANGE_LIMIT: usize = 8;
 const MAX_LENGTH: u64 = PAGES_PER_BACKING as u64 * PAGE_SIZE;
 const PRIVATE_END: u64 = STACK_TOP - STACK_SIZE - STACK_GUARD_SIZE;
 const ENOMEM: i64 = -12;
+const EACCES: i64 = -13;
 const EEXIST: i64 = -17;
 const EINVAL: i64 = -22;
 
@@ -18,8 +19,15 @@ pub(crate) struct Mapping {
     pub(crate) shared: bool,
 }
 
+pub(crate) struct FileMapping {
+    pub(crate) mapping: Mapping,
+    pub(crate) data: &'static [u8],
+    pub(crate) offset: u64,
+}
+
 pub(crate) enum Call {
     Map(Mapping),
+    MapFile(FileMapping),
     Unmap { address: u64, length: u64 },
 }
 
@@ -35,6 +43,7 @@ struct Region {
     end: u64,
     writable: bool,
     backing: Option<BackingId>,
+    file_offset: Option<u64>,
 }
 
 #[derive(Clone, Default)]
@@ -50,6 +59,9 @@ impl Regions {
             return None;
         }
         let region = self.find(address)?;
+        if region.file_offset.is_some() {
+            return None;
+        }
         Some(FutexKey {
             object: region.backing?,
             offset: address - region.start,
@@ -64,12 +76,26 @@ impl Regions {
         call: Call,
     ) -> i64 {
         match call {
-            Call::Map(mapping) => self.reserve(memory, root, pid, mapping),
+            Call::Map(mapping) => self.reserve(memory, root, pid, mapping, None),
+            Call::MapFile(file) => self.reserve(
+                memory,
+                root,
+                pid,
+                file.mapping,
+                Some((file.data, file.offset)),
+            ),
             Call::Unmap { address, length } => self.unmap(memory, root, pid, address, length),
         }
     }
 
-    fn reserve(&mut self, memory: &mut Memory, root: &UserRoot, pid: u64, mapping: Mapping) -> i64 {
+    fn reserve(
+        &mut self,
+        memory: &mut Memory,
+        root: &UserRoot,
+        pid: u64,
+        mapping: Mapping,
+        file: Option<(&'static [u8], u64)>,
+    ) -> i64 {
         let Mapping {
             address,
             length,
@@ -92,6 +118,14 @@ impl Regions {
         {
             return EINVAL;
         }
+        if let Some((_, offset)) = file {
+            if !offset.is_multiple_of(PAGE_SIZE) || offset.checked_add(length).is_none() {
+                return EINVAL;
+            }
+            if shared && writable {
+                return EACCES;
+            }
+        }
         if self
             .slots
             .iter()
@@ -107,26 +141,29 @@ impl Regions {
             return ENOMEM;
         };
         let before = memory.available_pages();
-        let backing = if shared {
-            let Some(id) = memory.reserve_backing() else {
-                return ENOMEM;
-            };
-            Some(id)
-        } else {
-            None
+        let backing = match file {
+            Some((bytes, _)) => memory.reserve_file_backing(bytes),
+            None if shared => memory.reserve_backing(),
+            None => None,
         };
+        if (file.is_some() || shared) && backing.is_none() {
+            return ENOMEM;
+        }
+        let file_offset = file.map(|(_, offset)| offset);
         *slot = Some(Region {
             start: address,
             end,
             writable,
             backing,
+            file_offset,
         });
         let after = memory.available_pages();
-        if let Some(id) = backing {
-            writeln!(Serial, "shmem: reserve pid={pid} address={address:#x} length={length:#x} id={id} pages-before={before} pages-after={after}").ok();
-        } else {
-            writeln!(Serial, "vmem: reserve pid={pid} address={address:#x} length={length:#x} prot={prot} pages-before={before} pages-after={after}").ok();
+        match (backing, file_offset) {
+            (Some(id), Some(offset)) => writeln!(Serial, "filemap: reserve pid={pid} address={address:#x} length={length:#x} offset={offset:#x} prot={prot} shared={} id={id} pages-before={before} pages-after={after}", u8::from(shared)),
+            (Some(id), None) => writeln!(Serial, "shmem: reserve pid={pid} address={address:#x} length={length:#x} id={id} pages-before={before} pages-after={after}"),
+            (None, _) => writeln!(Serial, "vmem: reserve pid={pid} address={address:#x} length={length:#x} prot={prot} pages-before={before} pages-after={after}"),
         }
+        .ok();
         address as i64
     }
 
@@ -145,14 +182,14 @@ impl Regions {
         }) else {
             return EINVAL;
         };
-        let region = slot.take().expect("matching anonymous region");
+        let region = slot.take().expect("matching memory region");
         let before = memory.available_pages();
         let resident = (region.start..region.end)
             .step_by(PAGE_SIZE as usize)
             .filter(|&page| memory.unmap_user_page(root, page))
             .count();
         if let Some(id) = region.backing {
-            detach(memory, pid, id);
+            detach(memory, pid, id, region.file_offset.is_some());
         } else {
             writeln!(Serial, "vmem: unmap pid={pid} address={address:#x} length={length:#x} resident={resident} pages-before={before} pages-after={}", memory.available_pages()).ok();
         }
@@ -172,13 +209,10 @@ impl Regions {
     }
 
     pub(crate) fn release(self, memory: &mut Memory, pid: u64) {
-        for id in self
-            .slots
-            .into_iter()
-            .flatten()
-            .filter_map(|region| region.backing)
-        {
-            detach(memory, pid, id);
+        for region in self.slots.into_iter().flatten() {
+            if let Some(id) = region.backing {
+                detach(memory, pid, id, region.file_offset.is_some());
+            }
         }
     }
 
@@ -202,14 +236,35 @@ impl Regions {
         let address = address & !(PAGE_SIZE - 1);
         let before = memory.available_pages();
         if let Some(id) = region.backing {
-            let offset = ((address - region.start) / PAGE_SIZE) as usize;
-            let Ok((frame, fresh)) =
-                memory.map_shared_page(root, address, region.writable, id, offset)
-            else {
+            let offset = address - region.start;
+            let mapped = if let Some(base) = region.file_offset {
+                memory.map_file_page(
+                    root,
+                    address,
+                    id,
+                    ((base + offset) / PAGE_SIZE) as usize,
+                    region.writable,
+                )
+            } else {
+                memory.map_shared_page(
+                    root,
+                    address,
+                    region.writable,
+                    id,
+                    (offset / PAGE_SIZE) as usize,
+                )
+            };
+            let Ok((frame, fresh)) = mapped else {
                 return false;
             };
             let mode = if fresh { "new" } else { "reuse" };
-            writeln!(Serial, "shmem: fault pid={pid} address={address:#x} id={id} mode={mode} frame={frame:#x} pages-before={before} pages-after={}", memory.available_pages()).ok();
+            let after = memory.available_pages();
+            if let Some(base) = region.file_offset {
+                let offset = base + offset;
+                writeln!(Serial, "filemap: fault pid={pid} address={address:#x} offset={offset:#x} id={id} mode={mode} frame={frame:#x} pages-before={before} pages-after={after}").ok();
+            } else {
+                writeln!(Serial, "shmem: fault pid={pid} address={address:#x} id={id} mode={mode} frame={frame:#x} pages-before={before} pages-after={after}").ok();
+            }
             return true;
         }
         if memory
@@ -234,12 +289,13 @@ impl Regions {
     }
 }
 
-fn detach(memory: &mut Memory, pid: u64, id: BackingId) {
+fn detach(memory: &mut Memory, pid: u64, id: BackingId, file: bool) {
     let before = memory.available_pages();
     let refs = memory.release_backing(id);
     writeln!(
         Serial,
-        "shmem: detach pid={pid} id={id} refs={refs} pages-before={before} pages-after={}",
+        "{}: detach pid={pid} id={id} refs={refs} pages-before={before} pages-after={}",
+        if file { "filemap" } else { "shmem" },
         memory.available_pages()
     )
     .ok();

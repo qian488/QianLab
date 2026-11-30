@@ -14,16 +14,22 @@ import sys
 import tempfile
 import time
 
+import atomic_lock_test
+import descriptor_test
 import elf_test
 import exec_test
+import file_mapping_test
 import fork_test
 import fs_test
 import futex_test
 import keyboard_test
 import pipe_test
+import poll_test
 import process_test
+import runtime_disk_test
 import scheduler_test
 import shmem_test
+import timed_futex_test
 import vmem_test
 
 
@@ -159,11 +165,19 @@ def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, nativ
     return image
 
 
-def qemu_args(image, memory_mib=32):
+def qemu_args(image, memory_mib=32, *, data_drive=None):
     # QEMU treats a comma inside a -drive value as a separator unless doubled.
     image = str(image).replace(",", ",,")
-    return ["qemu-system-x86_64", "-machine", "pc,accel=tcg", "-m", f"{memory_mib}M",
-            "-drive", f"format=raw,file={image}", "-boot", "c", "-no-reboot", "-snapshot"]
+    command = ["qemu-system-x86_64", "-machine", "pc,accel=tcg", "-m", f"{memory_mib}M",
+               "-drive", f"format=raw,file={image}", "-boot", "c", "-no-reboot", "-snapshot"]
+    if isinstance(data_drive, dict):
+        block = {"driver": "raw", "node-name": "qian-data", "file": data_drive}
+        command += ["-blockdev", json.dumps(block),
+                    "-device", "ide-hd,drive=qian-data,bus=ide.1,unit=0"]
+    elif data_drive is not None:
+        filename = str(data_drive).replace(",", ",,")
+        command += ["-drive", f"if=ide,index=2,media=disk,format=raw,file={filename}"]
+    return command
 
 
 def wait_for(predicate, process, detail):
@@ -212,12 +226,12 @@ def image_pixels(file):
 
 
 @contextmanager
-def qemu_monitor(image, serial, errors, memory_mib=32, *, deterministic=False):
+def qemu_monitor(image, serial, errors, memory_mib=32, *, deterministic=False, data_drive=None):
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
         port = reserved.getsockname()[1]
     serial.write_text("", encoding="utf-8")
-    command = qemu_args(image, memory_mib) + [
+    command = qemu_args(image, memory_mib, data_drive=data_drive) + [
         "-display", "none", "-serial", "file:" + str(serial), "-monitor", "none",
         "-qmp", f"tcp:127.0.0.1:{port},server=on,wait=off",
     ]
@@ -560,11 +574,27 @@ def replay_masks(value):
 
 
 def main():
+    archive_tests = {
+        "fs-test": fs_test,
+        "process-test": process_test,
+        "pipe-test": pipe_test,
+        "exec-test": exec_test,
+        "vmem-test": vmem_test,
+        "fork-test": fork_test,
+        "shmem-test": shmem_test,
+        "futex-test": futex_test,
+        "timed-futex-test": timed_futex_test,
+        "atomic-lock-test": atomic_lock_test,
+        "poll-test": poll_test,
+        "descriptor-test": descriptor_test,
+        "file-mapping-test": file_mapping_test,
+        "runtime-disk-test": runtime_disk_test,
+    }
+    tests_without_input = {"fs-test", "vmem-test", "file-mapping-test", "runtime-disk-test"}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["check", "build", "run", "smoke", "replay", "memory-test",
-                                           "native-test", "scheduler-test", "keyboard-test", "elf-test", "fs-test",
-                                           "process-test", "pipe-test", "exec-test", "vmem-test", "fork-test",
-                                           "shmem-test", "futex-test", "clean"],
+                                           "native-test", "scheduler-test", "keyboard-test", "elf-test",
+                                           *archive_tests, "clean"],
                         nargs="?", default="check")
     parser.add_argument("--release", action="store_true")
     parser.add_argument("--count", type=int, choices=range(1, 21), default=5, metavar="1..20")
@@ -604,10 +634,9 @@ def main():
                     raise RuntimeError(f"Refusing to clean target directory outside {HERE}")
                 shutil.rmtree(TARGET_DIR)
             return 0
-        objcopy = check(args.action in ("run", "smoke", "replay", "memory-test", "native-test",
-                                      "scheduler-test", "keyboard-test", "elf-test", "fs-test", "process-test",
-                                      "pipe-test", "exec-test", "vmem-test", "fork-test", "shmem-test",
-                                      "futex-test"))
+        objcopy = check(args.action in archive_tests or args.action in (
+            "run", "smoke", "replay", "memory-test", "native-test", "scheduler-test", "keyboard-test", "elf-test"
+        ))
         if args.action == "check":
             print(f"Build tools ready for {TARGET}")
             return 0
@@ -634,24 +663,18 @@ def main():
             elf_test.verify(image_for_cases, args.release, TARGET_DIR, qemu_monitor, wait_for,
                             linker=linker)
             return 0
-        if args.action in ("fs-test", "process-test", "pipe-test", "exec-test", "vmem-test", "fork-test",
-                           "shmem-test", "futex-test"):
+        if args.action in archive_tests:
             def image_for_archive(archive):
                 return build(args.release, objcopy, initramfs=archive)
 
             linker = objcopy.with_name("rust-lld.exe" if os.name == "nt" else "rust-lld")
             if not linker.is_file():
                 raise RuntimeError(f"Rust ELF linker not found: {linker}")
-            if args.action in ("fs-test", "vmem-test"):
-                experiment = fs_test if args.action == "fs-test" else vmem_test
-                experiment.verify(image_for_archive, args.release, TARGET_DIR, qemu_monitor,
-                                  wait_for, linker=linker)
-            else:
-                experiment = {"process-test": process_test, "pipe-test": pipe_test,
-                              "exec-test": exec_test, "fork-test": fork_test,
-                              "shmem-test": shmem_test, "futex-test": futex_test}[args.action]
-                experiment.verify(image_for_archive, args.release, TARGET_DIR, qemu_monitor,
-                                  wait_for, linker=linker, qmp_command=qmp_command)
+            options = {"linker": linker}
+            if args.action not in tests_without_input:
+                options["qmp_command"] = qmp_command
+            archive_tests[args.action].verify(image_for_archive, args.release, TARGET_DIR,
+                                             qemu_monitor, wait_for, **options)
             return 0
         if args.elf is not None:
             with args.elf.open("rb") as source:

@@ -57,3 +57,9 @@
 | [`fork` 与写时复制](experiments/fork-cow.md) | 共享期间写入、最后一个引用写入、低内存创建 | 复制与复用的帧数、`ENOMEM` 回收 |
 | [匿名共享内存](experiments/shared-memory.md) | 在同一对父子进程中写共享页和私有页，再撤销映射 | 写入可见性、物理帧地址、最后一次释放的页数 |
 | [共享内存上的 futex](experiments/futex.md) | 写者先发布、读者先入队、两个读者按序等待，并改变对象或偏移 | `EAGAIN`、实际唤醒个数及顺序、共享负载 |
+| [定时 futex](experiments/timed-futex.md) | 同一个等待键上设置长短截止时间 | 到期 tick、返回值和唤醒数 |
+| [用户态原子锁](experiments/atomic-lock.md) | 比较非原子递增和带 futex 等待的临界区 | 最终计数、竞争时的阻塞 |
+| [双管道 poll](experiments/poll.md) | 控制两个描述符的就绪顺序，关闭仍有缓冲数据的写端 | 就绪位、唤醒原因和 EOF |
+| [描述符重定向与管线](experiments/descriptor-pipeline.md) | 父进程保留或关闭最后一个多余写端 | 重定向后的数据流和 EOF 时机 |
+| [文件按需分页](experiments/file-mapping.md) | 不同进程映射同一文件页，关闭描述符后读写 | 物理帧地址、尾页补零和 COW |
+| [运行期磁盘读取](experiments/runtime-disk.md) | 用同一启动镜像读取两份只差一个扇区的数据盘 | ATA 状态、目标扇区校验和和越界返回 |

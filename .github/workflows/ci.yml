@@ -114,6 +114,18 @@ jobs:
       - run: python os/build.py shmem-test --release
       - run: python os/build.py futex-test
       - run: python os/build.py futex-test --release
+      - run: python os/build.py timed-futex-test
+      - run: python os/build.py timed-futex-test --release
+      - run: python os/build.py atomic-lock-test
+      - run: python os/build.py atomic-lock-test --release
+      - run: python os/build.py poll-test
+      - run: python os/build.py poll-test --release
+      - run: python os/build.py descriptor-test
+      - run: python os/build.py descriptor-test --release
+      - run: python os/build.py file-mapping-test
+      - run: python os/build.py file-mapping-test --release
+      - run: python os/build.py runtime-disk-test
+      - run: python os/build.py runtime-disk-test --release
       - run: python os/build.py smoke --count 5
       - run: python os/build.py smoke --count 5 --release
       - run: cargo build -p qian-cli --locked
@@ -148,6 +160,12 @@ jobs:
             os/target/fork/
             os/target/shmem/
             os/target/futex/
+            os/target/timed-futex/
+            os/target/atomic-lock/
+            os/target/poll/
+            os/target/descriptor/
+            os/target/file-mapping/
+            os/target/runtime-disk/
             os/target/replay/
             target/lantern.qbc
           if-no-files-found: ignore

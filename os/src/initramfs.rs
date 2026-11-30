@@ -7,7 +7,7 @@ use alloc::vec::Vec;
 const HEADER_SIZE: usize = 110;
 const ALIGNMENT: usize = 4;
 const MAX_ENTRIES: usize = 128;
-const MAX_ARCHIVE_SIZE: usize = 512 * 1024;
+pub(crate) const MAX_ARCHIVE_SIZE: usize = 512 * 1024;
 const MAX_PATH: usize = 256;
 
 const S_IFMT: u32 = 0o170000;

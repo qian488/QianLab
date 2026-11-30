@@ -3,6 +3,7 @@ use core::fmt::Write;
 use core::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, null_mut};
 use core::sync::atomic::{AtomicPtr, Ordering};
 
+use crate::ata;
 use crate::elf::{Elf, STACK_SIZE, STACK_TOP};
 use crate::exec_args::ExecArgs;
 use crate::files::{FileRead, Files, EBADF};
@@ -19,6 +20,8 @@ const USER_DATA: u64 = 0x4000_4000;
 const PAGE: usize = 4096;
 const TSS_SIZE: usize = 104;
 const SAVED_R10: usize = 5;
+const SAVED_R9: usize = 6;
+const SAVED_R8: usize = 7;
 const SAVED_RDI: usize = 9;
 const SAVED_RSI: usize = 10;
 const SAVED_RDX: usize = 11;
@@ -150,8 +153,15 @@ impl ProgramPath {
 // Keep process requests inline so trapping into the kernel needs no heap allocation.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum Slice {
-    Preempted { tick: u64, rip: u64, syscalls: u64 },
-    Blocked { tick: u64, syscalls: u64 },
+    Preempted {
+        tick: u64,
+        rip: u64,
+        syscalls: u64,
+    },
+    Blocked {
+        tick: u64,
+        syscalls: u64,
+    },
     Spawn(ProgramPath, Option<(usize, End)>),
     Exec(ProgramPath, ExecArgs),
     Fork,
@@ -159,14 +169,25 @@ pub(crate) enum Slice {
     File(FileCall, u8),
     Pipe(pipe::Call),
     Vmem(vmem::Call),
+    FileMap {
+        mapping: vmem::Mapping,
+        fd: u64,
+        offset: u64,
+    },
     FutexWait {
         address: u64,
         expected: u32,
         timeout: Option<u64>,
     },
-    FutexWake { address: u64, limit: u32 },
+    FutexWake {
+        address: u64,
+        limit: u32,
+    },
     Poll(PollRequest),
-    Dup2 { old: u64, new: u64 },
+    Dup2 {
+        old: u64,
+        new: u64,
+    },
     Stopped(Outcome),
 }
 
@@ -176,51 +197,63 @@ pub(crate) enum FileCall {
     Open(ProgramPath),
     Read(FileRead),
     Close(u64),
+    ReadDisk(ata::Read),
 }
 
-const MAX_POLL_FDS: usize = 8;
+pub(crate) const MAX_POLL_FDS: usize = 8;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PollFd {
-    pub(crate) fd: u64,
+    pub(crate) fd: i32,
     pub(crate) events: u16,
-    pub(crate) revents: u16,
 }
 
 impl PollFd {
-    const EMPTY: Self = Self {
-        fd: 0,
-        events: 0,
-        revents: 0,
-    };
+    const EMPTY: Self = Self { fd: 0, events: 0 };
 }
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(crate) struct PollRequest {
     pub(crate) address: u64,
     pub(crate) count: usize,
-    pub(crate) timeout: i64,
+    pub(crate) deadline: Option<u64>,
     pub(crate) fds: [PollFd; MAX_POLL_FDS],
 }
 
 impl PollRequest {
-    fn read(memory: &Memory, root: u64, address: u64, count: u64, timeout: u64) -> Result<Self, i64> {
+    fn read(
+        memory: &Memory,
+        root: u64,
+        address: u64,
+        count: u64,
+        timeout: u64,
+    ) -> Result<Self, i64> {
         let count = usize::try_from(count).map_err(|_| -22)?;
         if count > MAX_POLL_FDS {
             return Err(-22);
         }
+        let deadline = match timeout as i64 {
+            -1 => None,
+            ticks if ticks >= 0 => Some(interrupts::ticks().checked_add(ticks as u64).ok_or(-22)?),
+            _ => return Err(-22),
+        };
         let mut request = Self {
             address,
             count,
-            timeout: timeout as i64,
+            deadline,
             fds: [PollFd::EMPTY; MAX_POLL_FDS],
         };
-        for (index, fd) in request.fds[..count].iter_mut().enumerate() {
-            let offset = (index as u64).checked_mul(8).ok_or(-14)?;
-            let pointer = address.checked_add(offset).ok_or(-14)?;
-            let mut bytes = [0; 8];
-            memory.copy_from_user(root, pointer, &mut bytes).map_err(|_| -14)?;
-            fd.fd = u32::from_le_bytes(bytes[..4].try_into().expect("poll fd")) as u64;
+        let mut bytes = [0; MAX_POLL_FDS * 8];
+        if count != 0 {
+            memory
+                .copy_from_user(root, address, &mut bytes[..count * 8])
+                .map_err(|_| -14)?;
+        }
+        for (fd, bytes) in request.fds[..count]
+            .iter_mut()
+            .zip(bytes.as_chunks::<8>().0)
+        {
+            fd.fd = i32::from_le_bytes(bytes[..4].try_into().expect("poll fd"));
             fd.events = u16::from_le_bytes(bytes[4..6].try_into().expect("poll events"));
         }
         Ok(request)
@@ -541,8 +574,11 @@ fn run(memory: &Memory, root: &UserRoot) -> Result<Outcome, &'static str> {
         | Slice::File(..)
         | Slice::Pipe(_)
         | Slice::Vmem(_)
+        | Slice::FileMap { .. }
         | Slice::FutexWait { .. }
-        | Slice::FutexWake { .. } => Err("a synchronous user program requested process work"),
+        | Slice::FutexWake { .. }
+        | Slice::Poll(_)
+        | Slice::Dup2 { .. } => Err("a synchronous user program requested process work"),
     }
 }
 
@@ -891,7 +927,27 @@ extern "C" fn qian_user_dispatch(frame: *mut Context) -> bool {
             );
         }
         15 if state.process_calls => return state.stop_at_syscall(frame, Slice::Fork),
-        17 | 18 | 19 if state.process_calls => {
+        22 if state.process_calls => {
+            let flags = frame.registers[SAVED_R9];
+            if flags > 1 {
+                -22
+            } else {
+                return state.stop_at_syscall(
+                    frame,
+                    Slice::FileMap {
+                        mapping: vmem::Mapping {
+                            address: argument,
+                            length: frame.registers[SAVED_RSI],
+                            prot: frame.registers[SAVED_RDX],
+                            shared: flags == 1,
+                        },
+                        fd: frame.registers[SAVED_R10],
+                        offset: frame.registers[SAVED_R8],
+                    },
+                );
+            }
+        }
+        17..=19 if state.process_calls => {
             if let Ok(value) = u32::try_from(frame.registers[SAVED_RSI]) {
                 let request = if number == 17 || number == 19 {
                     Slice::FutexWait {
@@ -908,6 +964,43 @@ extern "C" fn qian_user_dispatch(frame: *mut Context) -> bool {
                 return state.stop_at_syscall(frame, request);
             }
             -22
+        }
+        20 if state.process_calls => {
+            let memory = unsafe { &*state.memory };
+            match PollRequest::read(
+                memory,
+                state.root,
+                argument,
+                frame.registers[SAVED_RSI],
+                frame.registers[SAVED_RDX],
+            ) {
+                Ok(request) => {
+                    return state.stop_at_syscall(frame, Slice::Poll(request));
+                }
+                Err(error) => error,
+            }
+        }
+        21 if state.process_calls => {
+            return state.stop_at_syscall(
+                frame,
+                Slice::Dup2 {
+                    old: argument,
+                    new: frame.registers[SAVED_RSI],
+                },
+            );
+        }
+        23 if state.process_calls => {
+            return state.stop_at_syscall(
+                frame,
+                Slice::File(
+                    FileCall::ReadDisk(ata::Read {
+                        lba: argument,
+                        address: frame.registers[SAVED_RSI],
+                        sectors: frame.registers[SAVED_RDX],
+                    }),
+                    state.ticks_left,
+                ),
+            );
         }
         _ => -38,
     };

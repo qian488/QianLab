@@ -82,6 +82,12 @@ python os/build.py vmem-test --release
 python os/build.py fork-test --release
 python os/build.py shmem-test --release
 python os/build.py futex-test --release
+python os/build.py timed-futex-test --release
+python os/build.py atomic-lock-test --release
+python os/build.py poll-test --release
+python os/build.py descriptor-test --release
+python os/build.py file-mapping-test --release
+python os/build.py runtime-disk-test --release
 cargo run -p qian-cli -- native crates/qian-cli/tests/fixtures/native-sum.qian -o target/sum.asm
 cargo run -p qian-raster -- scene web/playground/pixel-orbit.qian 16 target/orbit.ppm
 ```
@@ -111,4 +117,6 @@ cargo run -p qian-raster -- scene web/playground/pixel-orbit.qian 16 target/orbi
 `shmem-test` 对照共享区与私有区的父子写入，验证按需分配、同一物理帧的复用，以及 `unmap` 和 `exec` 引起的对象回收。 [共享内存实验](docs/experiments/shared-memory.md)
 
 `futex-test` 控制共享内存上的发布与等待顺序，验证按条件入队、限量唤醒和等待键隔离。 [同步实验](docs/experiments/futex.md)
+
+六项后续实验覆盖 PIT 驱动的等待超时、用户态原子锁、多描述符就绪、管线重定向、文件按需分页和运行期磁盘读取。 [命令与实验文档](os/README.md#同步内存与设备实验)
 

@@ -31,8 +31,11 @@ pub(crate) fn run_elf(memory: &mut Memory, mut task: Task) -> Result<Outcome, &'
                 | Slice::File(..)
                 | Slice::Pipe(_)
                 | Slice::Vmem(_)
+                | Slice::FileMap { .. }
                 | Slice::FutexWait { .. }
-                | Slice::FutexWake { .. },
+                | Slice::FutexWake { .. }
+                | Slice::Poll(_)
+                | Slice::Dup2 { .. },
             ) => break Err("unexpected process request"),
             Err(error) => break Err(error),
         }
@@ -245,8 +248,11 @@ fn round_robin<const N: usize>(
                 | Slice::File(..)
                 | Slice::Pipe(_)
                 | Slice::Vmem(_)
+                | Slice::FileMap { .. }
                 | Slice::FutexWait { .. }
-                | Slice::FutexWake { .. } => return Err("unexpected process request"),
+                | Slice::FutexWake { .. }
+                | Slice::Poll(_)
+                | Slice::Dup2 { .. } => return Err("unexpected process request"),
             }
         }
         if waiting.iter().any(Option::is_some)

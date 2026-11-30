@@ -166,11 +166,15 @@ pub(crate) fn key_pending() -> bool {
 }
 
 pub(crate) fn idle_until_key() {
+    idle_until_event(true, None);
+}
+
+pub(crate) fn idle_until_event(waiting_for_key: bool, timer_sample: Option<u64>) {
     // Called by the boot CPU's scheduler with interrupts normally enabled.
-    // Keep the empty check and the interruptible halt together. STI's interrupt
-    // shadow lets HLT execute before a pending keyboard IRQ is delivered.
+    // Recheck events before halting. STI's interrupt shadow lets HLT execute
+    // before any IRQ that became pending while interrupts were masked.
     unsafe { asm!("cli", options(nostack)) };
-    if key_pending() {
+    if (waiting_for_key && key_pending()) || timer_sample.is_some_and(|tick| tick != ticks()) {
         enable();
     } else {
         unsafe { asm!("sti", "hlt", options(nostack)) };

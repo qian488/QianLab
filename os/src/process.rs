@@ -1,12 +1,13 @@
 use core::fmt::Write;
 
+use crate::ata::Disk;
 use crate::exec_args::ExecArgs;
-use crate::files::{OpenFiles, EMFILE};
+use crate::files::{Descriptor, OpenFiles, EBADF, EMFILE, MAX_OPEN};
 use crate::initramfs::Archive;
 use crate::memory::Memory;
-use crate::pipe::{Call, End, Pipes, Request};
-use crate::user::{FileCall, Outcome, Slice, Task};
-use crate::vmem::FutexKey;
+use crate::pipe::{Call, End, Pipes, Request, POLLERR, POLLHUP, POLLIN, POLLNVAL};
+use crate::user::{FileCall, Outcome, PollRequest, Slice, Task, MAX_POLL_FDS};
+use crate::vmem::{self, FutexKey};
 use crate::{interrupts, Serial};
 
 pub(crate) const CAPACITY: usize = 8;
@@ -30,6 +31,7 @@ enum State {
     WaitingKey(u64),
     WaitingChild(u64),
     WaitingPipe(Request),
+    WaitingPoll(PollRequest),
     WaitingFutex {
         key: FutexKey,
         ticket: u64,
@@ -54,6 +56,7 @@ struct Processes {
     archive: &'static Archive<'static>,
     pipes: Pipes,
     files: OpenFiles,
+    disk: Disk,
 }
 
 pub(crate) fn run(
@@ -70,6 +73,7 @@ pub(crate) fn run(
         archive,
         pipes: Pipes::default(),
         files: OpenFiles::default(),
+        disk: Disk::default(),
     };
     processes.slots[0] = Some(Process::new(INIT_PID, 0, init));
     let result = processes.schedule(memory);
@@ -139,15 +143,19 @@ impl Process {
 impl Processes {
     fn schedule(&mut self, memory: &mut Memory) -> Result<Outcome, &'static str> {
         loop {
-            self.wake_futex_timeouts();
+            let tick = interrupts::ticks();
+            self.wake_futex_timeouts(tick);
             self.wake_readers();
             self.wake_pipe_waiters(memory);
+            self.wake_poll_waiters(memory, interrupts::ticks());
             let older_reader = self.oldest_reader().is_some();
             let Some(index) = self.next_ready() else {
-                if !older_reader && !self.has_futex_waiters() {
+                let timer_sample =
+                    (self.has_futex_deadlines() || self.has_timed_poll()).then_some(tick);
+                if !older_reader && timer_sample.is_none() {
                     return Err("process table has no runnable process or device waiter");
                 }
-                interrupts::idle_until_key();
+                interrupts::idle_until_event(older_reader, timer_sample);
                 continue;
             };
             let event = self.run_task(memory, index, older_reader)?;
@@ -182,6 +190,28 @@ impl Processes {
                 Slice::Wait(pid) => self.wait(index, pid),
                 Slice::File(..) => unreachable!("file calls finish within the task slice"),
                 Slice::Pipe(call) => self.pipe_call(memory, index, call),
+                Slice::FileMap {
+                    mapping,
+                    fd,
+                    offset,
+                } => {
+                    let result = self
+                        .files
+                        .mapping_source(task.files(), fd)
+                        .map(|data| {
+                            task.vmem_call(
+                                memory,
+                                current.pid,
+                                vmem::Call::MapFile(vmem::FileMapping {
+                                    mapping,
+                                    data,
+                                    offset,
+                                }),
+                            )
+                        })
+                        .unwrap_or(crate::files::EBADF);
+                    current.reply(result);
+                }
                 Slice::Vmem(call) => {
                     let result = task.vmem_call(memory, current.pid, call);
                     current.reply(result);
@@ -194,6 +224,8 @@ impl Processes {
                     self.futex_wait(memory, index, address, expected, timeout);
                 }
                 Slice::FutexWake { address, limit } => self.futex_wake(index, address, limit),
+                Slice::Poll(request) => self.poll_call(memory, index, request),
+                Slice::Dup2 { old, new } => self.duplicate_descriptor(index, old, new),
                 Slice::Stopped(outcome) => {
                     if let Outcome::Fault {
                         vector: 14,
@@ -240,6 +272,10 @@ impl Processes {
                         .read(memory, task.user_root(), process.pid, task.files(), request)
                 }
                 FileCall::Close(fd) => self.files.close(task.files_mut(), fd),
+                FileCall::ReadDisk(request) => {
+                    self.disk
+                        .read(memory, task.user_root(), process.pid, request)
+                }
             };
             // File I/O runs under the kernel root so it can update COW mappings.
             // Complete it within the same quantum as a synchronous syscall.
@@ -312,8 +348,9 @@ impl Processes {
             writeln!(Serial, "futex: mismatch pid={pid} object={object} offset={offset:#x} expected={expected} actual={actual}").ok();
             return;
         }
+        let now = interrupts::ticks();
         let deadline = match timeout {
-            Some(duration) => match interrupts::ticks().checked_add(duration) {
+            Some(duration) => match now.checked_add(duration) {
                 Some(deadline) => Some(deadline),
                 None => {
                     process.reply(EINVAL);
@@ -322,13 +359,11 @@ impl Processes {
             },
             None => None,
         };
-        if deadline == Some(interrupts::ticks()) {
+        if deadline == Some(now) {
             process.reply(ETIMEDOUT);
             writeln!(
                 Serial,
-                "futex: timeout pid={pid} object={object} offset={offset:#x} deadline={} tick={}",
-                deadline.expect("zero timeout deadline"),
-                interrupts::ticks()
+                "futex: timeout pid={pid} object={object} offset={offset:#x} deadline={now} tick={now}"
             )
             .ok();
             return;
@@ -354,14 +389,19 @@ impl Processes {
         .ok();
     }
 
-    fn has_futex_waiters(&self) -> bool {
+    fn has_futex_deadlines(&self) -> bool {
         self.slots.iter().flatten().any(|process| {
-            matches!(process.state, State::WaitingFutex { .. })
+            matches!(
+                process.state,
+                State::WaitingFutex {
+                    deadline: Some(_),
+                    ..
+                }
+            )
         })
     }
 
-    fn wake_futex_timeouts(&mut self) {
-        let now = interrupts::ticks();
+    fn wake_futex_timeouts(&mut self, now: u64) {
         loop {
             let due = self
                 .slots
@@ -392,14 +432,17 @@ impl Processes {
             writeln!(
                 Serial,
                 "futex: timeout pid={pid} object={} offset={:#x} deadline={deadline} tick={now}",
-                key.object,
-                key.offset
+                key.object, key.offset
             )
             .ok();
         }
     }
 
     fn futex_wake(&mut self, index: usize, address: u64, limit: u32) {
+        // Sample the clock again because the caller just ran in ring 3. Due
+        // waiters leave the queue before this wake selects its FIFO recipients.
+        let now = interrupts::ticks();
+        self.wake_futex_timeouts(now);
         let process = self.slots[index].as_mut().expect("futex caller");
         let task = process.task.as_ref().expect("live task");
         let Some(key @ FutexKey { object, offset }) = task.futex_key(address) else {
@@ -408,6 +451,7 @@ impl Processes {
         };
         let pid = process.pid;
         let mut woken = 0;
+        let mut timed = false;
         while woken < limit {
             let oldest = self
                 .slots
@@ -417,14 +461,15 @@ impl Processes {
                     State::WaitingFutex {
                         key: waiting_key,
                         ticket,
-                        ..
-                    } if waiting_key == key => Some((ticket, process)),
+                        deadline,
+                    } if waiting_key == key => Some((ticket, deadline, process)),
                     _ => None,
                 })
-                .min_by_key(|(ticket, _)| *ticket);
-            let Some((_, waiter)) = oldest else {
+                .min_by_key(|(ticket, _, _)| *ticket);
+            let Some((_, deadline, waiter)) = oldest else {
                 break;
             };
+            timed |= deadline.is_some();
             waiter.reply(0);
             writeln!(
                 Serial,
@@ -438,11 +483,15 @@ impl Processes {
             .as_mut()
             .expect("futex caller")
             .reply(i64::from(woken));
-        writeln!(
+        write!(
             Serial,
             "futex: wake pid={pid} object={object} offset={offset:#x} limit={limit} woken={woken}"
         )
         .ok();
+        if timed {
+            write!(Serial, " tick={now}").ok();
+        }
+        writeln!(Serial).ok();
     }
 
     fn spawn(
@@ -564,6 +613,141 @@ impl Processes {
                 }
             }
         }
+    }
+
+    fn poll_call(&mut self, memory: &mut Memory, index: usize, request: PollRequest) {
+        let process = self.slots[index].as_mut().expect("poll caller");
+        let task = process.task.as_ref().expect("poll task");
+        if request.count != 0
+            && memory
+                .check_task_write(task.user_root(), request.address, request.count * 8)
+                .is_err()
+        {
+            process.reply(EFAULT);
+            return;
+        }
+        let now = interrupts::ticks();
+        if let Some(result) = Self::poll_ready(&self.pipes, memory, process, request, now) {
+            process.reply(result);
+            return;
+        }
+        let pid = process.pid;
+        process.state = State::WaitingPoll(request);
+        match request.deadline {
+            Some(deadline) => writeln!(
+                Serial,
+                "poll: block pid={pid} nfds={} deadline={deadline}",
+                request.count
+            ),
+            None => writeln!(Serial, "poll: block pid={pid} nfds={}", request.count),
+        }
+        .ok();
+    }
+
+    fn poll_ready(
+        pipes: &Pipes,
+        memory: &mut Memory,
+        process: &Process,
+        request: PollRequest,
+        now: u64,
+    ) -> Option<i64> {
+        let task = process.task.as_ref().expect("poll task");
+        let mut ready = 0;
+        let mut results = [0; MAX_POLL_FDS];
+        for (fd, result) in request.fds[..request.count].iter().zip(&mut results) {
+            let events = if fd.fd < 0 {
+                0
+            } else {
+                match task.files().descriptor(fd.fd as u64) {
+                    Some(Descriptor::Pipe(end)) => pipes.readiness(end),
+                    Some(Descriptor::File(_)) => POLLIN,
+                    None => POLLNVAL,
+                }
+            };
+            *result = events & (fd.events | POLLERR | POLLHUP | POLLNVAL);
+            ready += i64::from(*result != 0);
+        }
+        if ready == 0 && request.deadline.is_none_or(|deadline| deadline > now) {
+            return None;
+        }
+        if request.count == 0 {
+            return Some(0);
+        }
+        // Preserve the input fields even when another process shares the array.
+        let mut bytes = [0; MAX_POLL_FDS * 8];
+        let output = &mut bytes[..request.count * 8];
+        if memory
+            .copy_from_task(task.user_root(), request.address, output)
+            .is_err()
+        {
+            return Some(EFAULT);
+        }
+        for (record, result) in output.as_chunks_mut::<8>().0.iter_mut().zip(results) {
+            record[6..].copy_from_slice(&result.to_le_bytes());
+        }
+        if memory
+            .copy_to_task(task.user_root(), request.address, output, process.pid)
+            .is_err()
+        {
+            return Some(EFAULT);
+        }
+        Some(ready)
+    }
+
+    fn wake_poll_waiters(&mut self, memory: &mut Memory, now: u64) {
+        for process in self.slots.iter_mut().flatten() {
+            let State::WaitingPoll(request) = process.state else {
+                continue;
+            };
+            if let Some(result) = Self::poll_ready(&self.pipes, memory, process, request, now) {
+                let pid = process.pid;
+                process.reply(result);
+                writeln!(Serial, "poll: wake pid={pid} result={result} tick={now}").ok();
+            }
+        }
+    }
+
+    fn has_timed_poll(&self) -> bool {
+        self.slots.iter().flatten().any(|process| {
+            matches!(
+                process.state,
+                State::WaitingPoll(PollRequest {
+                    deadline: Some(_),
+                    ..
+                })
+            )
+        })
+    }
+
+    fn duplicate_descriptor(&mut self, index: usize, old: u64, new: u64) {
+        let process = self.slots[index].as_mut().expect("dup2 caller");
+        let task = process.task.as_mut().expect("dup2 task");
+        let Some(descriptor) = task.files().descriptor(old) else {
+            process.reply(EBADF);
+            return;
+        };
+        if new >= MAX_OPEN as u64 {
+            process.reply(EBADF);
+            return;
+        }
+        if old == new {
+            process.reply(new as i64);
+            return;
+        }
+        match descriptor {
+            Descriptor::File(id) => self.files.retain(id),
+            Descriptor::Pipe(end) => self.pipes.duplicate(end),
+        }
+        let replaced = task.files_mut().replace(new as usize, descriptor);
+        if let Some(replaced) = replaced {
+            match replaced {
+                Descriptor::File(id) => self.files.release(id),
+                Descriptor::Pipe(end) => self.pipes.close(end),
+            }
+        }
+        let pid = process.pid;
+        process.reply(new as i64);
+        writeln!(Serial, "fd: dup2 pid={pid} old={old} new={new}").ok();
     }
 
     fn create_pipe(

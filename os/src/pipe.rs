@@ -8,6 +8,12 @@ const CAPACITY: usize = 16;
 const EFAULT: i64 = -14;
 const EPIPE: i64 = -32;
 
+pub(crate) const POLLIN: u16 = 0x0001;
+pub(crate) const POLLOUT: u16 = 0x0004;
+pub(crate) const POLLERR: u16 = 0x0008;
+pub(crate) const POLLHUP: u16 = 0x0010;
+pub(crate) const POLLNVAL: u16 = 0x0020;
+
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub(crate) enum Operation {
     Read,
@@ -95,6 +101,28 @@ impl Pipes {
         pipe.log_ends(end.id);
         if pipe.readers == 0 && pipe.writers == 0 {
             self.slots[end.id] = None;
+        }
+    }
+
+    pub(crate) fn readiness(&self, end: End) -> u16 {
+        let Some(pipe) = self.slots.get(end.id).and_then(Option::as_ref) else {
+            return POLLNVAL;
+        };
+        match end.operation {
+            Operation::Read => {
+                let readable = if pipe.queued != 0 { POLLIN } else { 0 };
+                let hangup = if pipe.writers == 0 { POLLHUP } else { 0 };
+                readable | hangup
+            }
+            Operation::Write => {
+                if pipe.readers == 0 {
+                    POLLERR
+                } else if pipe.queued < CAPACITY {
+                    POLLOUT
+                } else {
+                    0
+                }
+            }
         }
     }
 

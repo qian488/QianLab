@@ -471,22 +471,9 @@ impl Memory {
         source: &[u8],
         pid: u64,
     ) -> Result<(), ()> {
+        self.check_task_write(root, address, source.len())?;
         let physical_root = root.physical_address();
         let chunks = self.user_chunks(physical_root, address, source.len())?;
-        let mut copies = 0;
-        for (address, _) in chunks.clone() {
-            let slot = self.user_leaf(physical_root, address, true).ok_or(())?;
-            let entry = unsafe { slot.read() };
-            if entry & (WRITABLE | COW) == 0 {
-                return Err(());
-            }
-            if entry & COW != 0 && self.shared_frames.contains(entry & PAGE_ADDRESS) {
-                copies += 1;
-            }
-        }
-        if copies > self.available_pages() {
-            return Err(());
-        }
         // The boot CPU owns the task and allocator through both passes. Every
         // destination is checked and all required private frames are available.
         let mut copied = 0;
@@ -506,6 +493,30 @@ impl Memory {
                 );
             }
             copied += count;
+        }
+        Ok(())
+    }
+
+    pub(crate) fn check_task_write(
+        &self,
+        root: &UserRoot,
+        address: u64,
+        length: usize,
+    ) -> Result<(), ()> {
+        let physical_root = root.physical_address();
+        let mut copies = 0;
+        for (address, _) in self.user_chunks(physical_root, address, length)? {
+            let slot = self.user_leaf(physical_root, address, true).ok_or(())?;
+            let entry = unsafe { slot.read() };
+            if entry & (WRITABLE | COW) == 0 {
+                return Err(());
+            }
+            if entry & COW != 0 && self.shared_frames.contains(entry & PAGE_ADDRESS) {
+                copies += 1;
+            }
+        }
+        if copies > self.available_pages() {
+            return Err(());
         }
         Ok(())
     }
@@ -597,6 +608,10 @@ impl Memory {
         self.backings.reserve()
     }
 
+    pub(crate) fn reserve_file_backing(&mut self, data: &'static [u8]) -> Option<BackingId> {
+        self.backings.reserve_file(data)
+    }
+
     pub(crate) fn retain_backing(&mut self, id: BackingId) {
         self.backings.get_mut(id).regions += 1;
     }
@@ -619,16 +634,68 @@ impl Memory {
         id: BackingId,
         offset: usize,
     ) -> Result<(u64, bool), &'static str> {
+        self.map_backing_page(
+            root,
+            address,
+            id,
+            offset,
+            SHARED | if writable { WRITABLE } else { 0 },
+        )
+    }
+
+    pub(crate) fn map_file_page(
+        &mut self,
+        root: &UserRoot,
+        address: u64,
+        id: BackingId,
+        offset: usize,
+        writable: bool,
+    ) -> Result<(u64, bool), &'static str> {
+        self.map_backing_page(root, address, id, offset, if writable { COW } else { 0 })
+    }
+
+    fn map_backing_page(
+        &mut self,
+        root: &UserRoot,
+        address: u64,
+        id: BackingId,
+        offset: usize,
+        flags: u64,
+    ) -> Result<(u64, bool), &'static str> {
         assert!((ALIAS_A..USER_END).contains(&address) && address.is_multiple_of(PAGE_SIZE));
         if !self.nx_enabled {
             return Err("CPU does not support non-executable pages");
         }
-        let existing = self.backings.get_mut(id).frames[offset];
+        let (existing, source) = {
+            let backing = self.backings.get_mut(id);
+            let frame = *backing
+                .frames
+                .get(offset)
+                .ok_or("backing page offset outside the object")?;
+            let source = match backing.source {
+                Some(bytes) => {
+                    let start = offset * PAGE_SIZE as usize;
+                    if start >= bytes.len() {
+                        return Err("file mapping page begins at or beyond EOF");
+                    }
+                    let end = (start + PAGE_SIZE as usize).min(bytes.len());
+                    &bytes[start..end]
+                }
+                None => &[],
+            };
+            (frame, source)
+        };
         let physical = match existing {
             Some(frame) => frame.get(),
             None => {
                 let frame = self.frames.allocate()?;
-                unsafe { direct_pointer(frame.0).write_bytes(0, PAGE_SIZE as usize) };
+                unsafe {
+                    let pointer = direct_pointer(frame.0);
+                    core::ptr::copy_nonoverlapping(source.as_ptr(), pointer, source.len());
+                    pointer
+                        .add(source.len())
+                        .write_bytes(0, PAGE_SIZE as usize - source.len());
+                }
                 frame.0
             }
         };
@@ -638,8 +705,12 @@ impl Memory {
             }
             return Err(error);
         }
-        let flags = USER | NX | SHARED | if writable { WRITABLE } else { 0 };
-        if let Err(error) = self.map(root.physical_address(), address, physical, flags) {
+        if let Err(error) = self.map(
+            root.physical_address(),
+            address,
+            physical,
+            USER | NX | flags,
+        ) {
             self.release_user_frame(Frame(physical));
             if existing.is_none() {
                 self.frames.release(Frame(physical));

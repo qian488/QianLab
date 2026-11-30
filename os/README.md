@@ -197,3 +197,16 @@ python os/build.py futex-test --release
 ```
 
 `futex_wait` 比较共享字的值，并在匹配时阻塞调用进程。`futex_wake` 按共享对象和字节偏移匹配等待者。实验覆盖写者先发布与读者先入队的两种顺序，串口记录位于 `os/target/futex/`。 [系统调用约定、交错与验证](../docs/experiments/futex.md)
+
+## 同步、内存与设备实验
+
+下列命令默认运行 Debug 镜像，加 `--release` 运行 Release 镜像。各实验的串口日志和测试镜像保存在 `os/target/` 下。
+
+| 命令 | 对照 |
+| --- | --- |
+| `python os/build.py timed-futex-test` | [显式唤醒与 PIT 到期](../docs/experiments/timed-futex.md) |
+| `python os/build.py atomic-lock-test` | [非原子更新与原子锁](../docs/experiments/atomic-lock.md) |
+| `python os/build.py poll-test` | [两条管道的就绪、挂断与 EOF](../docs/experiments/poll.md) |
+| `python os/build.py descriptor-test` | [描述符重定向及管线退出](../docs/experiments/descriptor-pipeline.md) |
+| `python os/build.py file-mapping-test` | [文件页复用与私有写入](../docs/experiments/file-mapping.md) |
+| `python os/build.py runtime-disk-test` | [从单独的 IDE 数据盘读取指定扇区](../docs/experiments/runtime-disk.md) |
