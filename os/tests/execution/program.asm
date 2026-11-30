@@ -5,6 +5,9 @@ global _start
 %define FAST 0
 %endif
 %define WAKE_WORD 0x60500000
+%define PROBE_PAGE 0x60600000
+%define SYS_MAP 13
+%define SYS_PROTECT 26
 %macro call_os 1
     mov eax, %1
 %if FAST
@@ -137,6 +140,36 @@ _start:
     jne fail
     cmp qword [fs:0], 101
     jne fail
+
+    mov edi, PROBE_PAGE
+    mov esi, 4096
+    mov edx, 3
+    call_os SYS_MAP
+    cmp rax, PROBE_PAGE
+    jne fail
+    mov dword [PROBE_PAGE], 41
+    call_os 15
+    test rax, rax
+    js fail
+    jz protect_child
+    mov rdi, rax
+    call_os 8
+    cmp rax, 11
+    jne fail
+    cmp dword [PROBE_PAGE], 41
+    jne fail
+
+    call_os 15
+    test rax, rax
+    js fail
+    jz readonly_child
+    mov rdi, rax
+    call_os 8
+    cmp rax, -5
+    jne fail
+    cmp dword [PROBE_PAGE], 41
+    jne fail
+
     mov rdi, r15
     call_os 2
     xor edi, edi
@@ -182,6 +215,40 @@ thread_child:
     mov qword [rel value], 3
     mov edi, 9
     call_os 1
+
+protect_child:
+    mov edi, PROBE_PAGE
+    mov esi, 4096
+    mov edx, 1
+    call_os SYS_PROTECT
+    test rax, rax
+    jnz fail
+    cmp dword [PROBE_PAGE], 41
+    jne fail
+
+    mov edi, PROBE_PAGE
+    mov esi, 4096
+    mov edx, 3
+    call_os SYS_PROTECT
+    test rax, rax
+    jnz fail
+    mov dword [PROBE_PAGE], 73
+    cmp dword [PROBE_PAGE], 73
+    jne fail
+    mov edi, 11
+    call_os 1
+
+readonly_child:
+    mov edi, PROBE_PAGE
+    mov esi, 4096
+    mov edx, 1
+    call_os SYS_PROTECT
+    test rax, rax
+    jnz fail
+    cmp dword [PROBE_PAGE], 41
+    jne fail
+    mov dword [PROBE_PAGE], 99
+
 fail:
     mov edi, 101
     call_os 1

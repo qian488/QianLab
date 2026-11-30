@@ -42,6 +42,15 @@ def verify(image, release, target_dir, qemu_monitor, wait_for, *, linker):
             r"user: write_byte=0x44",
             r"user: write_byte=0x52",
             r"process: reap parent=1 pid=3 result=9",
+            r"vmem: protect root=(0x[0-9a-f]+) address=0x60600000 length=0x1000 prot=1",
+            r"vmem: protect root=\4 address=0x60600000 length=0x1000 prot=3",
+            r"exception: vector=14 error=0x7 rip=0x[0-9a-f]+ cr2=0x60600000",
+            r"cow: write pid=4 address=0x60600000 mode=copy .*",
+            r"process: reap parent=1 pid=4 result=11",
+            r"vmem: protect root=0x[0-9a-f]+ address=0x60600000 length=0x1000 prot=1",
+            r"exception: vector=14 error=0x7 rip=0x[0-9a-f]+ cr2=0x60600000",
+            r"process: fault pid=5 vector=14",
+            r"process: reap parent=1 pid=5 result=-5",
         )
         ordered = re.search(r"\n(?:[^\n]*\n)*?".join(f"^{event}$" for event in checkpoints),
                             report, re.MULTILINE)
@@ -50,5 +59,5 @@ def verify(image, release, target_dir, qemu_monitor, wait_for, *, linker):
                 or sorted(thread_markers[:2]) != ["43", "50"]
                 or thread_markers[2:] != ["44", "52"]):
             raise RuntimeError(report)
-        print(f"QEMU {name}: peer wakeup and thread order verified, "
+        print(f"QEMU {name}: peer wakeup, thread order, and COW permissions verified, "
               f"1024 empty calls took {done[1]} guest TSC units")
