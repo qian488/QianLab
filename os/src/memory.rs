@@ -22,6 +22,8 @@ const PAGE_ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 const PRESENT: u64 = 1;
 const WRITABLE: u64 = 1 << 1;
 const USER: u64 = 1 << 2;
+#[cfg(smp_lab)]
+const UNCACHED: u64 = (1 << 4) | (1 << 3);
 const HUGE: u64 = 1 << 7;
 const COW: u64 = 1 << 9; // Available to software in a present 4 KiB PTE.
 const SHARED: u64 = 1 << 10; // Preserve shared mapping permissions across fork.
@@ -177,6 +179,45 @@ pub fn init() -> Result<Memory, &'static str> {
 }
 
 impl Memory {
+    #[cfg(smp_lab)]
+    pub(crate) fn smp_map_page(&mut self, address: u64) -> Result<u64, &'static str> {
+        let frame = self.frames.allocate()?;
+        if let Err(error) = self.map(self.root, address, frame.0, WRITABLE) {
+            self.frames.release(frame);
+            return Err(error);
+        }
+        invalidate(address);
+        Ok(frame.0)
+    }
+
+    #[cfg(smp_lab)]
+    pub(crate) fn smp_map_mmio(&mut self, address: u64, physical: u64) -> Result<(), &'static str> {
+        self.map(self.root, address, physical, WRITABLE | UNCACHED)?;
+        invalidate(address);
+        Ok(())
+    }
+
+    #[cfg(smp_lab)]
+    pub(crate) fn smp_unmap_page(&mut self, address: u64, frame: u64) -> Result<(), &'static str> {
+        let entry = self.walk_to_leaf(self.root, address, false, false)?;
+        if unsafe { entry.read_volatile() } & (PRESENT | PAGE_ADDRESS) != PRESENT | frame {
+            return Err("unexpected SMP test PTE");
+        }
+        unsafe { entry.write_volatile(0) };
+        invalidate(address);
+        Ok(())
+    }
+
+    #[cfg(smp_lab)]
+    pub(crate) fn smp_allocate_page(&mut self) -> Result<u64, &'static str> {
+        Ok(self.frames.allocate()?.0)
+    }
+
+    #[cfg(smp_lab)]
+    pub(crate) fn smp_release_frame(&mut self, physical: u64) {
+        self.frames.release(Frame(physical));
+    }
+
     pub fn available_pages(&self) -> usize {
         self.frames.available
     }

@@ -88,6 +88,11 @@ fn main() {
         Err(_) => Vec::new(),
     };
     fs::write(out.join("replay.bin"), masks).expect("embed replay buttons");
+    println!("cargo:rerun-if-env-changed=QIAN_OS_SMP");
+    println!("cargo:rustc-check-cfg=cfg(smp_lab)");
+    if env::var_os("QIAN_OS_SMP").is_some() {
+        println!("cargo:rustc-cfg=smp_lab");
+    }
 }
 
 fn compile(path: PathBuf, output: PathBuf) {

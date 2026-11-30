@@ -19,7 +19,11 @@ static KEY_EXTENDED: AtomicBool = AtomicBool::new(false);
 static KEYS_HELD: AtomicU16 = AtomicU16::new(0);
 
 extern "C" {
+<<<<<<< ours
     static qian_interrupt_handlers: [usize; IDE_VECTOR as usize + 1];
+=======
+    static qian_interrupt_handlers: [usize; 256];
+>>>>>>> theirs
 }
 
 #[repr(C)]
@@ -70,12 +74,8 @@ pub fn init() {
         for (index, handler) in qian_interrupt_handlers.iter().copied().enumerate() {
             table.add(index).write(Gate::interrupt(handler, 0x8e00));
         }
-        let pointer = IdtPointer {
-            limit: (core::mem::size_of::<[Gate; 256]>() - 1) as u16,
-            address: table as u64,
-        };
-        asm!("lidt [{}]", in(reg) &pointer, options(readonly, nostack, preserves_flags));
     }
+    load_idt();
 
     // Remap the paired 8259 controllers outside the CPU exception vectors.
     for (port, value) in [
@@ -101,6 +101,17 @@ pub fn init() {
 
     while inb(0x64) & 1 != 0 {
         inb(0x60);
+    }
+}
+
+pub(crate) fn load_idt() {
+    unsafe {
+        let table = (&raw const IDT).cast::<Gate>();
+        let pointer = IdtPointer {
+            limit: (core::mem::size_of::<[Gate; 256]>() - 1) as u16,
+            address: table as u64,
+        };
+        asm!("lidt [{}]", in(reg) &pointer, options(readonly, nostack, preserves_flags));
     }
 }
 
@@ -212,6 +223,12 @@ extern "C" fn qian_interrupt_dispatch(
     frame: *const user::Context,
 ) -> bool {
     match vector {
+        #[cfg(smp_lab)]
+        0xf1 => {
+            crate::smp::on_ipi();
+            return false;
+        }
+        0xff => return false,
         32 => {
             let tick = TICKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
             outb(PIC_MASTER_COMMAND, 0x20);
@@ -232,6 +249,13 @@ extern "C" fn qian_interrupt_dispatch(
             }
         }
         _ => {
+            #[cfg(smp_lab)]
+            if vector == 14 {
+                if let Some(resume) = crate::smp::recover_probe(error, instruction, address) {
+                    unsafe { user::Context::set_kernel_resume(frame.cast_mut(), resume) };
+                    return false;
+                }
+            }
             let cr2 = (vector == 14).then_some(address);
             if let Some(address) = cr2 {
                 writeln!(

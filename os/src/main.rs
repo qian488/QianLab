@@ -24,6 +24,8 @@ mod pipe;
 mod process;
 mod scheduler;
 mod screen;
+#[cfg(smp_lab)]
+mod smp;
 mod user;
 mod vmem;
 
@@ -91,6 +93,13 @@ extern "C" fn kernel_main() -> ! {
         user::init();
     }
     interrupts::enable();
+    if cfg!(smp_lab) {
+        #[cfg(smp_lab)]
+        {
+            lab_result(smp::run(&mut memory));
+            halt();
+        }
+    }
 
     if !INITRAMFS.is_empty() {
         if let Err(error) = boot_initramfs(&mut memory) {

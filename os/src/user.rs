@@ -109,6 +109,11 @@ const _: () = {
 };
 
 impl Context {
+    #[cfg(smp_lab)]
+    pub(crate) unsafe fn set_kernel_resume(frame: *mut Self, rip: u64) {
+        unsafe { core::ptr::addr_of_mut!((*frame).rip).write(rip) };
+    }
+
     fn initial(entry: u64, stack: u64) -> Self {
         let mut fx = [0; 512];
         fx[..2].copy_from_slice(&0x037fu16.to_le_bytes());

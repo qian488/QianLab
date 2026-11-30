@@ -11,7 +11,7 @@
 .endm
 
 .set vector, 0
-.rept 48
+.rept 256
     trap %vector
     .set vector, vector + 1
 .endr
@@ -102,7 +102,7 @@ qian_interrupt_handlers:
     .quad .Linterrupt_\vector
 .endm
 .set vector, 0
-.rept 48
+.rept 256
     entry %vector
     .set vector, vector + 1
 .endr
