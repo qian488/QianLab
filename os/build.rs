@@ -13,11 +13,6 @@ fn main() {
     if env::var_os("QIAN_OS_SCHEDULER").is_some() {
         println!("cargo:rustc-cfg=scheduler_lab");
     }
-    println!("cargo:rerun-if-env-changed=QIAN_OS_SYNC");
-    println!("cargo:rustc-check-cfg=cfg(sync_lab)");
-    if env::var_os("QIAN_OS_SYNC").is_some() {
-        println!("cargo:rustc-cfg=sync_lab");
-    }
     println!("cargo:rerun-if-env-changed=QIAN_OS_ADVANCED");
     println!("cargo:rustc-check-cfg=cfg(advanced_lab)");
     if env::var_os("QIAN_OS_ADVANCED").is_some() {

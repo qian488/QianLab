@@ -822,6 +822,10 @@ impl Memory {
         self.backings.reserve()
     }
 
+    pub(crate) fn has_backing(&self, id: BackingId) -> bool {
+        self.backings.contains(id)
+    }
+
     pub(crate) fn reserve_file_backing(&mut self, data: &'static [u8]) -> Option<BackingId> {
         self.backings.reserve_file(data)
     }

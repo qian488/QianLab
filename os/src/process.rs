@@ -10,6 +10,8 @@ use crate::user::{FileCall, Outcome, PollRequest, Slice, Task, MAX_POLL_FDS};
 use crate::vmem::{self, FutexKey};
 use crate::{interrupts, journal, Serial};
 
+mod sync;
+
 pub(crate) const CAPACITY: usize = 8;
 const INIT_PID: u64 = 1;
 const QUANTUM: u8 = 2;
@@ -48,6 +50,11 @@ enum State {
         ticket: u64,
         deadline: Option<u64>,
     },
+    WaitingMutex {
+        key: FutexKey,
+        ticket: u64,
+        deadline: Option<u64>,
+    },
     Exited(i64),
     FilePageFailed,
 }
@@ -58,6 +65,7 @@ struct Process {
     state: State,
     task: Option<Task>,
     file_page_retries: u8,
+    scheduling: sync::Scheduling,
 }
 
 struct Processes {
@@ -71,6 +79,7 @@ struct Processes {
     pipes: Pipes,
     files: OpenFiles,
     disk: Disk,
+    synchronization: sync::Synchronization,
 }
 
 pub(crate) fn run(
@@ -89,6 +98,7 @@ pub(crate) fn run(
         pipes: Pipes::default(),
         files: OpenFiles::default(),
         disk: Disk::default(),
+        synchronization: sync::Synchronization::default(),
     };
     processes.slots[0] = Some(Process::new(INIT_PID, 0, init));
     let result = processes.schedule(memory);
@@ -148,6 +158,7 @@ impl Process {
             state: State::Ready,
             task: Some(task),
             file_page_retries: 0,
+            scheduling: sync::Scheduling::default(),
         }
     }
 
@@ -173,14 +184,17 @@ impl Processes {
                 self.finish_child(memory, index, outcome);
             }
             self.wake_futex_timeouts(tick);
+            self.wake_mutex_timeouts(tick);
             self.wake_readers();
             self.wake_pipe_waiters(memory);
             self.wake_poll_waiters(memory, interrupts::ticks());
             let older_reader = self.oldest_reader().is_some();
             let Some(index) = self.next_ready() else {
-                let timer_sample =
-                    (self.has_futex_deadlines() || self.has_timed_poll() || self.disk.busy())
-                        .then_some(tick);
+                let timer_sample = (self.has_futex_deadlines()
+                    || self.has_mutex_deadlines()
+                    || self.has_timed_poll()
+                    || self.disk.busy())
+                .then_some(tick);
                 if !older_reader && timer_sample.is_none() {
                     return Err("process table has no runnable process or device waiter");
                 }
@@ -260,8 +274,7 @@ impl Processes {
                     current.reply(result);
                 }
                 Slice::Vmem(call) => {
-                    let result = task.vmem_call(memory, current.pid, call);
-                    current.reply(result);
+                    self.sync_vmem_call(memory, index, call);
                 }
                 Slice::FutexWait {
                     address,
@@ -271,6 +284,7 @@ impl Processes {
                     self.futex_wait(memory, index, address, expected, timeout);
                 }
                 Slice::FutexWake { address, limit } => self.futex_wake(index, address, limit),
+                Slice::Sync(call) => self.sync_call(memory, index, call),
                 Slice::Poll(request) => self.poll_call(memory, index, request),
                 Slice::Dup2 { old, new } => self.duplicate_descriptor(index, old, new),
                 Slice::ReadDiskAsync(read, mode) => {
@@ -568,10 +582,14 @@ impl Processes {
     ) -> Result<Slice, &'static str> {
         let process = self.slots[index].as_mut().expect("ready process");
         let task = process.task.as_mut().expect("ready task");
+        let start_ticks = task.cpu_ticks;
         let mut ticks_left = QUANTUM;
         loop {
             let event = task.process_slice(memory, ticks_left, older_reader)?;
             let Slice::File(call, remaining) = event else {
+                let elapsed = task.cpu_ticks - start_ticks;
+                process.scheduling.charge(elapsed);
+                self.synchronization.measure(index, process.pid, elapsed);
                 return Ok(event);
             };
             let result = match call {
@@ -609,11 +627,13 @@ impl Processes {
     fn next_ready(&mut self) -> Option<usize> {
         let index = (0..CAPACITY)
             .map(|offset| (self.cursor + offset) % CAPACITY)
-            .find(|&index| {
+            .filter(|&index| {
                 self.slots[index]
                     .as_ref()
                     .is_some_and(|p| p.state == State::Ready)
-            })?;
+            })
+            .min_by_key(|&index| self.schedule_key(index))?;
+        self.advance_virtual_clock(index);
         self.cursor = (index + 1) % CAPACITY;
         Some(index)
     }
@@ -929,6 +949,7 @@ impl Processes {
                     task.root(),
                 )
                 .ok();
+                self.release_mutexes(pid);
             }
             Err(result) => {
                 writeln!(
@@ -1195,8 +1216,9 @@ impl Processes {
     }
 
     fn finish_child(&mut self, memory: &mut Memory, index: usize, outcome: Outcome) {
+        let pid = self.slots[index].as_ref().expect("exiting process").pid;
+        self.release_mutexes(pid);
         let child = self.slots[index].as_mut().expect("exiting process");
-        let pid = child.pid;
         let parent = child.parent;
         Self::log_outcome(pid, &outcome);
         let status = match outcome {

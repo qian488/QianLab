@@ -198,6 +198,7 @@ pub(crate) enum Slice {
         address: u64,
         limit: u32,
     },
+    Sync(SyncCall),
     Poll(PollRequest),
     Dup2 {
         old: u64,
@@ -206,6 +207,11 @@ pub(crate) enum Slice {
     ReadDiskAsync(ata::Read, ata::ReadMode),
     ReleaseDiskGate,
     Stopped(Outcome),
+}
+
+pub(crate) struct SyncCall {
+    pub(crate) number: u64,
+    pub(crate) arguments: [u64; 5],
 }
 
 // Keep path staging inline across the interrupt and scheduler boundary.
@@ -367,6 +373,7 @@ pub(crate) struct Task {
     image: Image,
     output: Option<i64>,
     syscalls: u64,
+    pub(crate) cpu_ticks: u64,
     files: Files,
 }
 
@@ -388,6 +395,7 @@ impl Task {
             image,
             output: None,
             syscalls: 0,
+            cpu_ticks: 0,
             files: Files::default(),
         }
     }
@@ -591,6 +599,7 @@ impl Task {
         );
         self.output = state.output;
         self.syscalls = state.syscalls;
+        self.cpu_ticks += u64::from(quantum - state.ticks_left);
         result
     }
 
@@ -713,6 +722,7 @@ fn run(memory: &Memory, root: &UserRoot) -> Result<Outcome, &'static str> {
         | Slice::FileMap { .. }
         | Slice::FutexWait { .. }
         | Slice::FutexWake { .. }
+        | Slice::Sync(_)
         | Slice::Poll(_)
         | Slice::Dup2 { .. }
         | Slice::ReadDiskAsync(..)
@@ -1211,6 +1221,22 @@ extern "C" fn qian_user_dispatch(frame: *mut Context) -> bool {
             };
             return state.stop_at_syscall(frame, Slice::File(call, state.ticks_left));
         }
+        32..=38 if state.process_calls => {
+            return state.stop_at_syscall(
+                frame,
+                Slice::Sync(SyncCall {
+                    number,
+                    arguments: [
+                        argument,
+                        frame.registers[SAVED_RSI],
+                        frame.registers[SAVED_RDX],
+                        frame.registers[SAVED_R10],
+                        frame.registers[SAVED_R8],
+                    ],
+                }),
+            );
+        }
+        39 => interrupts::ticks() as i64,
         _ => -38,
     };
     frame.registers[SAVED_RAX] = result as u64;

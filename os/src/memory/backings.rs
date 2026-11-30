@@ -36,6 +36,10 @@ impl Backings {
         self.disk = Some(id);
         Some(id)
     }
+    pub(super) fn contains(&self, id: BackingId) -> bool {
+        self.slots.iter().flatten().any(|backing| backing.id == id)
+    }
+
     pub(super) fn reserve(&mut self) -> Option<BackingId> {
         let id = NonZeroU64::new(self.last_id.checked_add(1)?)?;
         let index = match self.slots.iter().position(Option::is_none) {

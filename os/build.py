@@ -49,7 +49,6 @@ REPLAY_IMAGE = TARGET_DIR / "replay.img"
 MEMORY_IMAGE = TARGET_DIR / "memory.img"
 NATIVE_IMAGE = TARGET_DIR / "native.img"
 SCHEDULER_IMAGE = TARGET_DIR / "scheduler.img"
-SYNC_IMAGE = TARGET_DIR / "sync.img"
 ADVANCED_IMAGE = TARGET_DIR / "advanced.img"
 ELF_IMAGE = TARGET_DIR / "elf.img"
 INITRAMFS_IMAGE = TARGET_DIR / "initramfs.img"
@@ -95,7 +94,7 @@ def check(require_qemu):
 
 def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, native_programs=None,
           scheduler_lab=False, keyboard_case=None, elf_programs=None, elf_failure_test=False,
-          initramfs=None, sync_lab=False, advanced_lab=False):
+          initramfs=None, advanced_lab=False):
     profile = "release" if release else "debug"
     image = CONSOLE_IMAGE if cartridge else IMAGE
     if replay:
@@ -106,8 +105,6 @@ def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, nativ
         image = NATIVE_IMAGE
     if scheduler_lab:
         image = SCHEDULER_IMAGE
-    if sync_lab:
-        image = SYNC_IMAGE
     if advanced_lab:
         image = ADVANCED_IMAGE
     if keyboard_case is not None:
@@ -124,7 +121,6 @@ def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, nativ
     environment.pop("QIAN_OS_MEMORY", None)
     environment.pop("QIAN_OS_NATIVE_PROGRAMS", None)
     environment.pop("QIAN_OS_SCHEDULER", None)
-    environment.pop("QIAN_OS_SYNC", None)
     environment.pop("QIAN_OS_ADVANCED", None)
     environment.pop("QIAN_OS_KEYBOARD_CASE", None)
     environment.pop("QIAN_OS_ELF_PROGRAMS", None)
@@ -140,8 +136,6 @@ def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, nativ
         environment["QIAN_OS_NATIVE_PROGRAMS"] = str(native_programs)
     if scheduler_lab:
         environment["QIAN_OS_SCHEDULER"] = "1"
-    if sync_lab:
-        environment["QIAN_OS_SYNC"] = "1"
     if advanced_lab:
         environment["QIAN_OS_ADVANCED"] = "1"
     if keyboard_case is not None:
@@ -614,14 +608,15 @@ def main():
         "descriptor-test": descriptor_test,
         "file-mapping-test": file_mapping_test,
         "runtime-disk-test": runtime_disk_test,
+        "sync-test": sync_test,
         "storage-test": storage_test,
         "async-disk-test": async_disk_test,
     }
     tests_without_input = {"fs-test", "vmem-test", "file-mapping-test", "runtime-disk-test",
-                           "storage-test", "async-disk-test", "execution-test", "paging-test"}
+                           "storage-test", "async-disk-test", "execution-test", "paging-test", "sync-test"}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["check", "build", "run", "smoke", "replay", "memory-test",
-                                           "native-test", "scheduler-test", "sync-test", "advanced-test", "keyboard-test", "elf-test",
+                                           "native-test", "scheduler-test", "advanced-test", "keyboard-test", "elf-test",
                                            *archive_tests, "clean"],
                         nargs="?", default="check")
     parser.add_argument("--release", action="store_true")
@@ -663,7 +658,7 @@ def main():
                 shutil.rmtree(TARGET_DIR)
             return 0
         objcopy = check(args.action in archive_tests or args.action in (
-            "run", "smoke", "replay", "memory-test", "native-test", "scheduler-test", "sync-test", "advanced-test", "keyboard-test", "elf-test"
+            "run", "smoke", "replay", "memory-test", "native-test", "scheduler-test", "advanced-test", "keyboard-test", "elf-test"
         ))
         if args.action == "check":
             print(f"Build tools ready for {TARGET}")
@@ -698,10 +693,6 @@ def main():
             advanced_test.verify(image_for_advanced(), args.release, TARGET_DIR,
                                  qemu_monitor, wait_for)
             return 0
-        if args.action == "sync-test":
-            image = build(args.release, objcopy, sync_lab=True)
-            sync_test.verify(image, args.release, TARGET_DIR, qemu_monitor, wait_for)
-            return 0
         if args.action in archive_tests:
             def image_for_archive(archive):
                 return build(args.release, objcopy, initramfs=archive)
@@ -731,7 +722,6 @@ def main():
                 raise RuntimeError("Cartridge must be a .qian source file or .qbc bytecode file")
         image = build(args.release, objcopy, args.cartridge, args.buttons,
                       memory_lab=args.action == "memory-test", scheduler_lab=args.action == "scheduler-test",
-                      sync_lab=args.action == "sync-test", advanced_lab=args.action == "advanced-test",
                       initramfs=args.initramfs)
         if args.action == "run":
             return subprocess.call(qemu_args(image) + ["-serial", "stdio", "-monitor", "none"])
