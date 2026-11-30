@@ -10,6 +10,11 @@ const COUNT_MASK: u64 = 0xfff;
 pub(super) struct SharedFrames(Vec<u64>);
 
 impl SharedFrames {
+    pub(super) fn references(&self, physical: u64) -> usize {
+        self.index(physical)
+            .map_or(1, |index| (self.0[index] & COUNT_MASK) as usize)
+    }
+
     pub(super) fn contains(&self, physical: u64) -> bool {
         self.index(physical).is_ok()
     }

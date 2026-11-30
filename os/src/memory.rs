@@ -35,6 +35,15 @@ const ALIAS_A: u64 = 0x4000_0000;
 pub const FAULT_ADDRESS: u64 = ALIAS_A + PAGE_SIZE;
 const USER_END: u64 = 0x8000_0000;
 const SAMPLE: u64 = 0x5149_414e_4d45_4d31;
+pub(crate) const OUT_OF_FRAMES: &str = "physical pages exhausted";
+
+#[derive(Clone, Copy, Default)]
+pub(crate) enum ReclaimPolicy {
+    #[default]
+    Fixed,
+    Fifo,
+    Clock,
+}
 
 #[repr(C, align(4096))]
 #[derive(Clone, Copy)]
@@ -84,9 +93,7 @@ impl Frames {
             self.free_head = unsafe { (direct_pointer(physical) as *const u64).read() };
             physical
         } else {
-            self.cursor
-                .take(&self.regions)
-                .ok_or("physical pages exhausted")?
+            self.cursor.take(&self.regions).ok_or(OUT_OF_FRAMES)?
         };
         self.available -= 1;
         Ok(Frame(physical))
@@ -381,18 +388,19 @@ impl Memory {
         pid: u64,
         address: u64,
         error: u64,
-    ) -> bool {
+    ) -> Result<bool, &'static str> {
         if error != 0x7 {
-            return false;
+            return Ok(false);
         }
         let Some(slot) = self.user_leaf(root.physical_address(), address, true) else {
-            return false;
+            return Ok(false);
         };
         let entry = unsafe { slot.read() };
-        entry & COW != 0
-            && self
-                .make_cow_writable(root, pid, address, slot, "write")
-                .is_ok()
+        if entry & COW == 0 {
+            return Ok(false);
+        }
+        self.make_cow_writable(root, pid, address, slot, "write")?;
+        Ok(true)
     }
 
     fn make_cow_writable(
@@ -436,18 +444,23 @@ impl Memory {
             .is_some()
     }
 
-    pub(crate) fn first_private_writable_page(&self, root: &UserRoot, exclude: u64) -> Option<u64> {
-        self.private_page_slots(root)
-            .filter_map(|(address, slot)| {
-                if address == exclude {
-                    return None;
-                }
-                let entry = unsafe { slot.read() };
-                let usable =
-                    entry & (PRESENT | USER | WRITABLE | COW | SHARED) == PRESENT | USER | WRITABLE;
-                usable.then_some(address)
-            })
-            .next()
+    pub(crate) fn user_frame(&self, root: &UserRoot, address: u64) -> Option<u64> {
+        let slot = self.user_leaf(root.physical_address(), address, false)?;
+        Some(unsafe { slot.read() } & PAGE_ADDRESS)
+    }
+
+    pub(crate) fn anonymous_swap_candidate(
+        &self,
+        root: &UserRoot,
+        allowed: impl Fn(u64) -> bool,
+    ) -> Option<u64> {
+        self.private_page_slots(root).find_map(|(address, slot)| {
+            let entry = unsafe { slot.read() };
+            (entry & (USER | COW | SHARED) == USER
+                && !self.shared_frames.contains(entry & PAGE_ADDRESS)
+                && allowed(address))
+            .then_some(address)
+        })
     }
 
     pub(crate) fn user_executable(&self, root: &UserRoot, address: u64) -> bool {
@@ -504,7 +517,7 @@ impl Memory {
         &mut self,
         id: BackingId,
         offset: usize,
-        roots: impl IntoIterator<Item = &'a UserRoot>,
+        roots: impl Iterator<Item = &'a UserRoot> + Clone,
     ) -> bool {
         let Some(frame) = self
             .backings
@@ -517,16 +530,13 @@ impl Memory {
         else {
             return false;
         };
-        let roots: alloc::vec::Vec<&UserRoot> = roots.into_iter().collect();
-        for root in &roots {
-            let dirty = self.private_page_slots(root).any(|(_, pte)| unsafe {
-                let entry = pte.read();
-                entry & PAGE_ADDRESS == frame && entry & DIRTY != 0
-            });
-            if dirty {
-                writeln!(Serial, "page-cache: skip-dirty id={id} offset={offset}").ok();
-                return false;
-            }
+        let (aliases, flags) = self.file_aliases(frame, roots.clone());
+        if flags & DIRTY != 0 {
+            writeln!(Serial, "page-cache: skip-dirty id={id} offset={offset}").ok();
+            return false;
+        }
+        if self.shared_frames.references(frame) != aliases + 1 {
+            return false;
         }
         for root in roots {
             loop {
@@ -545,9 +555,7 @@ impl Memory {
                 .ok();
             }
         }
-        if self.shared_frames.contains(frame) {
-            return false;
-        }
+        assert!(!self.shared_frames.contains(frame));
         self.backings.take_frame(id, offset);
         self.frames.release(Frame(frame));
         writeln!(
@@ -558,18 +566,81 @@ impl Memory {
         true
     }
 
-    /// Reclaim one resident clean file-cache page selected by the backing
-    /// table. This is intentionally a single-page operation so callers can
-    /// retry the allocation that caused pressure and retain deterministic
-    /// eviction traces.
+    fn file_aliases<'a>(
+        &self,
+        frame: u64,
+        roots: impl Iterator<Item = &'a UserRoot>,
+    ) -> (usize, u64) {
+        roots
+            .flat_map(|root| self.private_page_slots(root))
+            .filter_map(|(_, pte)| {
+                let entry = unsafe { pte.read() };
+                (entry & PAGE_ADDRESS == frame).then_some(entry)
+            })
+            .fold((0, 0), |(count, flags), entry| (count + 1, flags | entry))
+    }
+
+    fn clear_file_accessed<'a>(&self, frame: u64, roots: impl Iterator<Item = &'a UserRoot>) {
+        let active = read_cr3();
+        for root in roots {
+            for (address, pte) in self.private_page_slots(root) {
+                let entry = unsafe { pte.read() };
+                if entry & PAGE_ADDRESS == frame && entry & ACCESSED != 0 {
+                    unsafe { pte.write(entry & !ACCESSED) };
+                    if root.physical_address() == active {
+                        invalidate(address);
+                    }
+                }
+            }
+        }
+    }
+
     pub(crate) fn reclaim_one_file_page<'a>(
         &mut self,
-        roots: impl IntoIterator<Item = &'a UserRoot>,
+        roots: impl Iterator<Item = &'a UserRoot> + Clone,
+        policy: ReclaimPolicy,
+        protected_frame: Option<u64>,
     ) -> bool {
-        let Some((id, offset)) = self.backings.first_resident_page() else {
-            return false;
+        let candidate = match policy {
+            ReclaimPolicy::Fixed | ReclaimPolicy::Fifo => self
+                .backings
+                .resident
+                .iter()
+                .filter(|page| {
+                    if Some(page.frame) == protected_frame {
+                        return false;
+                    }
+                    let (aliases, flags) = self.file_aliases(page.frame, roots.clone());
+                    flags & DIRTY == 0 && self.shared_frames.references(page.frame) == aliases + 1
+                })
+                .min_by_key(|page| match policy {
+                    ReclaimPolicy::Fixed => (page.id.get(), page.offset),
+                    _ => (page.admission, 0),
+                })
+                .copied(),
+            ReclaimPolicy::Clock => {
+                let mut candidate = None;
+                // The second pass can select pages that received a second chance.
+                for _ in 0..2 * self.backings.resident.len() {
+                    let page = self.backings.resident[0];
+                    if Some(page.frame) != protected_frame {
+                        let (aliases, flags) = self.file_aliases(page.frame, roots.clone());
+                        if flags & DIRTY == 0
+                            && self.shared_frames.references(page.frame) == aliases + 1
+                        {
+                            if flags & ACCESSED == 0 {
+                                candidate = Some(page);
+                                break;
+                            }
+                            self.clear_file_accessed(page.frame, roots.clone());
+                        }
+                    }
+                    self.backings.resident.rotate_left(1);
+                }
+                candidate
+            }
         };
-        self.reclaim_file_page(id, offset, roots)
+        candidate.is_some_and(|page| self.reclaim_file_page(page.id, page.offset, roots))
     }
 
     fn swap_slot(&self, root: &UserRoot, address: u64) -> Option<usize> {
@@ -632,9 +703,20 @@ impl Memory {
         writable: bool,
     ) -> Option<Result<(), i64>> {
         let slot = self.swap_slot(root, address)?;
-        let mut data = [[0; 512]; 8];
+        if disk.busy() {
+            return Some(Err(-16));
+        }
+        let pointer = match self.map_user_page(root, address, writable, false) {
+            Ok(pointer) => pointer,
+            Err(OUT_OF_FRAMES) => return Some(Err(-12)),
+            Err(_) => return Some(Err(-14)),
+        };
+        // No user task runs until this synchronous read finishes. Roll the
+        // mapping back on error so the original slot can be retried.
+        let data = unsafe { &mut *pointer.cast::<[[u8; 512]; 8]>() };
         for (sector, bytes) in data.iter_mut().enumerate() {
             if let Err(error) = disk.read_block(SWAP_LBA + (slot * 8 + sector) as u64, bytes) {
+                assert!(self.unmap_user_page(root, address));
                 writeln!(
                     Serial,
                     "swap: read-failed address={address:#x} slot={slot} result={error}"
@@ -643,10 +725,6 @@ impl Memory {
                 return Some(Err(error));
             }
         }
-        let Ok(pointer) = self.map_user_page(root, address, writable, false) else {
-            return Some(Err(-12));
-        };
-        unsafe { pointer.cast::<[[u8; 512]; 8]>().write(data) };
         self.swap[slot] = None;
         writeln!(
             Serial,
@@ -995,7 +1073,7 @@ impl Memory {
         if !self.nx_enabled {
             return Err("CPU does not support non-executable pages");
         }
-        let (existing, source) = {
+        let (existing, source, archive) = {
             let backing = self.backings.get_mut(id);
             let frame = *backing
                 .frames
@@ -1012,8 +1090,14 @@ impl Memory {
                 }
                 None => disk_bytes.unwrap_or_default(),
             };
-            (frame, source)
+            (frame, source, backing.source.is_some())
         };
+        if existing.is_none() && archive {
+            self.backings
+                .resident
+                .try_reserve(1)
+                .map_err(|_| "file-cache admission allocation failed")?;
+        }
         let physical = match existing {
             Some(frame) => frame.get(),
             None => {
@@ -1049,6 +1133,9 @@ impl Memory {
         if existing.is_none() {
             self.backings.get_mut(id).frames[offset] =
                 Some(core::num::NonZeroU64::new(physical).expect("allocated nonzero frame"));
+            if archive {
+                self.backings.admit_file_page(id, offset, physical);
+            }
         }
         if read_cr3() == root.physical_address() {
             invalidate(address);

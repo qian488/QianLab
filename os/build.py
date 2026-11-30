@@ -2,6 +2,8 @@
 
 import argparse
 from contextlib import contextmanager
+from functools import partial
+import hashlib
 import json
 import os
 from pathlib import Path
@@ -26,13 +28,17 @@ import file_mapping_test
 import fork_test
 import fs_test
 import futex_test
+import io_scheduling_test
 import keyboard_test
+import memory_pressure_test
+import mixed_pressure_test
+import page_reclaim_policy_test
 import paging_test
 import pipe_test
 import poll_test
+import pressure_scheduling_test
 import process_test
 import runtime_disk_test
-import memory_pressure_test
 import scheduler_test
 import shmem_test
 import smp_test
@@ -250,7 +256,7 @@ def image_pixels(file):
 
 @contextmanager
 def qemu_monitor(image, serial, errors, memory_mib=32, *, deterministic=False,
-                 data_drive=None, persistent_data=False, cpus=1):
+                 data_drive=None, persistent_data=False, cpus=1, record_profile=None):
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
         port = reserved.getsockname()[1]
@@ -262,6 +268,15 @@ def qemu_monitor(image, serial, errors, memory_mib=32, *, deterministic=False,
     ]
     if deterministic:
         command += ["-icount", "shift=3,sleep=off"]
+    if record_profile is not None:
+        disk_path = data_drive
+        while isinstance(disk_path, dict):
+            disk_path = disk_path.get("image", disk_path.get("filename"))
+        run = {"profile": record_profile, "command": command,
+               "boot_sha256": hashlib.sha256(image.read_bytes()).hexdigest()}
+        if disk_path is not None:
+            run["data_sha256"] = hashlib.sha256(Path(disk_path).read_bytes()).hexdigest()
+        serial.with_suffix(".run.json").write_text(json.dumps(run, indent=2) + "\n", encoding="utf-8")
     hidden = subprocess.CREATE_NO_WINDOW if os.name == "nt" else 0
     with errors.open("wb") as err, subprocess.Popen(command, stderr=err, creationflags=hidden) as process:
         try:
@@ -617,6 +632,10 @@ def main():
         "file-mapping-test": file_mapping_test,
         "file-cache-budget-test": file_cache_budget_test,
         "memory-pressure-test": memory_pressure_test,
+        "mixed-pressure-test": mixed_pressure_test,
+        "page-reclaim-policy-test": page_reclaim_policy_test,
+        "io-scheduling-test": io_scheduling_test,
+        "pressure-scheduling-test": pressure_scheduling_test,
         "runtime-disk-test": runtime_disk_test,
         "sync-test": sync_test,
         "storage-test": storage_test,
@@ -624,8 +643,9 @@ def main():
     }
     tests_without_input = {"fs-test", "vmem-test", "file-mapping-test", "runtime-disk-test",
                            "storage-test", "async-disk-test", "execution-test", "paging-test",
-                           "sync-test", "file-cache-budget-test"}
-    tests_without_input.add("memory-pressure-test")
+                           "sync-test", "file-cache-budget-test", "memory-pressure-test",
+                           "mixed-pressure-test", "page-reclaim-policy-test", "io-scheduling-test",
+                           "pressure-scheduling-test"}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["check", "build", "run", "smoke", "replay", "memory-test",
                                            "native-test", "scheduler-test", "advanced-test", "keyboard-test", "elf-test", "smp-test",
@@ -720,8 +740,12 @@ def main():
             options = {"linker": linker}
             if args.action not in tests_without_input:
                 options["qmp_command"] = qmp_command
+            monitor = qemu_monitor
+            if args.action in {"memory-pressure-test", "mixed-pressure-test", "page-reclaim-policy-test",
+                               "io-scheduling-test", "pressure-scheduling-test"}:
+                monitor = partial(qemu_monitor, record_profile="release" if args.release else "debug")
             archive_tests[args.action].verify(image_for_archive, args.release, TARGET_DIR,
-                                             qemu_monitor, wait_for, **options)
+                                             monitor, wait_for, **options)
             return 0
         if args.elf is not None:
             with args.elf.open("rb") as source:

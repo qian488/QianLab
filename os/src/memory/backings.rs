@@ -1,6 +1,6 @@
 extern crate alloc;
 
-use alloc::vec::Vec;
+use alloc::{collections::VecDeque, vec::Vec};
 use core::num::NonZeroU64;
 
 use super::PAGE_SIZE;
@@ -11,6 +11,14 @@ const MAX_FILE_PAGES: usize = MAX_ARCHIVE_SIZE.div_ceil(PAGE_SIZE as usize);
 const MAX_BACKINGS: usize = 64;
 
 pub(crate) type BackingId = NonZeroU64;
+
+#[derive(Clone, Copy)]
+pub(super) struct ResidentPage {
+    pub(super) id: BackingId,
+    pub(super) offset: usize,
+    pub(super) frame: u64,
+    pub(super) admission: u64,
+}
 
 pub(super) struct Backing {
     id: BackingId,
@@ -24,24 +32,19 @@ pub(super) struct Backings {
     slots: Vec<Option<Backing>>,
     last_id: u64,
     disk: Option<BackingId>,
+    pub(super) resident: VecDeque<ResidentPage>,
+    next_admission: u64,
 }
 
 impl Backings {
-    /// Return the first resident file-cache page that can be considered for
-    /// pressure reclaim. The caller still has to remove all user mappings and
-    /// verify that no references remain before releasing the frame.
-    pub(super) fn first_resident_page(&self) -> Option<(BackingId, usize)> {
-        self.slots
-            .iter()
-            .flatten()
-            .filter(|backing| backing.source.is_some())
-            .find_map(|backing| {
-                backing
-                    .frames
-                    .iter()
-                    .position(Option::is_some)
-                    .map(|offset| (backing.id, offset))
-            })
+    pub(super) fn admit_file_page(&mut self, id: BackingId, offset: usize, frame: u64) {
+        self.next_admission += 1;
+        self.resident.push_back(ResidentPage {
+            id,
+            offset,
+            frame,
+            admission: self.next_admission,
+        });
     }
 
     pub(super) fn reserve_disk(&mut self) -> Option<BackingId> {
@@ -97,6 +100,13 @@ impl Backings {
     }
 
     pub(super) fn take_frame(&mut self, id: BackingId, offset: usize) -> Option<u64> {
+        if let Some(index) = self
+            .resident
+            .iter()
+            .position(|page| (page.id, page.offset) == (id, offset))
+        {
+            self.resident.remove(index);
+        }
         self.get_mut(id)
             .frames
             .get_mut(offset)
@@ -110,6 +120,7 @@ impl Backings {
         backing.regions -= 1;
         if backing.regions == 0 {
             let dropped = slot.take();
+            self.resident.retain(|page| page.id != id);
             if self.disk == Some(id) {
                 self.disk = None;
             }

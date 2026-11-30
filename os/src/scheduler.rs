@@ -30,6 +30,8 @@ pub(crate) fn run_elf(memory: &mut Memory, mut task: Task) -> Result<Outcome, &'
                 | Slice::Thread { .. }
                 | Slice::SetTls(_)
                 | Slice::SwapOut(_)
+                | Slice::EnablePressureSwap
+                | Slice::SetReclaimPolicy(_)
                 | Slice::ReclaimFile(_)
                 | Slice::Wait(_)
                 | Slice::File(..)
@@ -255,6 +257,8 @@ fn round_robin<const N: usize>(
                 | Slice::Thread { .. }
                 | Slice::SetTls(_)
                 | Slice::SwapOut(_)
+                | Slice::EnablePressureSwap
+                | Slice::SetReclaimPolicy(_)
                 | Slice::ReclaimFile(_)
                 | Slice::Wait(_)
                 | Slice::File(..)

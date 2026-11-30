@@ -183,6 +183,8 @@ pub(crate) enum Slice {
     },
     SetTls(u64),
     SwapOut(u64),
+    EnablePressureSwap,
+    SetReclaimPolicy(u64),
     ReclaimFile(u64),
     Wait(u64),
     File(FileCall, u8),
@@ -535,15 +537,18 @@ impl Task {
     }
 
     pub(crate) fn anonymous_swap_candidate(&self, memory: &Memory, exclude: u64) -> Option<u64> {
-        memory
-            .first_private_writable_page(self.user_root(), exclude)
-            .filter(|address| {
-                self.image
-                    .space
-                    .regions
-                    .borrow()
-                    .is_private_anonymous(*address)
-            })
+        let regions = self.image.space.regions.borrow();
+        let stack = self.image.context.rsp.saturating_sub(1) & !(PAGE as u64 - 1);
+        if Rc::strong_count(&self.image.space) != 1 {
+            return None;
+        }
+        let tls = self.image.tls & !(PAGE as u64 - 1);
+        memory.anonymous_swap_candidate(self.user_root(), |address| {
+            address != exclude
+                && address != stack
+                && address != tls
+                && regions.is_private_anonymous(address)
+        })
     }
 
     pub(crate) fn disk_page(
@@ -560,15 +565,15 @@ impl Task {
         pid: u64,
         address: u64,
         error: u64,
-    ) -> bool {
-        memory.resolve_cow_fault(self.user_root(), pid, address, error)
-            || self.image.space.regions.borrow().commit(
-                memory,
-                self.user_root(),
-                pid,
-                address,
-                error,
-            )
+    ) -> Result<bool, &'static str> {
+        if memory.resolve_cow_fault(self.user_root(), pid, address, error)? {
+            return Ok(true);
+        }
+        self.image
+            .space
+            .regions
+            .borrow()
+            .commit(memory, self.user_root(), pid, address, error)
     }
 
     pub fn slice(
@@ -740,6 +745,8 @@ pub(crate) fn run(memory: &Memory, root: &UserRoot) -> Result<Outcome, &'static 
         | Slice::Thread { .. }
         | Slice::SetTls(_)
         | Slice::SwapOut(_)
+        | Slice::EnablePressureSwap
+        | Slice::SetReclaimPolicy(_)
         | Slice::ReclaimFile(_)
         | Slice::Wait(_)
         | Slice::File(..)
@@ -1131,6 +1138,12 @@ extern "C" fn qian_user_dispatch(frame: *mut Context) -> bool {
             return state.stop_at_syscall(frame, Slice::ReclaimFile(argument))
         }
         28 if state.process_calls => return state.stop_at_syscall(frame, Slice::SwapOut(argument)),
+        30 if state.process_calls => {
+            return state.stop_at_syscall(frame, Slice::EnablePressureSwap)
+        }
+        31 if state.process_calls => {
+            return state.stop_at_syscall(frame, Slice::SetReclaimPolicy(argument))
+        }
         29 if state.process_calls && frame.registers[SAVED_RSI] <= 1 => {
             return state.stop_at_syscall(
                 frame,

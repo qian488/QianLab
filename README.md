@@ -6,6 +6,8 @@ Qian Lab 是一台用 `.qian` 编写游戏的虚拟游戏机，也是一个可�
 
 ## 先读什么
 
+想从一个可运行的例子开始，可以沿着乘法指令、WebGL 绘图事件、x86-64 程序、缺页和换页日志逐步实验。 [底层实验学习路线](docs/20-low-level-learning-path.md)
+
 1. [产品简报](docs/00-product-brief.md) 说明目标、边界和成功指标。
 2. [产品需求文档](docs/01-prd.md) 说明用户场景、功能优先级和 MVP 验收。
 3. [路线图](docs/02-roadmap.md) 说明阶段、依赖和退出条件。
@@ -70,9 +72,9 @@ python os/build.py run --cartridge
 
 裸机内核可以分配物理页、维护页表，并运行两个有独立地址空间的 ring 3 程序。原生编译器把 Qian 整数脚本转换为 Linux x86-64 汇编。CPU 软件渲染器可以将旋转立方体或 `.qian` 场景的指定帧输出成 PPM。 [底层实验路线](docs/16-low-level-roadmap.md) · [裸机内存管理设计](docs/17-kernel-memory-design.md)
 
-QianOS 的 20 项后续实验覆盖用户线程、同步、ATA 与分页，以及两个 vCPU 之间的内存顺序和 TLB 失效。可从命令索引找到每组实验的复现入口和串口日志。 [QianOS 实验索引](os/README.md#qianos-实验索引)
+QianOS 的 20 项基础实验覆盖用户线程、同步、ATA 与分页，以及两个 vCPU 之间的内存顺序和 TLB 失效。可从命令索引找到每组实验的复现入口和串口日志。 [QianOS 实验索引](os/README.md#qianos-实验索引)
 
-下一阶段推进内存压力实验。固定负载依次访问文件页 A、匿名页 X、文件页 B、再次访问 A、修改 X、访问文件页 C，比较 1、2、4 个可回收页预算。第一步把干净文件页回收接入物理页分配失败路径，再接入匿名页换出，最后比较 FIFO、Clock 和 I/O 等待期间的调度进展。验收数据包括缺页、文件重读、匿名页换入换出、ATA 请求、回收页、换页槽、COW 校验、错误码、空闲物理页和 PIT tick。 [内存压力实验计划](docs/19-memory-pressure-plan.md) · [阶段路线图](docs/02-roadmap.md#下一阶段内存压力下的自动回收与换页)
+内存压力实验覆盖干净归档页自动回收、私有匿名页换入换出、1／2／4 页预算下的混合负载，以及回收策略和磁盘等待的对照。四页预算的策略夹具中，FIFO 装入 7 次，Clock 装入 6 次。综合实验在一次 3 MiB 的 QEMU 启动中观察到计算任务在 IRQ 等待期间运行 4 个用户态 tick，随后内核回收归档页、安装磁盘文件页并换回匿名页，结束时归还全部 224 张物理页。 [复现与日志](os/README.md#内存压力实验) · [综合实验读法](docs/20-low-level-learning-path.md#7-跟踪一次完整的内存压力实验)
 
 ```sh
 python os/build.py memory-test --release

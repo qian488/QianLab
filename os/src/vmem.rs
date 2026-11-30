@@ -381,18 +381,18 @@ impl Regions {
         pid: u64,
         address: u64,
         error: u64,
-    ) -> bool {
+    ) -> Result<bool, &'static str> {
         if !matches!(error, 0x4 | 0x6) {
-            return false;
+            return Ok(false);
         }
         let Some(region) = self.find(address) else {
-            return false;
+            return Ok(false);
         };
         if region.disk_file.is_some() {
-            return false;
+            return Ok(false);
         }
         if error == 0x6 && !region.writable {
-            return false;
+            return Ok(false);
         }
         let address = address & !(PAGE_SIZE - 1);
         let before = memory.available_pages();
@@ -415,9 +415,7 @@ impl Regions {
                     (offset / PAGE_SIZE) as usize,
                 )
             };
-            let Ok((frame, fresh)) = mapped else {
-                return false;
-            };
+            let (frame, fresh) = mapped?;
             let mode = if fresh { "new" } else { "reuse" };
             let after = memory.available_pages();
             if let Some(base) = region.file_offset {
@@ -426,20 +424,15 @@ impl Regions {
             } else {
                 writeln!(Serial, "shmem: fault pid={pid} address={address:#x} id={id} mode={mode} frame={frame:#x} pages-before={before} pages-after={after}").ok();
             }
-            return true;
+            return Ok(true);
         }
-        if memory
-            .map_user_page(root, address, region.writable, false)
-            .is_err()
-        {
-            return false;
-        }
+        memory.map_user_page(root, address, region.writable, false)?;
         writeln!(
             Serial,
             "vmem: commit pid={pid} address={address:#x} error={error:#x} pages-before={before} pages-after={}",
             memory.available_pages()
         ).ok();
-        true
+        Ok(true)
     }
 
     fn find(&self, address: u64) -> Option<&Region> {

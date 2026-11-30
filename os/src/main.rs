@@ -219,7 +219,10 @@ fn boot_initramfs(memory: &mut memory::Memory) -> Result<(), &'static str> {
             )
             .ok();
         }
-        user::Outcome::Fault { .. } => return Err("initramfs process faulted"),
+        user::Outcome::Fault { .. } => {
+            writeln!(Serial, "fs: fault cleanup pages={pages}").ok();
+            return Err("initramfs process faulted");
+        }
     }
     Ok(())
 }

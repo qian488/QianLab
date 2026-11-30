@@ -213,7 +213,7 @@ python os/build.py futex-test --release
 
 ## QianOS 实验索引
 
-下表对应后续设计的 20 项实验。每条命令默认运行 Debug 镜像，加 `--release` 切换配置。CI 执行两种配置并保存各用例的串口日志。 [实验设计](../docs/18-qianos-experiment-designs.md) · [实测记录](../docs/IMPLEMENTATION_STATUS.md#qianos-内核实验)
+下表对应 20 项基础实验。每条命令默认运行 Debug 镜像，加 `--release` 切换配置。CI 执行两种配置并保存各用例的串口日志。 [实验设计](../docs/18-qianos-experiment-designs.md) · [实测记录](../docs/IMPLEMENTATION_STATUS.md#qianos-内核实验) · [底层实验学习路线](../docs/20-low-level-learning-path.md)
 
 | 编号 | 实验和复现命令 |
 | --- | --- |
@@ -226,16 +226,26 @@ python os/build.py futex-test --release
 | 16–17 | `python os/build.py paging-test` · [匿名页换出与磁盘文件缺页合并](../docs/experiments/paging-and-tlb.md#16-匿名页换入与换出) |
 | 18–20 | `python os/build.py smp-test` · [双核启动、内存顺序与 TLB shootdown](../docs/experiments/smp.md) |
 
-## 下一阶段：内存压力
+## 内存压力实验
 
-20 项基础实验完成后，下一阶段研究文件页回收、匿名页换出、磁盘 I/O 与任务调度的关系。首个实现切片把干净文件页回收接入物理页分配失败路径，固定负载依次访问文件页 A、匿名页 X、文件页 B、再次访问 A、修改 X、访问文件页 C，并比较 1、2、4 个可回收页预算。
-
-当前可复现的显式回收和换页基线如下。
+以下五个入口均在 CI 运行 Debug 和 Release。每个入口默认运行 Debug，加 `--release` 可复现 Release。
 
 ```sh
-python os/build.py file-cache-budget-test
-python os/build.py paging-test
-python os/build.py advanced-test
+python os/build.py memory-pressure-test
+python os/build.py mixed-pressure-test
+python os/build.py page-reclaim-policy-test
+python os/build.py io-scheduling-test
+python os/build.py pressure-scheduling-test
 ```
 
-`python os/build.py memory-pressure-test` 已验证分配压力下自动回收干净归档页并重试缺页。该实验记录缺页、文件页重新读取、回收页、COW 校验、错误码和空闲物理页。后续 R1-C 再接入自动匿名页换出和换入。 [详细计划](../docs/19-memory-pressure-plan.md) · [阶段路线图](../docs/02-roadmap.md#下一阶段内存压力下的自动回收与换页)
+打开 `os/target/<实验名>/{debug,release}/`。`summary.json` 汇总宿主验证结果。每份串口日志旁的同名 `.run.json` 保存 QEMU 启动命令、构建配置、启动镜像和所用数据盘启动前的 SHA-256。串口文件见下表。
+
+| 实验名 | 串口文件 | 对照内容 |
+| --- | --- | --- |
+| `memory-pressure` | `serial.log`、`no-candidate.log`、`swap.log`、`swap-{read,write}-{once,permanent}.log`、`swap-slot-lifecycle.log` | 3 MiB 下的自动回收、无候选时的 `ENOMEM`、匿名页换入换出、读写错误和槽位回收 |
+| `mixed-pressure` | `{1,2,4}-{explicit,automatic}.log` | 3 MiB 下比较 1、2、4 个数据帧和两种回收入口，记录缺页、装入、换页、ATA 扇区命令和结束资源 |
+| `page-reclaim-policy` | `{fixed,fifo,clock}-{1,2,4}.log` | 3 MiB 下比较固定顺序、FIFO 和 Clock 的淘汰次序与重装次数 |
+| `io-scheduling` | `sync.log`、`irq.log`、`irq-timeout.log`、`irq-retry.log`、`irq-permanent-error.log` | 4 MiB 下比较同步 PIO 和受控 IRQ 文件缺页等待期间计算任务的运行 tick，并验证读失败与退出 |
+| `pressure-scheduling` | `serial.log` | 3 MiB 下同一次启动完成 IRQ 等待、回收归档页、安装磁盘文件页、匿名页换出换入与槽位回收 |
+
+综合实验以零张空闲页进入磁盘缺页，使用测试门槛延后驱动处理已经到达的 IRQ。匿名换页使用同步 ATA PIO。 [内存压力实验计划](../docs/19-memory-pressure-plan.md) · [实测记录](../docs/IMPLEMENTATION_STATUS.md#内存压力研究阶段) · [综合实验读法](../docs/20-low-level-learning-path.md#7-跟踪一次完整的内存压力实验)
