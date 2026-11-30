@@ -14,6 +14,7 @@ import sys
 import tempfile
 import time
 
+import async_disk_test
 import atomic_lock_test
 import advanced_test
 import descriptor_test
@@ -610,9 +611,10 @@ def main():
         "file-mapping-test": file_mapping_test,
         "runtime-disk-test": runtime_disk_test,
         "storage-test": storage_test,
+        "async-disk-test": async_disk_test,
     }
     tests_without_input = {"fs-test", "vmem-test", "file-mapping-test", "runtime-disk-test",
-                           "storage-test", "advanced-test"}
+                           "storage-test", "async-disk-test"}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["check", "build", "run", "smoke", "replay", "memory-test",
                                            "native-test", "scheduler-test", "sync-test", "advanced-test", "keyboard-test", "elf-test",

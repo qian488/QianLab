@@ -1,6 +1,6 @@
 use core::fmt::Write;
 
-use crate::ata::Disk;
+use crate::ata::{Disk, Read, ReadMode};
 use crate::exec_args::ExecArgs;
 use crate::files::{Descriptor, OpenFiles, EBADF, EMFILE, MAX_OPEN};
 use crate::initramfs::Archive;
@@ -29,6 +29,11 @@ const ETIMEDOUT: i64 = -110;
 enum State {
     Ready,
     WaitingKey(u64),
+    WaitingDisk {
+        ticket: u64,
+        read: Read,
+        mode: ReadMode,
+    },
     WaitingChild(u64),
     WaitingPipe(Request),
     WaitingPoll(PollRequest),
@@ -51,6 +56,7 @@ struct Processes {
     slots: [Option<Process>; CAPACITY],
     next_pid: u64,
     next_reader: u64,
+    next_disk: u64,
     next_futex: u64,
     cursor: usize,
     archive: &'static Archive<'static>,
@@ -68,6 +74,7 @@ pub(crate) fn run(
         slots: [const { None }; CAPACITY],
         next_pid: INIT_PID + 1,
         next_reader: 0,
+        next_disk: 1,
         next_futex: 0,
         cursor: 0,
         archive,
@@ -77,6 +84,7 @@ pub(crate) fn run(
     };
     processes.slots[0] = Some(Process::new(INIT_PID, 0, init));
     let result = processes.schedule(memory);
+    processes.disk.abort_read();
     for process in processes.slots.into_iter().flatten() {
         if let Some(task) = process.task {
             release_task(
@@ -144,6 +152,7 @@ impl Processes {
     fn schedule(&mut self, memory: &mut Memory) -> Result<Outcome, &'static str> {
         loop {
             let tick = interrupts::ticks();
+            self.service_disk(memory, tick);
             self.wake_futex_timeouts(tick);
             self.wake_readers();
             self.wake_pipe_waiters(memory);
@@ -151,11 +160,12 @@ impl Processes {
             let older_reader = self.oldest_reader().is_some();
             let Some(index) = self.next_ready() else {
                 let timer_sample =
-                    (self.has_futex_deadlines() || self.has_timed_poll()).then_some(tick);
+                    (self.has_futex_deadlines() || self.has_timed_poll() || self.disk.busy())
+                        .then_some(tick);
                 if !older_reader && timer_sample.is_none() {
                     return Err("process table has no runnable process or device waiter");
                 }
-                interrupts::idle_until_event(older_reader, timer_sample);
+                interrupts::idle_until_io(older_reader, timer_sample, self.disk.busy());
                 continue;
             };
             let event = self.run_task(memory, index, older_reader)?;
@@ -239,6 +249,37 @@ impl Processes {
                 Slice::FutexWake { address, limit } => self.futex_wake(index, address, limit),
                 Slice::Poll(request) => self.poll_call(memory, index, request),
                 Slice::Dup2 { old, new } => self.duplicate_descriptor(index, old, new),
+                Slice::ReadDiskAsync(read, mode) => {
+                    let ticket = self.next_disk;
+                    self.next_disk += 1;
+                    if !self.disk.busy() {
+                        if let Err(error) =
+                            self.disk
+                                .begin_read(ticket, read.lba, read.sectors, mode, tick)
+                        {
+                            current.reply(error);
+                            continue;
+                        }
+                    } else {
+                        writeln!(
+                            Serial,
+                            "ata-async: queued ticket={ticket} pid={}",
+                            current.pid
+                        )
+                        .ok();
+                    }
+                    current.state = State::WaitingDisk { ticket, read, mode };
+                    writeln!(
+                        Serial,
+                        "ata-async: blocked ticket={ticket} pid={}",
+                        current.pid
+                    )
+                    .ok();
+                }
+                Slice::ReleaseDiskGate => {
+                    self.disk.release_gate();
+                    current.reply(0);
+                }
                 Slice::Stopped(outcome) => {
                     if let Outcome::Fault {
                         vector: 14,
@@ -257,6 +298,60 @@ impl Processes {
                     }
                     self.finish_child(memory, index, outcome);
                 }
+            }
+        }
+    }
+
+    fn service_disk(&mut self, memory: &mut Memory, now: u64) {
+        if let Some((completed, result)) = self.disk.poll_read(now) {
+            let proc = self.slots.iter_mut().flatten().find(|proc| {
+                matches!(proc.state, State::WaitingDisk { ticket, .. } if ticket == completed)
+            }).expect("disk request owner");
+            let State::WaitingDisk { read, .. } = proc.state else {
+                unreachable!()
+            };
+            let result = result.map_or_else(
+                |error| error,
+                |count| {
+                    let root = proc.task.as_ref().expect("disk request task").user_root();
+                    let data = self.disk.read_result(count);
+                    match memory.copy_to_task(root, read.address, data, proc.pid) {
+                        Ok(()) => count as i64,
+                        Err(()) => EFAULT,
+                    }
+                },
+            );
+            writeln!(
+                Serial,
+                "ata-async: wake ticket={completed} pid={} result={result}",
+                proc.pid
+            )
+            .ok();
+            proc.reply(result);
+        }
+
+        while !self.disk.busy() {
+            let Some((ticket, proc)) = self
+                .slots
+                .iter_mut()
+                .flatten()
+                .filter_map(|proc| match proc.state {
+                    State::WaitingDisk { ticket, .. } => Some((ticket, proc)),
+                    _ => None,
+                })
+                .min_by_key(|(ticket, _)| *ticket)
+            else {
+                break;
+            };
+            let State::WaitingDisk { read, mode, .. } = proc.state else {
+                unreachable!()
+            };
+            match self
+                .disk
+                .begin_read(ticket, read.lba, read.sectors, mode, now)
+            {
+                Ok(()) => break,
+                Err(error) => proc.reply(error),
             }
         }
     }

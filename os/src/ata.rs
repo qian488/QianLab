@@ -2,7 +2,13 @@ use core::arch::asm;
 use core::fmt::Write;
 
 use crate::memory::{Memory, UserRoot};
-use crate::{inb, outb, Serial};
+use crate::{inb, interrupts, outb, Serial};
+
+mod async_io;
+mod dma;
+
+pub(crate) use async_io::{irq_pending, on_irq, ReadMode};
+use async_io::{ActiveRead, ReadBuffer};
 
 const DATA: u16 = 0x170;
 const ERROR: u16 = DATA + 1;
@@ -30,6 +36,7 @@ const MAX_REQUEST: usize = 8;
 const EIO: i64 = -5;
 const ENODEV: i64 = -19;
 const EINVAL: i64 = -22;
+const EBUSY: i64 = -16;
 const EFAULT: i64 = -14;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -42,6 +49,9 @@ pub(crate) struct Read {
 #[derive(Default)]
 pub(crate) struct Disk {
     capacity: Option<u32>,
+    active: Option<ActiveRead>,
+    read_data: ReadBuffer,
+    withheld: Option<u64>,
     // Oldest to newest. The second slot is most recently used.
     cache: [Option<CacheEntry>; 2],
 }
@@ -93,6 +103,9 @@ impl Disk {
         pid: u64,
         request: Read,
     ) -> i64 {
+        if self.busy() {
+            return EBUSY;
+        }
         let Read {
             lba,
             address,
@@ -181,6 +194,9 @@ impl Disk {
         pid: u64,
         request: Read,
     ) -> i64 {
+        if self.busy() {
+            return EBUSY;
+        }
         if request.sectors != 1 {
             return EINVAL;
         }
@@ -232,6 +248,9 @@ impl Disk {
     }
 
     pub(crate) fn read_block(&mut self, lba: u64, data: &mut [u8; SECTOR_SIZE]) -> Result<(), i64> {
+        if self.busy() {
+            return Err(EBUSY);
+        }
         self.readable_count(lba, 1)?;
         let sector = lba as u32;
         let status = read_sector(sector, data).map_err(|error| {
@@ -243,6 +262,9 @@ impl Disk {
     }
 
     pub(crate) fn write_block(&mut self, lba: u64, data: &[u8; SECTOR_SIZE]) -> Result<(), i64> {
+        if self.busy() {
+            return Err(EBUSY);
+        }
         self.readable_count(lba, 1)?;
         let sector = lba as u32;
         for entry in &mut self.cache {
@@ -262,6 +284,9 @@ impl Disk {
     }
 
     pub(crate) fn flush(&mut self) -> i64 {
+        if self.busy() {
+            return EBUSY;
+        }
         if let Err(error) = self.capacity(0) {
             return error;
         }

@@ -2,13 +2,14 @@ use core::arch::{asm, global_asm};
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
-use crate::{halt, inb, outb, user, Serial};
+use crate::{ata, halt, inb, outb, user, Serial};
 
 global_asm!(include_str!("interrupts.S"));
 
 const IRQ_BASE: u8 = 32;
 const PIC_MASTER_COMMAND: u16 = 0x20;
 const PIC_SLAVE_COMMAND: u16 = 0xa0;
+const IDE_VECTOR: u8 = IRQ_BASE + 15;
 const KEY_QUEUE_SIZE: usize = 16;
 static TICKS: AtomicU64 = AtomicU64::new(0);
 static KEY_QUEUE: [AtomicU8; KEY_QUEUE_SIZE] = [const { AtomicU8::new(0) }; KEY_QUEUE_SIZE];
@@ -18,7 +19,7 @@ static KEY_EXTENDED: AtomicBool = AtomicBool::new(false);
 static KEYS_HELD: AtomicU16 = AtomicU16::new(0);
 
 extern "C" {
-    static qian_interrupt_handlers: [usize; IRQ_BASE as usize + 2];
+    static qian_interrupt_handlers: [usize; IDE_VECTOR as usize + 1];
 }
 
 #[repr(C)]
@@ -86,8 +87,8 @@ pub fn init() {
         (PIC_SLAVE_COMMAND + 1, 2),
         (PIC_MASTER_COMMAND + 1, 1),
         (PIC_SLAVE_COMMAND + 1, 1),
-        (PIC_MASTER_COMMAND + 1, 0xfc), // Unmask timer (IRQ0) and keyboard (IRQ1).
-        (PIC_SLAVE_COMMAND + 1, 0xff),
+        (PIC_MASTER_COMMAND + 1, 0xf8), // Timer, keyboard and slave cascade.
+        (PIC_SLAVE_COMMAND + 1, 0x7f),  // Secondary IDE (IRQ15).
     ] {
         outb(port, value);
         outb(0x80, 0);
@@ -170,11 +171,22 @@ pub(crate) fn idle_until_key() {
 }
 
 pub(crate) fn idle_until_event(waiting_for_key: bool, timer_sample: Option<u64>) {
+    idle_until_io(waiting_for_key, timer_sample, false);
+}
+
+pub(crate) fn idle_until_io(
+    waiting_for_key: bool,
+    timer_sample: Option<u64>,
+    waiting_for_disk: bool,
+) {
     // Called by the boot CPU's scheduler with interrupts normally enabled.
     // Recheck events before halting. STI's interrupt shadow lets HLT execute
     // before any IRQ that became pending while interrupts were masked.
     unsafe { asm!("cli", options(nostack)) };
-    if (waiting_for_key && key_pending()) || timer_sample.is_some_and(|tick| tick != ticks()) {
+    if (waiting_for_key && key_pending())
+        || timer_sample.is_some_and(|tick| tick != ticks())
+        || (waiting_for_disk && ata::irq_pending())
+    {
         enable();
     } else {
         unsafe { asm!("sti", "hlt", options(nostack)) };
@@ -205,6 +217,10 @@ extern "C" fn qian_interrupt_dispatch(
             outb(PIC_MASTER_COMMAND, 0x20);
             // Only a user interrupt has a resumable task frame.
             return cs & 3 == 3 && unsafe { user::on_user_tick(tick, frame) };
+        }
+        47 => {
+            ata::on_irq();
+            outb(PIC_SLAVE_COMMAND, 0x20);
         }
         33 => {
             let code = inb(0x60);

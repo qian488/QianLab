@@ -203,6 +203,8 @@ pub(crate) enum Slice {
         old: u64,
         new: u64,
     },
+    ReadDiskAsync(ata::Read, ata::ReadMode),
+    ReleaseDiskGate,
     Stopped(Outcome),
 }
 
@@ -676,7 +678,9 @@ fn run(memory: &Memory, root: &UserRoot) -> Result<Outcome, &'static str> {
         | Slice::FutexWait { .. }
         | Slice::FutexWake { .. }
         | Slice::Poll(_)
-        | Slice::Dup2 { .. } => Err("a synchronous user program requested process work"),
+        | Slice::Dup2 { .. }
+        | Slice::ReadDiskAsync(..)
+        | Slice::ReleaseDiskGate => Err("a synchronous user program requested process work"),
     }
 }
 
@@ -1123,6 +1127,34 @@ extern "C" fn qian_user_dispatch(frame: *mut Context) -> bool {
                 },
             );
         }
+        40..=41 if state.process_calls => {
+            let mode = if number == 41 {
+                ata::ReadMode::Dma
+            } else {
+                match frame.registers[SAVED_R10] {
+                    0 => ata::ReadMode::Pio,
+                    1 => ata::ReadMode::Early,
+                    2 => ata::ReadMode::Deferred,
+                    3 => ata::ReadMode::Suppress,
+                    _ => {
+                        frame.registers[SAVED_RAX] = (-22i64) as u64;
+                        return false;
+                    }
+                }
+            };
+            return state.stop_at_syscall(
+                frame,
+                Slice::ReadDiskAsync(
+                    ata::Read {
+                        lba: argument,
+                        address: frame.registers[SAVED_RSI],
+                        sectors: frame.registers[SAVED_RDX],
+                    },
+                    mode,
+                ),
+            );
+        }
+        42 if state.process_calls => return state.stop_at_syscall(frame, Slice::ReleaseDiskGate),
         23 | 43..=47 if state.process_calls => {
             let request = ata::Read {
                 lba: argument,
