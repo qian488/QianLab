@@ -188,7 +188,7 @@ impl Processes {
     fn schedule(&mut self, memory: &mut Memory) -> Result<Outcome, &'static str> {
         loop {
             let tick = interrupts::ticks();
-            self.service_disk(memory, tick);
+            self.service_disk(memory);
             while let Some((index, outcome)) =
                 self.slots.iter().enumerate().find_map(|(index, slot)| {
                     let process = slot.as_ref()?;
@@ -346,8 +346,7 @@ impl Processes {
                     let ticket = Self::take_disk_ticket(&mut self.next_disk);
                     if !self.disk.busy() {
                         if let Err(error) =
-                            self.disk
-                                .begin_read(ticket, read.lba, read.sectors, mode, tick)
+                            self.disk.begin_read(ticket, read.lba, read.sectors, mode)
                         {
                             current.reply(error);
                             continue;
@@ -737,8 +736,8 @@ impl Processes {
         }
     }
 
-    fn service_disk(&mut self, memory: &mut Memory, now: u64) {
-        if let Some((ticket, result)) = self.disk.poll_read(now) {
+    fn service_disk(&mut self, memory: &mut Memory) {
+        if let Some((ticket, result)) = self.disk.poll_read() {
             self.finish_disk_read(memory, ticket, result);
         }
 
@@ -781,7 +780,7 @@ impl Processes {
                 }
                 _ => unreachable!(),
             };
-            match self.disk.begin_read(ticket, lba, sectors, mode, now) {
+            match self.disk.begin_read(ticket, lba, sectors, mode) {
                 Ok(()) => break,
                 Err(error) => self.finish_disk_read(memory, ticket, Err(error)),
             }

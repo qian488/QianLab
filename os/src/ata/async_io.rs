@@ -3,7 +3,7 @@ use core::sync::atomic::{AtomicU16, Ordering};
 
 use super::*;
 
-const REQUEST_TICKS: u64 = 12;
+const IRQ_WAIT_TICKS: u64 = 12;
 const SRST: u8 = 0x04;
 static IRQ_STATUS: AtomicU16 = AtomicU16::new(0);
 
@@ -79,7 +79,6 @@ impl Disk {
         lba: u64,
         sectors: u64,
         mode: ReadMode,
-        now: u64,
     ) -> Result<(), i64> {
         if self.busy() {
             return Err(EBUSY);
@@ -93,7 +92,7 @@ impl Disk {
             lba: lba as u32,
             sectors,
             done: 0,
-            deadline: now.saturating_add(REQUEST_TICKS),
+            deadline: 0,
             mode,
             gated: mode == ReadMode::Deferred,
             status: None,
@@ -107,6 +106,7 @@ impl Disk {
             error.log(lba);
             return Err(error.errno());
         }
+        request.deadline = interrupts::ticks().saturating_add(IRQ_WAIT_TICKS);
         if let Some(old) = self.withheld.take() {
             request.notify(old, 0);
         }
@@ -140,7 +140,7 @@ impl Disk {
         }
     }
 
-    pub(crate) fn poll_read(&mut self, now: u64) -> Option<(u64, Result<usize, i64>)> {
+    pub(crate) fn poll_read(&mut self) -> Option<(u64, Result<usize, i64>)> {
         let request = self.active.as_mut()?;
         if request.capture_irq() && request.mode == ReadMode::Suppress {
             self.withheld = Some(request.ticket);
@@ -148,7 +148,11 @@ impl Disk {
         if !request.gated {
             if let Some(status) = request.status.take() {
                 match request.advance(status, &mut self.read_data.0) {
-                    Ok(false) => return None,
+                    Ok(false) => {
+                        // Each PIO sector uses a separate ATA command and IRQ.
+                        request.deadline = interrupts::ticks().saturating_add(IRQ_WAIT_TICKS);
+                        return None;
+                    }
                     Ok(true) => {
                         let count = request.sectors * SECTOR_SIZE;
                         return Some(self.complete_read(Ok(count)));
@@ -160,7 +164,7 @@ impl Disk {
                 }
             }
         }
-        if now >= request.deadline {
+        if interrupts::ticks() >= request.deadline {
             writeln!(Serial, "ata-async: timeout ticket={}", request.ticket).ok();
             if let Err(error) = request.reset() {
                 error.log(u64::from(request.lba));
