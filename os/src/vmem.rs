@@ -2,7 +2,7 @@ use core::fmt::Write;
 
 use crate::ata::Disk;
 use crate::elf::{STACK_GUARD_SIZE, STACK_SIZE, STACK_TOP, USER_START};
-use crate::memory::{BackingId, Memory, UserRoot, PAGES_PER_BACKING, PAGE_SIZE};
+use crate::memory::{BackingId, Memory, SwapKey, UserRoot, PAGES_PER_BACKING, PAGE_SIZE};
 use crate::Serial;
 
 const RANGE_LIMIT: usize = 8;
@@ -189,14 +189,29 @@ impl Regions {
         address: u64,
         error: u64,
     ) -> Option<Result<(), i64>> {
-        if !matches!(error, 4 | 6) {
-            return None;
-        }
+        let writable = self.swap_fault_permissions(address, error)?;
+        memory.swap_in_page(disk, root, address & !(PAGE_SIZE - 1), writable)
+    }
+
+    pub(crate) fn swap_key(
+        &self,
+        memory: &Memory,
+        root: &UserRoot,
+        address: u64,
+        error: u64,
+    ) -> Option<SwapKey> {
+        self.swap_fault_permissions(address, error)?;
+        memory.swap_key(root, address & !(PAGE_SIZE - 1))
+    }
+
+    pub(crate) fn swap_in_permissions(&self, address: u64) -> Option<bool> {
         let region = self.find(address)?;
-        if region.backing.is_some() || (error == 6 && !region.writable) {
-            return None;
-        }
-        memory.swap_in_page(disk, root, address & !(PAGE_SIZE - 1), region.writable)
+        region.backing.is_none().then_some(region.writable)
+    }
+
+    fn swap_fault_permissions(&self, address: u64, error: u64) -> Option<bool> {
+        let writable = self.swap_in_permissions(address)?;
+        (error == 4 || error == 6 && writable).then_some(writable)
     }
 
     pub(crate) fn file_page(&self, address: u64) -> Option<(BackingId, usize)> {

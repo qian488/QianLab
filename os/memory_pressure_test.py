@@ -55,6 +55,10 @@ def verify(image, release, target_dir, qemu_monitor, wait_for, *, linker):
 
             return wait_for(complete, process, f"checking memory-pressure case {name}")
 
+    def data_drive(path):
+        # Keep the guest ATA flush while avoiding host fsync delays under icount.
+        return {"driver": "file", "filename": str(path), "cache": {"no-flush": True}}
+
     clean = boot_image("clean", "memory_pressure.asm",
                        ("etc", directory, b""), ("etc/cache-data", regular, FILE))
     results = {"clean": verify_trace(run("serial", clean))}
@@ -70,14 +74,16 @@ def verify(image, release, target_dir, qemu_monitor, wait_for, *, linker):
     ):
         disk = folder / f"{name}.img"
         disk.write_bytes(bytes(64 * SECTOR))
-        drive = inject(folder / f"{name}.conf", disk, event, once) if event else disk
+        drive = data_drive(disk)
+        if event:
+            drive = inject(folder / f"{name}.conf", drive, event, once)
         permanent_error = name.endswith("-permanent")
         lines = run(name, swap, drive, expect_fault=permanent_error)
         results[name] = verify_swap(lines, disk.read_bytes(), name)
     lifecycle = boot_image("swap-slot-lifecycle", "swap_slot_lifecycle.asm")
     drive = folder / "swap-slot-lifecycle.img"
     drive.write_bytes(bytes(64 * SECTOR))
-    results["slot_lifecycle"] = verify_slot_lifecycle(run("swap-slot-lifecycle", lifecycle, drive))
+    results["slot_lifecycle"] = verify_slot_lifecycle(run("swap-slot-lifecycle", lifecycle, data_drive(drive)))
     (folder / "summary.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
     print("QEMU memory pressure: clean file eviction, anonymous swap and ATA error recovery verified")
 
@@ -96,8 +102,7 @@ def inject(config, disk, event, once):
         rules.extend(('state = "2"', "", "[set-state]",
                       'event = "flush_to_disk"', 'new_state = "2"'))
     config.write_text("\n".join(rules) + "\n", encoding="ascii")
-    return {"driver": "blkdebug", "config": str(config),
-            "image": {"driver": "file", "filename": str(disk)}}
+    return {"driver": "blkdebug", "config": str(config), "image": disk}
 
 
 def victim_bytes(seed):

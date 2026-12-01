@@ -549,19 +549,19 @@ impl<'a> Execution<'a> {
                 if *argc > stack.len() {
                     return Err(VmError("stack underflow on call".into()));
                 }
-                let args = stack.split_off(stack.len() - *argc);
                 let f = &bytecode.functions[target];
-                if args.len() != f.params.len() {
+                if *argc != f.params.len() {
+                    stack.truncate(stack.len() - *argc);
                     return Err(VmError(format!(
                         "function `{}` expects {} arguments, got {}",
                         name,
                         f.params.len(),
-                        args.len()
+                        argc
                     )));
                 }
                 let mut locals = vec![Value::Null; f.locals.max(f.params.len())];
-                for (i, arg) in args.into_iter().enumerate() {
-                    locals[i] = arg;
+                for (local, arg) in locals.iter_mut().zip(stack.drain(stack.len() - *argc..)) {
+                    *local = arg;
                 }
                 frames.push(Frame {
                     function: target,
@@ -1002,6 +1002,46 @@ mod tests {
         };
         let error = vm.run(&bc).unwrap_err();
         assert_eq!(error.to_string(), "maximum call depth exceeded");
+    }
+
+    #[test]
+    fn calls_move_arguments_in_order_and_keep_the_arity_error_snapshot() {
+        let mut bytecode = Bytecode::new(vec![
+            Function {
+                name: "main".into(),
+                params: vec![],
+                locals: 0,
+                code: vec![
+                    Instruction::Const(Value::Number(99)),
+                    Instruction::Const(Value::Number(21)),
+                    Instruction::Const(Value::Number(3)),
+                    Instruction::Call("subtract".into(), 2),
+                    Instruction::Halt,
+                ],
+            },
+            Function {
+                name: "subtract".into(),
+                params: vec!["left".into(), "right".into()],
+                locals: 3,
+                code: vec![
+                    Instruction::Load(0),
+                    Instruction::Load(1),
+                    Instruction::Sub,
+                    Instruction::Return,
+                ],
+            },
+        ]);
+        let mut vm = Vm::default();
+        assert_eq!(vm.run(&bytecode).unwrap(), Value::Number(18));
+
+        bytecode.functions[1].params.pop();
+        let mut execution = Execution::start(&bytecode).unwrap();
+        for _ in 0..3 {
+            assert!(execution.step(&mut vm).unwrap().is_none());
+        }
+        let error = execution.step(&mut vm).unwrap_err();
+        assert_eq!(error.0, "function `subtract` expects 1 arguments, got 2");
+        assert_eq!(execution.snapshot().stack, &[Value::Number(99)]);
     }
 
     #[test]

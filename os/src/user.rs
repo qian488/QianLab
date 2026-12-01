@@ -11,7 +11,7 @@ use crate::ata;
 use crate::elf::{Elf, STACK_SIZE, STACK_TOP};
 use crate::exec_args::ExecArgs;
 use crate::files::{FileRead, Files, EBADF};
-use crate::memory::{Memory, UserRoot};
+use crate::memory::{Memory, SwapKey, UserRoot};
 use crate::pipe::{self, End, Operation, Request};
 use crate::vmem;
 use crate::{interrupts, Serial};
@@ -530,6 +530,28 @@ impl Task {
             .regions
             .borrow()
             .swap_in(memory, disk, self.user_root(), address, error)
+    }
+
+    pub(crate) fn swap_key(&self, memory: &Memory, address: u64, error: u64) -> Option<SwapKey> {
+        self.image
+            .space
+            .regions
+            .borrow()
+            .swap_key(memory, self.user_root(), address, error)
+    }
+
+    pub(crate) fn swap_in_permissions(&self, memory: &Memory, key: SwapKey) -> Option<bool> {
+        if self.root() != key.root
+            || !memory.swap_key_is_live(key)
+            || memory.user_page_present(self.user_root(), key.address)
+        {
+            return None;
+        }
+        self.image
+            .space
+            .regions
+            .borrow()
+            .swap_in_permissions(key.address)
     }
 
     pub(crate) fn file_page(&self, address: u64) -> Option<(crate::memory::BackingId, usize)> {

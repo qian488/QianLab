@@ -10,6 +10,7 @@ use crate::user::{FileCall, Outcome, PollRequest, Slice, Task, MAX_POLL_FDS};
 use crate::vmem::{self, FutexKey};
 use crate::{interrupts, journal, Serial};
 
+mod swap;
 mod sync;
 
 pub(crate) const CAPACITY: usize = 8;
@@ -22,6 +23,7 @@ const ECHILD: i64 = -10;
 const EAGAIN: i64 = -11;
 const ENOMEM: i64 = -12;
 const EFAULT: i64 = -14;
+const EBUSY: i64 = -16;
 const EINVAL: i64 = -22;
 const ENFILE: i64 = -23;
 const EOVERFLOW: i64 = -75;
@@ -42,6 +44,7 @@ enum State {
         address: u64,
         deferred: bool,
     },
+    WaitingSwapIn(swap::Wait),
     WaitingChild(u64),
     WaitingPipe(Request),
     WaitingPoll(PollRequest),
@@ -56,7 +59,7 @@ enum State {
         deadline: Option<u64>,
     },
     Exited(i64),
-    FilePageFailed(u64),
+    PageReadFailed(u64),
 }
 
 struct Process {
@@ -80,6 +83,7 @@ struct Processes {
     files: OpenFiles,
     disk: Disk,
     pressure_swap: bool,
+    swap_in_mode: swap::Mode,
     reclaim_policy: ReclaimPolicy,
     synchronization: sync::Synchronization,
 }
@@ -89,6 +93,13 @@ pub(crate) fn run(
     init: Task,
     archive: &'static Archive<'static>,
 ) -> Result<Outcome, &'static str> {
+    let swap_in_mode = match swap::Mode::from_archive(archive) {
+        Ok(mode) => mode,
+        Err(error) => {
+            init.release_process(memory, INIT_PID);
+            return Err(error);
+        }
+    };
     let mut processes = Processes {
         slots: [const { None }; CAPACITY],
         next_pid: INIT_PID + 1,
@@ -101,6 +112,7 @@ pub(crate) fn run(
         files: OpenFiles::default(),
         disk: Disk::default(),
         pressure_swap: false,
+        swap_in_mode,
         reclaim_policy: ReclaimPolicy::default(),
         synchronization: sync::Synchronization::default(),
     };
@@ -180,7 +192,7 @@ impl Processes {
             while let Some((index, outcome)) =
                 self.slots.iter().enumerate().find_map(|(index, slot)| {
                     let process = slot.as_ref()?;
-                    let State::FilePageFailed(address) = process.state else {
+                    let State::PageReadFailed(address) = process.state else {
                         return None;
                     };
                     let task = process.task.as_ref().expect("faulting task");
@@ -331,8 +343,7 @@ impl Processes {
                 Slice::Poll(request) => self.poll_call(memory, index, request),
                 Slice::Dup2 { old, new } => self.duplicate_descriptor(index, old, new),
                 Slice::ReadDiskAsync(read, mode) => {
-                    let ticket = self.next_disk;
-                    self.next_disk += 1;
+                    let ticket = Self::take_disk_ticket(&mut self.next_disk);
                     if !self.disk.busy() {
                         if let Err(error) =
                             self.disk
@@ -407,7 +418,16 @@ impl Processes {
             let process = self.slots[index].as_ref().expect("faulting process");
             let task = process.task.as_ref().expect("faulting task");
             let pid = process.pid;
-            match task.swap_in(memory, &mut self.disk, address, error) {
+            let swapped = if self.swap_in_mode == swap::Mode::Sync {
+                task.swap_in(memory, &mut self.disk, address, error)
+            } else {
+                if let Some(key) = task.swap_key(memory, address, error) {
+                    self.wait_swap_in(index, key);
+                    return true;
+                }
+                None
+            };
+            match swapped {
                 Some(Ok(()) | Err(-16)) => return true,
                 Some(Err(EIO)) if !retried_read => {
                     retried_read = true;
@@ -485,12 +505,16 @@ impl Processes {
     fn reclaim_one_anonymous_page(
         &mut self,
         memory: &mut Memory,
+        fault_index: usize,
         fault_root: u64,
         fault_page: u64,
     ) -> bool {
-        for process in self.slots.iter().flatten() {
+        for (index, process) in self.slots.iter().enumerate() {
+            let Some(process) = process else { continue };
             // A blocked call may still need its user buffers to complete.
-            if process.state != State::Ready {
+            if process.state != State::Ready
+                && !(index == fault_index && matches!(process.state, State::WaitingSwapIn(_)))
+            {
                 continue;
             }
             let Some(task) = &process.task else { continue };
@@ -538,7 +562,7 @@ impl Processes {
         if !self.pressure_swap || self.disk.busy() {
             return false;
         }
-        self.reclaim_one_anonymous_page(memory, task.root(), address & !(PAGE_SIZE - 1))
+        self.reclaim_one_anonymous_page(memory, index, task.root(), address & !(PAGE_SIZE - 1))
     }
 
     fn wait_file_page(
@@ -555,7 +579,7 @@ impl Processes {
             if result.is_ok() {
                 proc.file_page_retries = 0;
             } else {
-                proc.state = State::FilePageFailed(address);
+                proc.state = State::PageReadFailed(address);
             }
             return;
         }
@@ -571,11 +595,7 @@ impl Processes {
                 } if id == backing => Some(ticket),
                 _ => None,
             });
-        let ticket = existing.unwrap_or_else(|| {
-            let ticket = self.next_disk;
-            self.next_disk += 1;
-            ticket
-        });
+        let ticket = existing.unwrap_or_else(|| Self::take_disk_ticket(&mut self.next_disk));
         let proc = self.slots[index].as_mut().unwrap();
         proc.state = State::WaitingFilePage {
             ticket,
@@ -710,7 +730,7 @@ impl Processes {
                         proc.file_page_retries += 1;
                         State::Ready
                     } else {
-                        State::FilePageFailed(address)
+                        State::PageReadFailed(address)
                     };
                 }
             }
@@ -718,34 +738,8 @@ impl Processes {
     }
 
     fn service_disk(&mut self, memory: &mut Memory, now: u64) {
-        if let Some((completed, result)) = self.disk.poll_read(now) {
-            if let Some(proc) = self.slots.iter_mut().flatten().find(|proc| {
-                matches!(proc.state, State::WaitingDisk { ticket, .. } if ticket == completed)
-            }) {
-            let State::WaitingDisk { read, .. } = proc.state else {
-                unreachable!()
-            };
-            let result = result.map_or_else(
-                |error| error,
-                |count| {
-                    let root = proc.task.as_ref().expect("disk request task").user_root();
-                    let data = self.disk.read_result(count);
-                    match memory.copy_to_task(root, read.address, data, proc.pid) {
-                        Ok(()) => count as i64,
-                        Err(()) => EFAULT,
-                    }
-                },
-            );
-            writeln!(
-                Serial,
-                "ata-async: wake ticket={completed} pid={} result={result}",
-                proc.pid
-            )
-            .ok();
-            proc.reply(result);
-            } else {
-                self.finish_file_page(memory, completed, result);
-            }
+        if let Some((ticket, result)) = self.disk.poll_read(now) {
+            self.finish_disk_read(memory, ticket, result);
         }
 
         while !self.disk.busy() {
@@ -756,6 +750,7 @@ impl Processes {
                     .filter_map(|proc| match proc.state {
                         State::WaitingDisk { ticket, .. }
                         | State::WaitingFilePage { ticket, .. } => Some((ticket, proc.state)),
+                        State::WaitingSwapIn(wait) => Some((wait.ticket, proc.state)),
                         _ => None,
                     })
                     .min_by_key(|(ticket, _)| *ticket)
@@ -773,18 +768,76 @@ impl Processes {
                         ReadMode::Pio
                     },
                 ),
+                State::WaitingSwapIn(wait) => {
+                    if self.swap_in_waiter(memory, wait).is_none() {
+                        self.finish_swap_in(memory, wait, Err(EIO));
+                        continue;
+                    }
+                    (
+                        wait.key.lba(),
+                        swap::SECTORS,
+                        self.swap_in_mode.read_mode(wait.retried),
+                    )
+                }
                 _ => unreachable!(),
             };
             match self.disk.begin_read(ticket, lba, sectors, mode, now) {
                 Ok(()) => break,
-                Err(error) => {
-                    if let Some(waiter) = self.slots.iter_mut().flatten().find(|p| matches!(p.state, State::WaitingDisk { ticket: pending, .. } if pending == ticket)) {
-                        waiter.reply(error);
-                    } else {
-                        self.finish_file_page(memory, ticket, Err(error));
-                    }
-                }
+                Err(error) => self.finish_disk_read(memory, ticket, Err(error)),
             }
+        }
+    }
+
+    fn finish_disk_read(&mut self, memory: &mut Memory, ticket: u64, result: Result<usize, i64>) {
+        let waiter = self
+            .slots
+            .iter_mut()
+            .flatten()
+            .find_map(|proc| match proc.state {
+                State::WaitingDisk {
+                    ticket: pending,
+                    read,
+                    ..
+                } if pending == ticket => Some((proc, read)),
+                _ => None,
+            });
+        let Some((proc, read)) = waiter else {
+            self.finish_page_read(memory, ticket, result);
+            return;
+        };
+        let result = result.map_or_else(
+            |error| error,
+            |count| {
+                let root = proc.task.as_ref().expect("disk request task").user_root();
+                let data = self.disk.read_result(count);
+                match memory.copy_to_task(root, read.address, data, proc.pid) {
+                    Ok(()) => count as i64,
+                    Err(()) => EFAULT,
+                }
+            },
+        );
+        writeln!(
+            Serial,
+            "ata-async: wake ticket={ticket} pid={} result={result}",
+            proc.pid
+        )
+        .ok();
+        proc.reply(result);
+    }
+
+    fn finish_page_read(&mut self, memory: &mut Memory, ticket: u64, result: Result<usize, i64>) {
+        let swap = self
+            .slots
+            .iter()
+            .flatten()
+            .find_map(|process| match process.state {
+                State::WaitingSwapIn(wait) if wait.ticket == ticket => Some(wait),
+                _ => None,
+            });
+        if let Some(wait) = swap {
+            self.finish_swap_in(memory, wait, result);
+        } else {
+            self.finish_file_page(memory, ticket, result);
         }
     }
 
@@ -823,6 +876,11 @@ impl Processes {
                 FileCall::ReadCachedDisk(request) => {
                     self.disk
                         .read_cached(memory, task.user_root(), process.pid, request)
+                }
+                FileCall::WriteDisk(request)
+                    if request.sectors == 1 && memory.swap_lba_occupied(request.lba) =>
+                {
+                    EBUSY
                 }
                 FileCall::WriteDisk(request) => self.disk.write(memory, task.user_root(), request),
                 FileCall::FlushDisk => self.disk.flush(),

@@ -154,7 +154,7 @@ impl Disk {
                         return Some(self.complete_read(Ok(count)));
                     }
                     Err(error) => {
-                        error.log(u64::from(request.lba));
+                        error.log(u64::from(request.lba) + request.done as u64);
                         return Some(self.complete_read(Err(error.errno())));
                     }
                 }

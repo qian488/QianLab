@@ -248,4 +248,15 @@ python os/build.py pressure-scheduling-test
 | `io-scheduling` | `sync.log`、`irq.log`、`irq-timeout.log`、`irq-retry.log`、`irq-permanent-error.log` | 4 MiB 下比较同步 PIO 和受控 IRQ 文件缺页等待期间计算任务的运行 tick，并验证读失败与退出 |
 | `pressure-scheduling` | `serial.log` | 3 MiB 下同一次启动完成 IRQ 等待、回收归档页、安装磁盘文件页、匿名页换出换入与槽位回收 |
 
-综合实验以零张空闲页进入磁盘缺页，使用测试门槛延后驱动处理已经到达的 IRQ。匿名换页使用同步 ATA PIO。 [内存压力实验计划](../docs/19-memory-pressure-plan.md) · [实测记录](../docs/IMPLEMENTATION_STATUS.md#内存压力研究阶段) · [综合实验读法](../docs/20-low-level-learning-path.md#7-跟踪一次完整的内存压力实验)
+综合实验以零张空闲页进入磁盘缺页，使用测试门槛延后驱动处理已经到达的 IRQ。该夹具的匿名换页使用同步 ATA PIO。 [内存压力实验计划](../docs/19-memory-pressure-plan.md) · [实测记录](../docs/IMPLEMENTATION_STATUS.md#内存压力研究阶段) · [综合实验读法](../docs/20-low-level-learning-path.md#7-跟踪一次完整的内存压力实验)
+
+## 异步匿名页换入
+
+在 initramfs 中写入 `/etc/swap-in-mode` 可选择同步读取、IRQ PIO 或受控 IRQ PIO，分别用于基线、实际异步读取和顺序验证。 [启动配置与实验步骤](../docs/21-async-swap-in.md)
+
+```sh
+python os/build.py swap-in-scheduling-test
+python os/build.py swap-in-scheduling-test --release
+```
+
+串口日志位于 `os/target/swap-in-scheduling/{debug,release}/`。 [日志阅读步骤](../docs/21-async-swap-in.md#动手验证)

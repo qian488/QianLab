@@ -43,6 +43,7 @@ import scheduler_test
 import shmem_test
 import smp_test
 import storage_test
+import swap_in_scheduling_test
 import sync_test
 import timed_futex_test
 import vmem_test
@@ -636,6 +637,7 @@ def main():
         "page-reclaim-policy-test": page_reclaim_policy_test,
         "io-scheduling-test": io_scheduling_test,
         "pressure-scheduling-test": pressure_scheduling_test,
+        "swap-in-scheduling-test": swap_in_scheduling_test,
         "runtime-disk-test": runtime_disk_test,
         "sync-test": sync_test,
         "storage-test": storage_test,
@@ -645,7 +647,7 @@ def main():
                            "storage-test", "async-disk-test", "execution-test", "paging-test",
                            "sync-test", "file-cache-budget-test", "memory-pressure-test",
                            "mixed-pressure-test", "page-reclaim-policy-test", "io-scheduling-test",
-                           "pressure-scheduling-test"}
+                           "pressure-scheduling-test", "swap-in-scheduling-test"}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["check", "build", "run", "smoke", "replay", "memory-test",
                                            "native-test", "scheduler-test", "advanced-test", "keyboard-test", "elf-test", "smp-test",
@@ -742,7 +744,7 @@ def main():
                 options["qmp_command"] = qmp_command
             monitor = qemu_monitor
             if args.action in {"memory-pressure-test", "mixed-pressure-test", "page-reclaim-policy-test",
-                               "io-scheduling-test", "pressure-scheduling-test"}:
+                               "io-scheduling-test", "pressure-scheduling-test", "swap-in-scheduling-test"}:
                 monitor = partial(qemu_monitor, record_profile="release" if args.release else "debug")
             archive_tests[args.action].verify(image_for_archive, args.release, TARGET_DIR,
                                              monitor, wait_for, **options)

@@ -101,7 +101,11 @@ python os/build.py pressure-scheduling-test --release
 6. `swap: out address=0x40013000 slot=1` 在回读 X 的缺页后出现。此时内核换出 Y，再用 `swap: in address=0x40012000 slot=0 writable=true` 恢复 X。
 7. `user: write_byte=0x53` 表示来宾已逐字节验证数据。`swap: discard slot=1` 表示解除 Y 的映射时释放其槽。最后用 `fs: complete status=0 output=4 pages=224` 核对实验退出和物理页计数。
 
-Release 的串口和摘要在对应 `release/` 目录。设备门槛只延后驱动处理已到达的 IRQ，匿名页换出和读回使用同步 ATA PIO。 [综合实验判据](19-memory-pressure-plan.md#同次启动综合验证)
+Release 的串口和摘要在对应 `release/` 目录。设备门槛只延后驱动处理已到达的 IRQ，这个夹具的匿名页换出和读回使用同步 ATA PIO。 [综合实验判据](19-memory-pressure-plan.md#同次启动综合验证)
+
+## 8. 匿名换入等待时谁能继续运行
+
+用相同的匿名页和计算任务分别跑同步与 IRQ 路径。依次追踪 `CR3` 切换、现有页表项修改后的 `invlpg`，以及整页数据读回后发布映射的顺序。 [异步匿名页换入练习](21-async-swap-in.md#动手验证)
 
 ## 记录一次可复现的结论
 

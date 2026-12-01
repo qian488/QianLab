@@ -55,13 +55,29 @@ struct Frame(u64);
 
 const SWAP_SLOTS: usize = 4;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 struct Swapped {
     root: u64,
     address: u64,
+    generation: u64,
 }
 
 const SWAP_LBA: u64 = 32;
+const SWAP_SECTORS: u64 = PAGE_SIZE / 512;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct SwapKey {
+    pub(crate) root: u64,
+    pub(crate) address: u64,
+    pub(crate) slot: usize,
+    generation: u64,
+}
+
+impl SwapKey {
+    pub(crate) fn lba(self) -> u64 {
+        SWAP_LBA + self.slot as u64 * SWAP_SECTORS
+    }
+}
 
 struct Frames {
     regions: Regions,
@@ -115,6 +131,7 @@ pub struct Memory {
     direct_active: bool,
     nx_enabled: bool,
     swap: [Option<Swapped>; SWAP_SLOTS],
+    swap_generation: u64,
 }
 
 pub struct UserRoot {
@@ -144,6 +161,7 @@ pub fn init() -> Result<Memory, &'static str> {
         direct_active: false,
         nx_enabled: nx,
         swap: [None; SWAP_SLOTS],
+        swap_generation: 0,
     };
     memory.root = memory.allocate_table()?.0;
     memory.map(memory.root, 0, 0, WRITABLE | HUGE)?;
@@ -294,6 +312,17 @@ impl Memory {
         writable: bool,
         executable: bool,
     ) -> Result<*mut u8, &'static str> {
+        self.map_initialized_user_page(root, address, writable, executable, None)
+    }
+
+    fn map_initialized_user_page(
+        &mut self,
+        root: &UserRoot,
+        address: u64,
+        writable: bool,
+        executable: bool,
+        data: Option<&[u8; PAGE_SIZE as usize]>,
+    ) -> Result<*mut u8, &'static str> {
         if !(ALIAS_A..USER_END).contains(&address) || !address.is_multiple_of(PAGE_SIZE) {
             return Err("user page address outside the private mapping range");
         }
@@ -309,7 +338,13 @@ impl Memory {
         }
         let frame = self.frames.allocate()?;
         let pointer = direct_pointer(frame.0);
-        unsafe { pointer.write_bytes(0, PAGE_SIZE as usize) };
+        unsafe {
+            if let Some(data) = data {
+                pointer.cast::<[u8; PAGE_SIZE as usize]>().write(*data);
+            } else {
+                pointer.write_bytes(0, PAGE_SIZE as usize);
+            }
+        }
         if let Err(error) = self.map(root.physical_address(), address, frame.0, flags) {
             self.frames.release(frame);
             return Err(error);
@@ -651,6 +686,34 @@ impl Memory {
         })
     }
 
+    pub(crate) fn swap_key(&self, root: &UserRoot, address: u64) -> Option<SwapKey> {
+        let slot = self.swap_slot(root, address)?;
+        let entry = self.swap[slot]?;
+        Some(SwapKey {
+            root: entry.root,
+            address,
+            slot,
+            generation: entry.generation,
+        })
+    }
+
+    pub(crate) fn swap_key_is_live(&self, key: SwapKey) -> bool {
+        self.swap.get(key.slot).copied().flatten()
+            == Some(Swapped {
+                root: key.root,
+                address: key.address,
+                generation: key.generation,
+            })
+    }
+
+    pub(crate) fn swap_lba_occupied(&self, lba: u64) -> bool {
+        let Some(offset) = lba.checked_sub(SWAP_LBA) else {
+            return false;
+        };
+        let slot = offset / SWAP_SECTORS;
+        slot < SWAP_SLOTS as u64 && self.swap[slot as usize].is_some()
+    }
+
     pub(crate) fn swap_out_page(
         &mut self,
         disk: &mut Disk,
@@ -665,9 +728,12 @@ impl Memory {
             return Err(-16);
         }
         let slot = self.swap.iter().position(Option::is_none).ok_or(-28)?;
+        let generation = self.swap_generation.checked_add(1).ok_or(-75)?;
         let data = unsafe { &*direct_pointer(frame).cast::<[[u8; 512]; 8]>() };
         for (sector, bytes) in data.iter().enumerate() {
-            if let Err(error) = disk.write_block(SWAP_LBA + (slot * 8 + sector) as u64, bytes) {
+            if let Err(error) =
+                disk.write_block(SWAP_LBA + slot as u64 * SWAP_SECTORS + sector as u64, bytes)
+            {
                 writeln!(
                     Serial,
                     "swap: write-failed address={address:#x} result={error}"
@@ -681,9 +747,11 @@ impl Memory {
             return Err(flush);
         }
         let before = self.available_pages();
+        self.swap_generation = generation;
         self.swap[slot] = Some(Swapped {
             root: root.physical_address(),
             address,
+            generation,
         });
         assert!(self.unmap_user_page(root, address));
         writeln!(
@@ -732,6 +800,27 @@ impl Memory {
         )
         .ok();
         Some(Ok(()))
+    }
+
+    pub(crate) fn install_swap_page(
+        &mut self,
+        root: &UserRoot,
+        key: SwapKey,
+        writable: bool,
+        data: &[u8; PAGE_SIZE as usize],
+    ) -> Result<(), &'static str> {
+        if key.root != root.physical_address() || !self.swap_key_is_live(key) {
+            return Err("swap slot no longer owns the page");
+        }
+        self.map_initialized_user_page(root, key.address, writable, false, Some(data))?;
+        self.swap[key.slot] = None;
+        writeln!(
+            Serial,
+            "swap: in address={:#x} slot={} writable={writable}",
+            key.address, key.slot
+        )
+        .ok();
+        Ok(())
     }
 
     pub(crate) fn has_swapped_pages(&self, root: &UserRoot) -> bool {
