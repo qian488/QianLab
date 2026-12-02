@@ -11,6 +11,12 @@ const PIC_MASTER_COMMAND: u16 = 0x20;
 const PIC_SLAVE_COMMAND: u16 = 0xa0;
 const KEY_QUEUE_SIZE: usize = 16;
 static TICKS: AtomicU64 = AtomicU64::new(0);
+#[cfg(smp_scheduler_lab)]
+pub(crate) const LOCAL_TIMER_VECTOR: u8 = 0xf2;
+#[cfg(smp_scheduler_lab)]
+const SHOOTDOWN_VECTOR: u8 = 0xf3;
+#[cfg(smp_scheduler_lab)]
+static LOCAL_TIMER: AtomicBool = AtomicBool::new(false);
 static KEY_QUEUE: [AtomicU8; KEY_QUEUE_SIZE] = [const { AtomicU8::new(0) }; KEY_QUEUE_SIZE];
 static KEY_HEAD: AtomicUsize = AtomicUsize::new(0);
 static KEY_TAIL: AtomicUsize = AtomicUsize::new(0);
@@ -128,6 +134,11 @@ pub fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed)
 }
 
+#[cfg(smp_scheduler_lab)]
+pub(crate) fn use_local_timer() {
+    LOCAL_TIMER.store(true, Ordering::Release);
+}
+
 pub fn buttons() -> u8 {
     let keys = KEYS_HELD.load(Ordering::Relaxed);
     // Arrows and their WASD aliases have separate held-key slots.
@@ -218,6 +229,16 @@ extern "C" fn qian_interrupt_dispatch(
     frame: *const user::Context,
 ) -> bool {
     match vector {
+        #[cfg(smp_scheduler_lab)]
+        vector if vector == u64::from(LOCAL_TIMER_VECTOR) => {
+            crate::smp::lapic_eoi();
+            return cs & 3 == 3 && unsafe { user::on_user_tick(ticks(), frame) };
+        }
+        #[cfg(smp_scheduler_lab)]
+        vector if vector == u64::from(SHOOTDOWN_VECTOR) => {
+            crate::smp::on_shootdown_ipi();
+            return false;
+        }
         #[cfg(smp_lab)]
         0xf1 => {
             crate::smp::on_ipi();
@@ -227,6 +248,10 @@ extern "C" fn qian_interrupt_dispatch(
         32 => {
             let tick = TICKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
             outb(PIC_MASTER_COMMAND, 0x20);
+            #[cfg(smp_scheduler_lab)]
+            if LOCAL_TIMER.load(Ordering::Acquire) {
+                return false;
+            }
             // Only a user interrupt has a resumable task frame.
             return cs & 3 == 3 && unsafe { user::on_user_tick(tick, frame) };
         }
@@ -260,6 +285,12 @@ extern "C" fn qian_interrupt_dispatch(
                 }
             }
             let cr2 = (vector == 14).then_some(address);
+            #[cfg(smp_scheduler_lab)]
+            if cs & 3 == 3
+                && unsafe { user::record_remote_fault(vector, error, instruction, cr2, frame) }
+            {
+                return true;
+            }
             if let Some(address) = cr2 {
                 writeln!(
                     Serial,

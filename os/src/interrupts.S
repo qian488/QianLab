@@ -22,6 +22,12 @@ qian_user_interrupt:
     push 0x80
 .global qian_user_interrupt_common
 qian_user_interrupt_common:
+    # The vector and error code precede RIP and CS on the stack.
+    test byte ptr [rsp + 24], 3
+    jz qian_user_interrupt_with_kernel_gs
+    swapgs
+.global qian_user_interrupt_with_kernel_gs
+qian_user_interrupt_with_kernel_gs:
     cld
     push rax
     push rbx
@@ -92,6 +98,10 @@ qian_restore_context:
     pop rbx
     pop rax
     add rsp, 16
+    test byte ptr [rsp + 8], 3
+    jz .Liret
+    swapgs
+.Liret:
     iretq
 
 .section .rodata

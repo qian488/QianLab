@@ -41,6 +41,7 @@ import process_test
 import runtime_disk_test
 import scheduler_test
 import shmem_test
+import smp_scheduler_test
 import smp_test
 import storage_test
 import swap_in_scheduling_test
@@ -104,7 +105,7 @@ def check(require_qemu):
 
 def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, native_programs=None,
           scheduler_lab=False, keyboard_case=None, elf_programs=None, elf_failure_test=False,
-          initramfs=None, advanced_lab=False, smp_lab=False):
+          initramfs=None, advanced_lab=False, smp_lab=False, smp_scheduler_lab=False):
     profile = "release" if release else "debug"
     image = CONSOLE_IMAGE if cartridge else IMAGE
     if replay:
@@ -125,7 +126,11 @@ def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, nativ
         if not 0 < initramfs.stat().st_size <= 512 * 1024:
             raise RuntimeError("Initramfs archive must contain 1 to 524288 bytes")
         image = INITRAMFS_IMAGE
-    if smp_lab:
+    if smp_scheduler_lab:
+        if initramfs is None:
+            raise RuntimeError("SMP scheduling requires an initramfs with user tasks")
+        image = TARGET_DIR / "smp-scheduler.img"
+    elif smp_lab:
         image = TARGET_DIR / "smp.img"
     environment = os.environ.copy()
     environment.pop("QIAN_OS_CARTRIDGE", None)
@@ -139,6 +144,9 @@ def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, nativ
     environment.pop("QIAN_OS_ELF_FAILURE_TEST", None)
     environment.pop("QIAN_OS_INITRAMFS", None)
     environment.pop("QIAN_OS_SMP", None)
+    environment.pop("QIAN_OS_SMP_SCHEDULER", None)
+    if smp_scheduler_lab:
+        environment["QIAN_OS_SMP_SCHEDULER"] = "1"
     if smp_lab:
         environment["QIAN_OS_SMP"] = "1"
     if cartridge:
@@ -642,6 +650,7 @@ def main():
         "sync-test": sync_test,
         "storage-test": storage_test,
         "async-disk-test": async_disk_test,
+        "smp-scheduler-test": smp_scheduler_test,
     }
     tests_without_input = {"fs-test", "vmem-test", "file-mapping-test", "runtime-disk-test",
                            "storage-test", "async-disk-test", "execution-test", "paging-test",
@@ -667,6 +676,8 @@ def main():
                         help="boot a statically linked QianOS ELF64 user program with run")
     parser.add_argument("--initramfs", type=Path, metavar="FILE.cpio",
                         help="boot /bin/init from an uncompressed cpio newc archive with run")
+    parser.add_argument("--smp", type=int, choices=(1, 2),
+                        help="run an initramfs using the SMP scheduler with one or two vCPUs")
     args = parser.parse_args()
     if args.action == "replay" and args.buttons is None:
         parser.error("replay requires --buttons MASK,MASK,...")
@@ -682,6 +693,8 @@ def main():
         parser.error("--elf requires run and cannot be used with --cartridge")
     if args.initramfs is not None and (args.action != "run" or args.cartridge is not None or args.elf is not None):
         parser.error("--initramfs requires run and cannot be combined with --elf or --cartridge")
+    if args.smp is not None and (args.action != "run" or args.initramfs is None):
+        parser.error("--smp requires run --initramfs")
     if args.linux and (sys.platform != "linux" or platform.machine() != "x86_64"):
         parser.error("--linux requires a Linux x86-64 host")
     try:
@@ -734,7 +747,8 @@ def main():
             return 0
         if args.action in archive_tests:
             def image_for_archive(archive):
-                return build(args.release, objcopy, initramfs=archive)
+                return build(args.release, objcopy, initramfs=archive,
+                             smp_scheduler_lab=args.action == "smp-scheduler-test")
 
             linker = objcopy.with_name("rust-lld.exe" if os.name == "nt" else "rust-lld")
             if not linker.is_file():
@@ -744,7 +758,8 @@ def main():
                 options["qmp_command"] = qmp_command
             monitor = qemu_monitor
             if args.action in {"memory-pressure-test", "mixed-pressure-test", "page-reclaim-policy-test",
-                               "io-scheduling-test", "pressure-scheduling-test", "swap-in-scheduling-test"}:
+                               "io-scheduling-test", "pressure-scheduling-test", "swap-in-scheduling-test",
+                               "smp-scheduler-test"}:
                 monitor = partial(qemu_monitor, record_profile="release" if args.release else "debug")
             archive_tests[args.action].verify(image_for_archive, args.release, TARGET_DIR,
                                              monitor, wait_for, **options)
@@ -765,9 +780,10 @@ def main():
                 raise RuntimeError("Cartridge must be a .qian source file or .qbc bytecode file")
         image = build(args.release, objcopy, args.cartridge, args.buttons,
                       memory_lab=args.action == "memory-test", scheduler_lab=args.action == "scheduler-test",
-                      initramfs=args.initramfs)
+                      initramfs=args.initramfs, smp_scheduler_lab=args.smp is not None)
         if args.action == "run":
-            return subprocess.call(qemu_args(image) + ["-serial", "stdio", "-monitor", "none"])
+            return subprocess.call(qemu_args(image, cpus=args.smp or 1)
+                                   + ["-serial", "stdio", "-monitor", "none"])
         if args.action == "replay":
             replay_console(image, args.buttons)
         if args.action == "smoke":

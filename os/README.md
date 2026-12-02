@@ -260,3 +260,17 @@ python os/build.py swap-in-scheduling-test --release
 ```
 
 串口日志位于 `os/target/swap-in-scheduling/{debug,release}/`。 [日志阅读步骤](../docs/21-async-swap-in.md#动手验证)
+
+## 双核用户态调度
+
+从仓库根目录运行自动夹具，或用自己的 initramfs 中的 `/bin/init` 启动双核进程模式。
+
+```sh
+python os/build.py smp-scheduler-test
+python os/build.py smp-scheduler-test --release
+python os/build.py run --initramfs archive.cpio --smp 2
+```
+
+自备归档沿用 QianOS 的静态 ELF64 与 cpio `newc` 约定。`--smp` 接受 `1` 或 `2`，省略 `/etc/smp-scheduler-mode` 时从 `/bin/init` 进入进程模式。两核运行用户任务，BSP 在当前批次的核心离开用户态后按队列顺序处理陷入。 [归档要求](#只读-initramfs) · [调度与失效协议](../docs/23-smp-user-scheduling-plan.md)
+
+自动夹具在 `os/target/smp-scheduler/{debug,release}/` 生成 `summary.json`、各组串口、同名 `.run.json` 和每种实验模式的 `<mode>.img`。`.run.json` 保存指向该镜像的 QEMU 启动命令、构建配置和镜像 SHA-256，有数据盘时同时保存其启动前的 SHA-256。`pinned-2cpu.log` 记录会合与抢占，`migrate-2cpu.log` 记录停止与跨核派发。`shootdown-timeout-2cpu.log` 记录停止超时、TLB 确认超时、匹配确认和同根任务恢复。`process-2cpu.log` 的 `vector=0x81` 记录两核的 `SYSCALL` 陷入。 [读日志步骤](../docs/20-low-level-learning-path.md#9-双核任务何时交出页表和物理帧) · [实现状态](../docs/IMPLEMENTATION_STATUS.md#双核用户态调度)

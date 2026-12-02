@@ -107,6 +107,20 @@ Release 的串口和摘要在对应 `release/` 目录。设备门槛只延后驱
 
 用相同的匿名页和计算任务分别跑同步与 IRQ 路径。依次追踪 `CR3` 切换、现有页表项修改后的 `invlpg`，以及整页数据读回后发布映射的顺序。 [异步匿名页换入练习](21-async-swap-in.md#动手验证)
 
+## 9. 双核任务何时交出页表和物理帧
+
+```sh
+python os/build.py smp-scheduler-test
+```
+
+先预测 BSP 何时可以再次派发 AP、何时可以回收已撤销映射的帧，再到 `os/target/smp-scheduler/debug/` 对照三个日志。
+
+1. 在 `migrate-2cpu.log` 按任务名和序号配对 `smp-sched: dispatch` 与 `smp-sched: stop`，跟踪 `left` 如何从 CPU 0 到 CPU 1 再回到 CPU 0。用 `summary.json` 核对调度序列和校验和。
+2. 在 `shootdown-timeout-2cpu.log` 依次找 `stop timeout`、`shootdown revoke`、`shootdown timeout`、`shootdown ack` 和 `shootdown reclaimed`。对比两次超时探测中的 `allocated` 与原 `frame`。再定位 AP 的 `0x4` 缺页，核对同根任务的 `L`（`0x4c`）和 `S`（`0x53`）分别出现在缺页前后。
+3. 在 `process-2cpu.log` 搜索 `vector=0x81`，核对 `cpu=0` 和 `cpu=1` 上的 `SYSCALL` 陷入。用同名 `.run.json` 确认这次运行的 vCPU 数量和镜像 SHA-256。
+
+命令加 `--release` 可在 `release/` 目录得到同样的对照。 [双核研究计划](23-smp-user-scheduling-plan.md)
+
 ## 记录一次可复现的结论
 
 选一节实验，留下基线与改动后各一条命令、一段能够定位结果的日志，以及一句说明变化原因的话。例如，一页预算在访问 B 前丢弃 A，因此下一次读 A 会再装入一页。两份日志中的 `mode=new` 数量支持这个结论。若借助 AI 解读，先让它指出预测需要的具体字段，再用本地输出核对。 [实验记录模板](templates/experiment-log.md)

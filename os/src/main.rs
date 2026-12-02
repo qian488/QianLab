@@ -96,6 +96,11 @@ extern "C" fn kernel_main() -> ! {
     if cfg!(smp_lab) {
         #[cfg(smp_lab)]
         {
+            #[cfg(smp_scheduler_lab)]
+            if cfg!(smp_scheduler_lab) {
+                lab_result(smp::run_scheduler_lab(&mut memory, INITRAMFS));
+                halt();
+            }
             lab_result(smp::run(&mut memory));
             halt();
         }

@@ -6,6 +6,10 @@ use crate::files::{Descriptor, OpenFiles, EBADF, EMFILE, MAX_OPEN};
 use crate::initramfs::Archive;
 use crate::memory::{BackingId, Memory, ReclaimPolicy, UserRoot, OUT_OF_FRAMES, PAGE_SIZE};
 use crate::pipe::{Call, End, Pipes, Request, POLLERR, POLLHUP, POLLIN, POLLNVAL};
+#[cfg(smp_scheduler_lab)]
+use crate::smp::Scheduler;
+#[cfg(smp_scheduler_lab)]
+use crate::user::RemoteSlice;
 use crate::user::{FileCall, Outcome, PollRequest, Slice, Task, MAX_POLL_FDS};
 use crate::vmem::{self, FutexKey};
 use crate::{interrupts, journal, Serial};
@@ -32,6 +36,8 @@ const ETIMEDOUT: i64 = -110;
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum State {
     Ready,
+    #[cfg(smp_scheduler_lab)]
+    BatchStopped,
     WaitingKey(u64),
     WaitingDisk {
         ticket: u64,
@@ -86,12 +92,39 @@ struct Processes {
     swap_in_mode: swap::Mode,
     reclaim_policy: ReclaimPolicy,
     synchronization: sync::Synchronization,
+    #[cfg(smp_scheduler_lab)]
+    batch_sequence: u64,
 }
 
 pub(crate) fn run(
     memory: &mut Memory,
     init: Task,
     archive: &'static Archive<'static>,
+) -> Result<Outcome, &'static str> {
+    run_with_scheduler(
+        memory,
+        init,
+        archive,
+        #[cfg(smp_scheduler_lab)]
+        None,
+    )
+}
+
+#[cfg(smp_scheduler_lab)]
+pub(crate) fn run_smp(
+    memory: &mut Memory,
+    init: Task,
+    archive: &'static Archive<'static>,
+    scheduler: &mut Scheduler,
+) -> Result<Outcome, &'static str> {
+    run_with_scheduler(memory, init, archive, Some(scheduler))
+}
+
+fn run_with_scheduler(
+    memory: &mut Memory,
+    init: Task,
+    archive: &'static Archive<'static>,
+    #[cfg(smp_scheduler_lab)] scheduler: Option<&mut Scheduler>,
 ) -> Result<Outcome, &'static str> {
     let swap_in_mode = match swap::Mode::from_archive(archive) {
         Ok(mode) => mode,
@@ -115,9 +148,15 @@ pub(crate) fn run(
         swap_in_mode,
         reclaim_policy: ReclaimPolicy::default(),
         synchronization: sync::Synchronization::default(),
+        #[cfg(smp_scheduler_lab)]
+        batch_sequence: 0,
     };
     processes.slots[0] = Some(Process::new(INIT_PID, 0, init));
-    let result = processes.schedule(memory);
+    let result = processes.schedule(
+        memory,
+        #[cfg(smp_scheduler_lab)]
+        scheduler,
+    );
     processes.disk.abort_read();
     for process in processes.slots.into_iter().flatten() {
         if let Some(task) = process.task {
@@ -185,7 +224,11 @@ impl Process {
 }
 
 impl Processes {
-    fn schedule(&mut self, memory: &mut Memory) -> Result<Outcome, &'static str> {
+    fn schedule(
+        &mut self,
+        memory: &mut Memory,
+        #[cfg(smp_scheduler_lab)] mut scheduler: Option<&mut Scheduler>,
+    ) -> Result<Outcome, &'static str> {
         loop {
             let tick = interrupts::ticks();
             self.service_disk(memory);
@@ -223,157 +266,163 @@ impl Processes {
                 interrupts::idle_until_io(older_reader, timer_sample, self.disk.busy());
                 continue;
             };
-            let event = self.run_task(memory, index, older_reader)?;
-            if matches!(&event, Slice::Stopped(_)) {
-                let Slice::Stopped(outcome) = event else {
-                    unreachable!("stopped event changed while dispatching");
-                };
-                if let Some(outcome) = self.handle_stopped(memory, index, outcome) {
+            #[cfg(smp_scheduler_lab)]
+            if let Some(scheduler) = scheduler.as_deref_mut() {
+                if let Some(outcome) = self.run_batch(memory, index, scheduler)? {
                     return Ok(outcome);
                 }
                 continue;
             }
-            let current = self.slots[index].as_mut().expect("ready process");
-            let task = current.task.as_mut().expect("ready task");
-            match event {
-                Slice::Preempted { .. } => {}
-                Slice::Blocked { .. } => {
-                    current.state = State::WaitingKey(self.next_reader);
-                    self.next_reader += 1;
-                    writeln!(Serial, "process: block pid={} on=keyboard", current.pid).ok();
+            let event = self.run_task(memory, index, older_reader)?;
+            if let Some(outcome) = self.handle_slice(memory, index, event) {
+                return Ok(outcome);
+            }
+        }
+    }
+
+    fn handle_slice(&mut self, memory: &mut Memory, index: usize, event: Slice) -> Option<Outcome> {
+        if let Slice::Stopped(outcome) = event {
+            return self.handle_stopped(memory, index, outcome);
+        }
+        let current = self.slots[index].as_mut().expect("ready process");
+        let task = current.task.as_mut().expect("ready task");
+        match event {
+            Slice::Preempted { .. } => {}
+            Slice::Blocked { .. } => {
+                current.state = State::WaitingKey(self.next_reader);
+                self.next_reader += 1;
+                writeln!(Serial, "process: block pid={} on=keyboard", current.pid).ok();
+            }
+            Slice::Spawn(path, inherited) => {
+                let parent = current.pid;
+                let result = match self.spawn(memory, parent, path.as_str(), inherited) {
+                    Ok(pid) => pid as i64,
+                    Err(errno) => errno,
+                };
+                self.slots[index]
+                    .as_mut()
+                    .expect("parent process")
+                    .reply(result);
+            }
+            Slice::Exec(path, args) => self.exec(memory, index, path.as_str(), &args),
+            Slice::Fork => {
+                let result = self.fork(memory, index).unwrap_or_else(|error| error);
+                self.slots[index]
+                    .as_mut()
+                    .expect("fork parent")
+                    .reply(result);
+            }
+            Slice::Thread { entry, stack, tls } => {
+                let result = self
+                    .spawn_thread(memory, index, entry, stack, tls)
+                    .unwrap_or_else(|error| error);
+                self.slots[index]
+                    .as_mut()
+                    .expect("thread creator")
+                    .reply(result);
+            }
+            Slice::SetTls(base) => {
+                let result = task.set_tls(memory, base);
+                current.reply(result);
+            }
+            Slice::SwapOut(address) => {
+                let result = task.swap_out(memory, &mut self.disk, address);
+                current.reply(result);
+            }
+            Slice::EnablePressureSwap => {
+                if current.pid == INIT_PID {
+                    self.pressure_swap = true;
+                    current.reply(0);
+                } else {
+                    current.reply(-1);
                 }
-                Slice::Spawn(path, inherited) => {
-                    let parent = current.pid;
-                    let result = match self.spawn(memory, parent, path.as_str(), inherited) {
-                        Ok(pid) => pid as i64,
-                        Err(errno) => errno,
-                    };
-                    self.slots[index]
-                        .as_mut()
-                        .expect("parent process")
-                        .reply(result);
-                }
-                Slice::Exec(path, args) => self.exec(memory, index, path.as_str(), &args),
-                Slice::Fork => {
-                    let result = self.fork(memory, index).unwrap_or_else(|error| error);
-                    self.slots[index]
-                        .as_mut()
-                        .expect("fork parent")
-                        .reply(result);
-                }
-                Slice::Thread { entry, stack, tls } => {
-                    let result = self
-                        .spawn_thread(memory, index, entry, stack, tls)
-                        .unwrap_or_else(|error| error);
-                    self.slots[index]
-                        .as_mut()
-                        .expect("thread creator")
-                        .reply(result);
-                }
-                Slice::SetTls(base) => {
-                    let result = task.set_tls(memory, base);
-                    current.reply(result);
-                }
-                Slice::SwapOut(address) => {
-                    let result = task.swap_out(memory, &mut self.disk, address);
-                    current.reply(result);
-                }
-                Slice::EnablePressureSwap => {
-                    if current.pid == INIT_PID {
-                        self.pressure_swap = true;
+            }
+            Slice::SetReclaimPolicy(policy) => {
+                let result = match (current.pid, policy) {
+                    (INIT_PID, 0) => Ok(ReclaimPolicy::Fixed),
+                    (INIT_PID, 1) => Ok(ReclaimPolicy::Fifo),
+                    (INIT_PID, 2) => Ok(ReclaimPolicy::Clock),
+                    (INIT_PID, _) => Err(EINVAL),
+                    _ => Err(-1),
+                };
+                match result {
+                    Ok(policy) => {
+                        self.reclaim_policy = policy;
                         current.reply(0);
-                    } else {
-                        current.reply(-1);
                     }
+                    Err(error) => current.reply(error),
                 }
-                Slice::SetReclaimPolicy(policy) => {
-                    let result = match (current.pid, policy) {
-                        (INIT_PID, 0) => Ok(ReclaimPolicy::Fixed),
-                        (INIT_PID, 1) => Ok(ReclaimPolicy::Fifo),
-                        (INIT_PID, 2) => Ok(ReclaimPolicy::Clock),
-                        (INIT_PID, _) => Err(EINVAL),
-                        _ => Err(-1),
-                    };
-                    match result {
-                        Ok(policy) => {
-                            self.reclaim_policy = policy;
-                            current.reply(0);
-                        }
-                        Err(error) => current.reply(error),
-                    }
-                }
-                Slice::ReclaimFile(address) => self.reclaim_file(memory, index, address),
-                Slice::Wait(pid) => self.wait(index, pid),
-                Slice::File(..) => unreachable!("file calls finish within the task slice"),
-                Slice::Pipe(call) => self.pipe_call(memory, index, call),
-                Slice::FileMap {
-                    mapping,
-                    fd,
-                    offset,
-                } => {
-                    let result = self
-                        .files
-                        .mapping_source(task.files(), fd)
-                        .map(|data| {
-                            task.vmem_call(
-                                memory,
-                                current.pid,
-                                vmem::Call::MapFile(vmem::FileMapping {
-                                    mapping,
-                                    data,
-                                    offset,
-                                }),
-                            )
-                        })
-                        .unwrap_or(crate::files::EBADF);
-                    current.reply(result);
-                }
-                Slice::Vmem(call) => {
-                    self.sync_vmem_call(memory, index, call);
-                }
-                Slice::FutexWait {
-                    address,
-                    expected,
-                    timeout,
-                } => {
-                    self.futex_wait(memory, index, address, expected, timeout);
-                }
-                Slice::FutexWake { address, limit } => self.futex_wake(index, address, limit),
-                Slice::Sync(call) => self.sync_call(memory, index, call),
-                Slice::Poll(request) => self.poll_call(memory, index, request),
-                Slice::Dup2 { old, new } => self.duplicate_descriptor(index, old, new),
-                Slice::ReadDiskAsync(read, mode) => {
-                    let ticket = Self::take_disk_ticket(&mut self.next_disk);
-                    if !self.disk.busy() {
-                        if let Err(error) =
-                            self.disk.begin_read(ticket, read.lba, read.sectors, mode)
-                        {
-                            current.reply(error);
-                            continue;
-                        }
-                    } else {
-                        writeln!(
-                            Serial,
-                            "ata-async: queued ticket={ticket} pid={}",
-                            current.pid
+            }
+            Slice::ReclaimFile(address) => self.reclaim_file(memory, index, address),
+            Slice::Wait(pid) => self.wait(index, pid),
+            Slice::File(call, _) => self.handle_file(memory, index, call),
+            Slice::Pipe(call) => self.pipe_call(memory, index, call),
+            Slice::FileMap {
+                mapping,
+                fd,
+                offset,
+            } => {
+                let result = self
+                    .files
+                    .mapping_source(task.files(), fd)
+                    .map(|data| {
+                        task.vmem_call(
+                            memory,
+                            current.pid,
+                            vmem::Call::MapFile(vmem::FileMapping {
+                                mapping,
+                                data,
+                                offset,
+                            }),
                         )
-                        .ok();
+                    })
+                    .unwrap_or(crate::files::EBADF);
+                current.reply(result);
+            }
+            Slice::Vmem(call) => {
+                self.sync_vmem_call(memory, index, call);
+            }
+            Slice::FutexWait {
+                address,
+                expected,
+                timeout,
+            } => {
+                self.futex_wait(memory, index, address, expected, timeout);
+            }
+            Slice::FutexWake { address, limit } => self.futex_wake(index, address, limit),
+            Slice::Sync(call) => self.sync_call(memory, index, call),
+            Slice::Poll(request) => self.poll_call(memory, index, request),
+            Slice::Dup2 { old, new } => self.duplicate_descriptor(index, old, new),
+            Slice::ReadDiskAsync(read, mode) => {
+                let ticket = Self::take_disk_ticket(&mut self.next_disk);
+                if !self.disk.busy() {
+                    if let Err(error) = self.disk.begin_read(ticket, read.lba, read.sectors, mode) {
+                        current.reply(error);
+                        return None;
                     }
-                    current.state = State::WaitingDisk { ticket, read, mode };
+                } else {
                     writeln!(
                         Serial,
-                        "ata-async: blocked ticket={ticket} pid={}",
+                        "ata-async: queued ticket={ticket} pid={}",
                         current.pid
                     )
                     .ok();
                 }
-                Slice::ReleaseDiskGate => {
-                    self.disk.release_gate();
-                    current.reply(0);
-                }
-                Slice::Stopped(_) => unreachable!("stopped event handled before dispatch"),
+                current.state = State::WaitingDisk { ticket, read, mode };
+                writeln!(
+                    Serial,
+                    "ata-async: blocked ticket={ticket} pid={}",
+                    current.pid
+                )
+                .ok();
             }
+            Slice::ReleaseDiskGate => {
+                self.disk.release_gate();
+                current.reply(0);
+            }
+            Slice::Stopped(_) => unreachable!("stopped event handled before dispatch"),
         }
+        None
     }
 
     fn handle_stopped(
@@ -403,6 +452,142 @@ impl Processes {
             self.finish_child(memory, index, outcome);
             None
         }
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    fn run_batch(
+        &mut self,
+        memory: &mut Memory,
+        first: usize,
+        scheduler: &mut Scheduler,
+    ) -> Result<Option<Outcome>, &'static str> {
+        let dual = scheduler.cpu_count() == 2;
+        let second = if dual {
+            self.pick_ready(Some(first))
+        } else {
+            None
+        };
+        self.batch_sequence += 1;
+        let seq = self.batch_sequence;
+        let (local, remote) = if dual && seq.is_multiple_of(2) {
+            (second, Some(first))
+        } else {
+            (Some(first), second)
+        };
+        let local_context = local.map(|index| self.ready_task(index).remote_context());
+        if let Some(index) = remote {
+            scheduler.dispatch_ap(self.ready_task(index).remote_context(), QUANTUM)?;
+            self.log_batch_dispatch(1, index, seq);
+        }
+        let local_result = local.zip(local_context).map(|(index, context)| {
+            self.log_batch_dispatch(0, index, seq);
+            scheduler.run_local(context, QUANTUM)
+        });
+        let remote_result = remote.map(|_| {
+            // A failed stop acknowledgement leaves a CPU owning task pages.
+            // Halt with the process table and its roots still alive.
+            scheduler.collect_ap().unwrap_or_else(|error| {
+                writeln!(Serial, "smp: process stop failed {error}").ok();
+                crate::halt();
+            })
+        });
+        let local_result = local_result.map(|result| {
+            result.unwrap_or_else(|error| {
+                writeln!(Serial, "smp: process stop failed {error}").ok();
+                crate::halt();
+            })
+        });
+        if let Some((index, result)) = local.zip(local_result.as_ref()) {
+            self.record_batch_stop(0, index, seq, result);
+        }
+        if let Some((index, result)) = remote.zip(remote_result.as_ref()) {
+            self.record_batch_stop(1, index, seq, result);
+        }
+
+        // Apply stops in ready-queue order after both CPUs leave user CR3.
+        // A syscall can now read or write user memory, revoke PTEs or free a root.
+        let (first_result, second_result) = if local == Some(first) {
+            (local_result, remote_result)
+        } else {
+            (remote_result, local_result)
+        };
+        let first_result = first_result.expect("first CPU result");
+        // Both slices ran under the current policy and measurement window.
+        self.charge_slice(first, u64::from(first_result.ticks()));
+        if let Some((index, result)) = second.zip(second_result.as_ref()) {
+            self.charge_slice(index, u64::from(result.ticks()));
+        }
+        if let Some(outcome) = self.complete_batch_slice(memory, first, first_result) {
+            return Ok(Some(outcome));
+        }
+        Ok(second
+            .zip(second_result)
+            .and_then(|(index, result)| self.complete_batch_slice(memory, index, result)))
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    fn log_batch_dispatch(&self, cpu: u8, index: usize, seq: u64) {
+        let process = self.slots[index].as_ref().expect("dispatched process");
+        let root = self.ready_task(index).root();
+        let pid = process.pid;
+        writeln!(
+            Serial,
+            "smp: process dispatch cpu={cpu} pid={pid} root={root:#x} seq={seq}"
+        )
+        .ok();
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    fn record_batch_stop(&mut self, cpu: u8, index: usize, seq: u64, result: &RemoteSlice) {
+        let process = self.slots[index].as_mut().expect("stopped process");
+        process.state = State::BatchStopped;
+        let pid = process.pid;
+        let root = process.task.as_ref().expect("stopped task").root();
+        writeln!(
+            Serial,
+            "smp: process stop cpu={cpu} pid={pid} root={root:#x} seq={seq} ticks={} preempted={} vector={:#x}",
+            result.ticks(),
+            result.is_preempted(),
+            result.entry_vector()
+        )
+        .ok();
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    fn complete_batch_slice(
+        &mut self,
+        memory: &mut Memory,
+        index: usize,
+        result: RemoteSlice,
+    ) -> Option<Outcome> {
+        let older_reader = self.oldest_reader().is_some();
+        let process = self.slots[index].as_mut().expect("stopped process");
+        assert!(process.state == State::BatchStopped);
+        process.state = State::Ready;
+        let task = self.ready_task_mut(index);
+        let event = task.complete_remote(memory, result, older_reader);
+        if let Some(Slice::Stopped(Outcome::Fault {
+            vector: 14,
+            error,
+            cr2: Some(address),
+            ..
+        })) = &event
+        {
+            // A sibling sharing this root can resolve the same missing or COW
+            // page first. Let hardware recheck permissions at the saved RIP.
+            let root = self.ready_task(index).user_root();
+            const PTE_WRITABLE: u64 = 1 << 1;
+            let flags = memory.pte_flags(root, *address);
+            let changed = match error {
+                4 | 6 => flags.is_some(),
+                7 => flags.is_none_or(|flags| flags & PTE_WRITABLE != 0),
+                _ => false,
+            };
+            if changed {
+                return None;
+            }
+        }
+        event.and_then(|event| self.handle_slice(memory, index, event))
     }
 
     fn resolve_fault(
@@ -846,58 +1031,90 @@ impl Processes {
         index: usize,
         older_reader: bool,
     ) -> Result<Slice, &'static str> {
-        let process = self.slots[index].as_mut().expect("ready process");
-        let task = process.task.as_mut().expect("ready task");
-        let start_ticks = task.cpu_ticks;
+        let start_ticks = self.ready_task(index).cpu_ticks;
         let mut ticks_left = QUANTUM;
         loop {
-            let event = task.process_slice(memory, ticks_left, older_reader)?;
+            let event =
+                self.ready_task_mut(index)
+                    .process_slice(memory, ticks_left, older_reader)?;
             let Slice::File(call, remaining) = event else {
-                let elapsed = task.cpu_ticks - start_ticks;
-                process.scheduling.charge(elapsed);
-                self.synchronization.measure(index, process.pid, elapsed);
+                let elapsed = self.ready_task(index).cpu_ticks - start_ticks;
+                self.charge_slice(index, elapsed);
                 return Ok(event);
             };
-            let result = match call {
-                FileCall::Open(path) => {
-                    self.files
-                        .open(task.files_mut(), self.archive, path.as_str())
-                }
-                FileCall::Read(request) => {
-                    self.files
-                        .read(memory, task.user_root(), process.pid, task.files(), request)
-                }
-                FileCall::Close(fd) => self.files.close(task.files_mut(), fd),
-                FileCall::ReadDisk(request) => {
-                    self.disk
-                        .read(memory, task.user_root(), process.pid, request)
-                }
-                FileCall::ReadCachedDisk(request) => {
-                    self.disk
-                        .read_cached(memory, task.user_root(), process.pid, request)
-                }
-                FileCall::WriteDisk(request)
-                    if request.sectors == 1 && memory.swap_lba_occupied(request.lba) =>
-                {
-                    EBUSY
-                }
-                FileCall::WriteDisk(request) => self.disk.write(memory, task.user_root(), request),
-                FileCall::FlushDisk => self.disk.flush(),
-                FileCall::CommitDisk(address) => {
-                    journal::commit(&mut self.disk, memory, task.user_root(), address)
-                }
-                FileCall::RecoverDisk => journal::recover(&mut self.disk),
-            };
-            // File I/O runs under the kernel root so it can update COW mappings.
-            // Complete it within the same quantum as a synchronous syscall.
-            task.return_syscall(result);
+            // Complete file syscalls within the same quantum on one CPU.
+            self.handle_file(memory, index, call);
             ticks_left = remaining;
         }
     }
 
+    fn ready_task(&self, index: usize) -> &Task {
+        self.slots[index]
+            .as_ref()
+            .expect("ready process")
+            .task
+            .as_ref()
+            .expect("ready task")
+    }
+
+    fn ready_task_mut(&mut self, index: usize) -> &mut Task {
+        self.slots[index]
+            .as_mut()
+            .expect("ready process")
+            .task
+            .as_mut()
+            .expect("ready task")
+    }
+
+    fn charge_slice(&mut self, index: usize, elapsed: u64) {
+        let process = self.slots[index].as_mut().expect("ready process");
+        process.scheduling.charge(elapsed);
+        self.synchronization.measure(index, process.pid, elapsed);
+    }
+
+    fn handle_file(&mut self, memory: &mut Memory, index: usize, call: FileCall) {
+        let process = self.slots[index].as_mut().expect("ready process");
+        let task = process.task.as_mut().expect("ready task");
+        let result = match call {
+            FileCall::Open(path) => self
+                .files
+                .open(task.files_mut(), self.archive, path.as_str()),
+            FileCall::Read(request) => {
+                self.files
+                    .read(memory, task.user_root(), process.pid, task.files(), request)
+            }
+            FileCall::Close(fd) => self.files.close(task.files_mut(), fd),
+            FileCall::ReadDisk(request) => {
+                self.disk
+                    .read(memory, task.user_root(), process.pid, request)
+            }
+            FileCall::ReadCachedDisk(request) => {
+                self.disk
+                    .read_cached(memory, task.user_root(), process.pid, request)
+            }
+            FileCall::WriteDisk(request)
+                if request.sectors == 1 && memory.swap_lba_occupied(request.lba) =>
+            {
+                EBUSY
+            }
+            FileCall::WriteDisk(request) => self.disk.write(memory, task.user_root(), request),
+            FileCall::FlushDisk => self.disk.flush(),
+            FileCall::CommitDisk(address) => {
+                journal::commit(&mut self.disk, memory, task.user_root(), address)
+            }
+            FileCall::RecoverDisk => journal::recover(&mut self.disk),
+        };
+        process.reply(result);
+    }
+
     fn next_ready(&mut self) -> Option<usize> {
+        self.pick_ready(None)
+    }
+
+    fn pick_ready(&mut self, exclude: Option<usize>) -> Option<usize> {
         let index = (0..CAPACITY)
             .map(|offset| (self.cursor + offset) % CAPACITY)
+            .filter(|&index| Some(index) != exclude)
             .filter(|&index| {
                 self.slots[index]
                     .as_ref()

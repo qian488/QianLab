@@ -1,6 +1,8 @@
 use core::arch::{asm, x86_64::__cpuid};
 use core::fmt::Write;
 use core::ptr::{read_volatile, write_volatile};
+#[cfg(smp_scheduler_lab)]
+use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{ata::Disk, Serial};
 
@@ -138,6 +140,24 @@ pub struct UserRoot {
     pml4: Frame,
 }
 
+#[cfg(smp_scheduler_lab)]
+#[must_use = "keep the detached frame reserved until remote TLB acknowledgement"]
+pub(crate) struct DetachedUserPage {
+    frame: Frame,
+    address: u64,
+}
+
+#[cfg(smp_scheduler_lab)]
+impl DetachedUserPage {
+    pub(crate) fn physical_address(&self) -> u64 {
+        self.frame.0
+    }
+
+    pub(crate) fn address(&self) -> u64 {
+        self.address
+    }
+}
+
 impl UserRoot {
     pub fn physical_address(&self) -> u64 {
         self.pml4.0
@@ -241,6 +261,129 @@ impl Memory {
     #[cfg(smp_lab)]
     pub(crate) fn smp_release_frame(&mut self, physical: u64) {
         self.frames.release(Frame(physical));
+    }
+
+    /// Clear one user leaf without freeing its data frame or any page tables.
+    /// Two tasks may use this root, while the physical frame has one PTE.
+    ///
+    /// # Safety
+    /// The caller must be the sole page-table writer, keep `root` and its page
+    /// tables alive, and prevent new dispatches of the root while coordinating
+    /// remote invalidation. User mappings use ordinary non-global entries and
+    /// CR3 switches must flush them when the root is no longer active.
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) unsafe fn smp_detach_user_page(
+        &mut self,
+        root: &UserRoot,
+        address: u64,
+    ) -> Result<DetachedUserPage, &'static str> {
+        if !address.is_multiple_of(PAGE_SIZE) {
+            return Err("SMP detach address is not page-aligned");
+        }
+        let physical_root = root.physical_address();
+        let slot = self
+            .user_leaf_slot(physical_root, address, false)
+            .ok_or("SMP detach has no user page table")?;
+        let entry = unsafe { AtomicU64::from_ptr(slot) };
+        let mapped = entry.load(Ordering::Relaxed);
+        if mapped & (PRESENT | USER) != PRESENT | USER {
+            return Err("SMP detach requires a present user page");
+        }
+        let frame = mapped & PAGE_ADDRESS;
+        if mapped & (COW | SHARED) != 0 || self.shared_frames.contains(frame) {
+            return Err("SMP detach requires an exclusively mapped frame");
+        }
+        // A remote page walk can still update A/D. An atomic exchange clears
+        // the whole entry before the runtime publishes the shootdown request.
+        entry.swap(0, Ordering::AcqRel);
+        if read_cr3() == physical_root {
+            invalidate(address);
+        }
+        Ok(DetachedUserPage {
+            frame: Frame(frame),
+            address,
+        })
+    }
+
+    /// # Safety
+    /// Every core that could retain the detached translation must already
+    /// have acknowledged its invalidation or a flushing switch away from the
+    /// root. No kernel alias may still access the frame after this call.
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) unsafe fn smp_release_detached_page(&mut self, page: DetachedUserPage) {
+        self.frames.release(page.frame);
+    }
+
+    /// Map a zeroed control page in both roots and return its physical alias
+    /// as a page-aligned pointer. Identical roots use one PTE.
+    ///
+    /// # Safety
+    /// The caller must have exclusive access to both address spaces during
+    /// setup. Keep the control page alive for any use of the returned pointer.
+    /// While the page is published, use aligned atomic Rust and x86 accesses
+    /// of matching sizes for each control word. Distinct words may differ in
+    /// width when their byte ranges do not overlap.
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) unsafe fn smp_map_shared_control_page(
+        &mut self,
+        first: &UserRoot,
+        second: &UserRoot,
+        address: u64,
+    ) -> Result<*mut u8, &'static str> {
+        if !(ALIAS_A..USER_END).contains(&address) || !address.is_multiple_of(PAGE_SIZE) {
+            return Err("SMP control page address outside the private mapping range");
+        }
+        if !self.nx_enabled {
+            return Err("CPU does not support non-executable pages");
+        }
+        let flags = USER | WRITABLE | NX | SHARED;
+        let frame = self.frames.allocate()?;
+        let pointer = direct_pointer(frame.0);
+        unsafe { pointer.write_bytes(0, PAGE_SIZE as usize) };
+        if let Err(error) = self.map(first.physical_address(), address, frame.0, flags) {
+            self.frames.release(frame);
+            return Err(error);
+        }
+        if first.physical_address() != second.physical_address() {
+            if let Err(error) = self.shared_frames.retain(frame.0) {
+                self.unmap_user_page(first, address);
+                return Err(error);
+            }
+            if let Err(error) = self.map(second.physical_address(), address, frame.0, flags) {
+                self.release_user_frame(frame);
+                self.unmap_user_page(first, address);
+                return Err(error);
+            }
+        }
+        if [first.physical_address(), second.physical_address()].contains(&read_cr3()) {
+            invalidate(address);
+        }
+        Ok(pointer)
+    }
+
+    /// Return the physical alias of an aligned 64-bit user control word.
+    ///
+    /// # Safety
+    /// Keep the mapping and its frame alive while using the pointer. Once
+    /// another core can access the control word, both sides must use aligned
+    /// atomic accesses to it of the same width.
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) unsafe fn smp_control_word(
+        &self,
+        root: &UserRoot,
+        address: u64,
+    ) -> Result<*const AtomicU64, &'static str> {
+        if !address.is_multiple_of(core::mem::align_of::<AtomicU64>() as u64) {
+            return Err("SMP control word address is not aligned");
+        }
+        let slot = self
+            .user_leaf_slot(root.physical_address(), address, true)
+            .ok_or("SMP control word has no user page table")?;
+        let entry = unsafe { AtomicU64::from_ptr(slot) }.load(Ordering::Relaxed);
+        if entry & (PRESENT | USER | WRITABLE) != PRESENT | USER | WRITABLE {
+            return Err("SMP control word requires a writable user page");
+        }
+        Ok(direct_pointer((entry & PAGE_ADDRESS) + address % PAGE_SIZE).cast())
     }
 
     pub fn available_pages(&self) -> usize {
@@ -1004,6 +1147,12 @@ impl Memory {
     }
 
     fn user_leaf(&self, root: u64, address: u64, writable: bool) -> Option<*mut u64> {
+        let slot = self.user_leaf_slot(root, address, writable)?;
+        let entry = unsafe { slot.read() };
+        (entry & (PRESENT | USER) == (PRESENT | USER)).then_some(slot)
+    }
+
+    fn user_leaf_slot(&self, root: u64, address: u64, writable: bool) -> Option<*mut u64> {
         if !(ALIAS_A..USER_END).contains(&address) || root == self.root {
             return None;
         }
@@ -1017,9 +1166,7 @@ impl Memory {
             }
             physical = entry & PAGE_ADDRESS;
         }
-        let slot = unsafe { self.table(physical).add(page_index(address, 12)) };
-        let entry = unsafe { slot.read() };
-        (entry & (PRESENT | USER) == (PRESENT | USER)).then_some(slot)
+        Some(unsafe { self.table(physical).add(page_index(address, 12)) })
     }
 
     pub fn activate_kernel_root(&self) {

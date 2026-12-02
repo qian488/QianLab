@@ -5,7 +5,6 @@ use core::arch::{asm, global_asm};
 use core::cell::RefCell;
 use core::fmt::Write;
 use core::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, null_mut};
-use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::ata;
 use crate::elf::{Elf, STACK_SIZE, STACK_TOP};
@@ -16,7 +15,12 @@ use crate::pipe::{self, End, Operation, Request};
 use crate::vmem;
 use crate::{interrupts, Serial};
 
-global_asm!(include_str!("user.S"));
+global_asm!(
+    include_str!("user.S"),
+    return_stack = const core::mem::offset_of!(CpuEntry, return_stack),
+    syscall_stack = const core::mem::offset_of!(CpuEntry, syscall_stack),
+    syscall_rsp = const core::mem::offset_of!(CpuEntry, syscall_rsp),
+);
 
 const USER_CODE: u64 = 0x4000_2000;
 const USER_STACK: u64 = 0x4000_3000;
@@ -41,12 +45,50 @@ struct GdtPointer {
 #[repr(C, align(16))]
 struct KernelStack([u8; 16 * 1024]);
 
-static mut GDT: [u64; 7] = [0; 7];
-static mut TSS: [u8; TSS_SIZE] = [0; TSS_SIZE];
-static mut ENTRY_STACK: KernelStack = KernelStack([0; 16 * 1024]);
-#[no_mangle]
-static mut QIAN_SYSCALL_STACK: u64 = 0;
-static ACTIVE_RUN: AtomicPtr<RunState> = AtomicPtr::new(null_mut());
+const FS_BASE: u32 = 0xc0000100;
+const GS_BASE: u32 = 0xc0000101;
+const KERNEL_GS_BASE: u32 = 0xc0000102;
+
+#[repr(C)]
+struct CpuEntry {
+    self_pointer: *mut Self,
+    return_stack: u64,
+    syscall_stack: u64,
+    syscall_rsp: u64,
+    active_run: *mut RunState,
+    #[cfg(smp_scheduler_lab)]
+    remote_run: *mut RemoteRun,
+    gdt: [u64; 7],
+    tss: [u8; TSS_SIZE],
+    entry_stack: KernelStack,
+}
+
+impl CpuEntry {
+    const EMPTY: Self = Self {
+        self_pointer: null_mut(),
+        return_stack: 0,
+        syscall_stack: 0,
+        syscall_rsp: 0,
+        active_run: null_mut(),
+        #[cfg(smp_scheduler_lab)]
+        remote_run: null_mut(),
+        gdt: [0; 7],
+        tss: [0; TSS_SIZE],
+        entry_stack: KernelStack([0; 16 * 1024]),
+    };
+}
+
+const _: () = assert!(core::mem::offset_of!(CpuEntry, self_pointer) == 0);
+
+const CPU_ENTRY_COUNT: usize = if cfg!(smp_scheduler_lab) { 2 } else { 1 };
+static mut CPU_ENTRIES: [CpuEntry; CPU_ENTRY_COUNT] = [const { CpuEntry::EMPTY }; CPU_ENTRY_COUNT];
+
+/// User entry and trap handlers access the slot on their own CPU with a kernel GS base.
+unsafe fn current_cpu() -> *mut CpuEntry {
+    let entry: *mut CpuEntry;
+    asm!("mov {}, gs:[0]", out(reg) entry, options(readonly, nostack, preserves_flags));
+    entry
+}
 
 extern "C" {
     fn qian_enter_task(context: *const Context, user_root: u64, kernel_root: u64);
@@ -129,6 +171,72 @@ impl Context {
             ss: 0x1b,
         }
     }
+}
+
+/// A saved user frame, containing no reference to a BSP task or its address space.
+#[cfg(smp_scheduler_lab)]
+pub(crate) struct RemoteContext {
+    frame: Context,
+    root: u64,
+    tls: u64,
+}
+
+#[cfg(smp_scheduler_lab)]
+impl RemoteContext {
+    pub(crate) fn root(&self) -> u64 {
+        self.root
+    }
+}
+
+#[cfg(smp_scheduler_lab)]
+pub(crate) struct RemoteSlice {
+    frame: Context,
+    quantum: u8,
+    remaining: u8,
+    entry_stack: u64,
+    event: RemoteEvent,
+}
+
+#[cfg(smp_scheduler_lab)]
+impl RemoteSlice {
+    pub(crate) fn ticks(&self) -> u8 {
+        self.quantum - self.remaining
+    }
+
+    pub(crate) fn entry_stack(&self) -> u64 {
+        self.entry_stack
+    }
+
+    pub(crate) fn is_preempted(&self) -> bool {
+        matches!(self.event, RemoteEvent::Preempted(_))
+    }
+
+    pub(crate) fn entry_vector(&self) -> u64 {
+        self.frame.vector
+    }
+
+    pub(crate) fn entry_cs(&self) -> u64 {
+        self.frame.cs
+    }
+
+    pub(crate) fn rip(&self) -> u64 {
+        self.frame.rip
+    }
+}
+
+#[cfg(smp_scheduler_lab)]
+enum RemoteEvent {
+    Syscall,
+    Preempted(u64),
+    Fault(Outcome),
+}
+
+#[cfg(smp_scheduler_lab)]
+struct RemoteRun {
+    frame: *mut Context,
+    remaining: u8,
+    entry_stack: u64,
+    event: Option<RemoteEvent>,
 }
 
 pub(crate) struct ProgramPath {
@@ -616,6 +724,59 @@ impl Task {
         self.run_slice(memory, quantum, older_key_waiter, true)
     }
 
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn remote_context(&self) -> RemoteContext {
+        RemoteContext {
+            frame: self.image.context.clone(),
+            root: self.root(),
+            tls: self.image.tls,
+        }
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn complete_remote(
+        &mut self,
+        memory: &Memory,
+        slice: RemoteSlice,
+        older_key_waiter: bool,
+    ) -> Option<Slice> {
+        self.cpu_ticks += u64::from(slice.ticks());
+        self.image.context = slice.frame;
+        match slice.event {
+            RemoteEvent::Preempted(tick) => Some(Slice::Preempted {
+                tick,
+                rip: self.image.context.rip,
+                syscalls: self.syscalls,
+            }),
+            RemoteEvent::Fault(outcome) => Some(Slice::Stopped(outcome)),
+            RemoteEvent::Syscall => {
+                // The BSP owns the task, files and memory. Reuse the normal syscall
+                // dispatcher after the AP has saved the frame and left this root.
+                let mut frame = self.image.context.clone();
+                let mut state = RunState {
+                    output: self.output,
+                    context: &raw mut self.image.context,
+                    memory,
+                    root: self.root(),
+                    files: &raw mut self.files,
+                    ticks_left: slice.remaining,
+                    syscalls: self.syscalls,
+                    scheduled: true,
+                    older_key_waiter,
+                    process_calls: true,
+                    ..RunState::default()
+                };
+                let stopped = unsafe { dispatch_remote_syscall(&mut frame, &mut state) };
+                self.output = state.output;
+                self.syscalls = state.syscalls;
+                if !stopped {
+                    self.image.context = frame;
+                }
+                state.stop
+            }
+        }
+    }
+
     fn run_slice(
         &mut self,
         memory: &Memory,
@@ -689,21 +850,62 @@ struct RunState {
 }
 
 pub fn init() {
+    unsafe { init_cpu(0) };
+    interrupts::install_user_gate(qian_user_interrupt as *const () as usize);
+}
+
+/// Initialize on the AP with interrupts disabled, after the BSP installed the user gate.
+#[cfg(smp_scheduler_lab)]
+pub(crate) unsafe fn init_ap() -> Result<(), &'static str> {
+    if core::arch::x86_64::__cpuid(1).ebx >> 24 != 1 {
+        return Err("the AP user entry slot requires APIC ID 1");
+    }
+    init_cpu(1);
+    Ok(())
+}
+
+unsafe fn write_msr(register: u32, value: u64) {
+    asm!(
+        "wrmsr",
+        in("ecx") register,
+        in("eax") value as u32,
+        in("edx") (value >> 32) as u32,
+        options(nostack, preserves_flags)
+    );
+}
+
+unsafe fn read_msr(register: u32) -> u64 {
+    let low: u32;
+    let high: u32;
+    asm!(
+        "rdmsr",
+        in("ecx") register,
+        out("eax") low,
+        out("edx") high,
+        options(nostack, preserves_flags)
+    );
+    u64::from(high) << 32 | u64::from(low)
+}
+
+unsafe fn init_cpu(index: usize) {
     // The running kernel selectors keep the same descriptors as the boot GDT.
-    let tss = addr_of_mut!(TSS).cast::<u8>();
-    let stack_top = addr_of!(ENTRY_STACK) as u64 + core::mem::size_of::<KernelStack>() as u64;
+    let entry = addr_of_mut!(CPU_ENTRIES).cast::<CpuEntry>().add(index);
+    let tss = addr_of_mut!((*entry).tss).cast::<u8>();
+    let gdt = addr_of_mut!((*entry).gdt);
+    let stack_top =
+        addr_of!((*entry).entry_stack) as u64 + core::mem::size_of::<KernelStack>() as u64;
     let base = tss as u64;
     let limit = (TSS_SIZE - 1) as u64;
     let tss_low =
         limit | ((base & 0x00ff_ffff) << 16) | (0x89 << 40) | (((base >> 24) & 0xff) << 56);
     let pointer = GdtPointer {
         limit: (core::mem::size_of::<[u64; 7]>() - 1) as u16,
-        base: addr_of!(GDT) as u64,
+        base: gdt as u64,
     };
     unsafe {
         tss.add(4).cast::<u64>().write_unaligned(stack_top);
         tss.add(102).cast::<u16>().write_unaligned(TSS_SIZE as u16);
-        addr_of_mut!(GDT).write([
+        gdt.write([
             0,
             0x00af_9a00_0000_ffff,
             0x00cf_9200_0000_ffff,
@@ -714,24 +916,22 @@ pub fn init() {
         ]);
         asm!("lgdt [{}]", in(reg) &pointer, options(readonly, nostack, preserves_flags));
         asm!("ltr ax", in("ax") 0x28u16, options(nostack, preserves_flags));
-        QIAN_SYSCALL_STACK = stack_top;
+        (*entry).self_pointer = entry;
+        (*entry).syscall_stack = stack_top;
+        write_msr(GS_BASE, entry as u64);
+        write_msr(KERNEL_GS_BASE, 0);
         // SYSCALL enters through the kernel code/data pair.  The user
         // selector is retained in STAR for a future SYSRET experiment, while
         // this lab deliberately returns through the common IRET path.
-        let star = (0x23u64 << 48) | (0x08u64 << 32);
-        let low = star as u32;
-        let high = (star >> 32) as u32;
-        asm!("wrmsr", in("ecx") 0xc0000081u32, in("eax") low, in("edx") high);
-        let entry = qian_user_syscall as *const () as usize as u64;
-        asm!("wrmsr", in("ecx") 0xc0000082u32, in("eax") entry as u32, in("edx") (entry >> 32) as u32);
-        asm!("wrmsr", in("ecx") 0xc0000084u32, in("eax") 0x44700u32, in("edx") 0u32);
-        let mut efer_low: u32;
-        let mut efer_high: u32;
-        asm!("rdmsr", in("ecx") 0xc0000080u32, out("eax") efer_low, out("edx") efer_high);
-        efer_low |= 1;
-        asm!("wrmsr", in("ecx") 0xc0000080u32, in("eax") efer_low, in("edx") efer_high);
+        write_msr(0xc0000081, (0x23u64 << 48) | (0x08u64 << 32));
+        write_msr(0xc0000082, qian_user_syscall as *const () as usize as u64);
+        write_msr(0xc0000084, 0x44700);
+        let mut efer = read_msr(0xc0000080) | 1;
+        if core::arch::x86_64::__cpuid(0x80000001).edx & (1 << 20) != 0 {
+            efer |= 1 << 11;
+        }
+        write_msr(0xc0000080, efer);
     }
-    interrupts::install_user_gate(qian_user_interrupt as *const () as usize);
 }
 
 pub(crate) fn program(
@@ -798,20 +998,21 @@ fn execute(
     state.memory = memory;
     state.root = root.physical_address();
     state.files = files;
-    ACTIVE_RUN
-        .compare_exchange(
-            null_mut(),
-            &raw mut *state,
-            Ordering::AcqRel,
-            Ordering::Acquire,
-        )
-        .map_err(|_| "a ring 3 program is already running")?;
     unsafe {
-        asm!("wrmsr", in("ecx") 0xc0000100u32, in("eax") tls as u32, in("edx") (tls >> 32) as u32);
+        let entry = current_cpu();
+        if !(*entry).active_run.is_null() {
+            return Err("a ring 3 program is already running on this CPU");
+        }
+        #[cfg(smp_scheduler_lab)]
+        if !(*entry).remote_run.is_null() {
+            return Err("a remote ring 3 program is already running on this CPU");
+        }
+        (*entry).active_run = &raw mut *state;
+        write_msr(FS_BASE, tls);
         qian_enter_task(context, state.root, memory.root());
-        asm!("wrmsr", in("ecx") 0xc0000100u32, in("eax") 0u32, in("edx") 0u32);
+        write_msr(FS_BASE, 0);
+        (*entry).active_run = null_mut();
     }
-    ACTIVE_RUN.store(null_mut(), Ordering::Release);
     if crate::memory::read_cr3() != memory.root() {
         return Err("return from ring 3 did not restore kernel CR3");
     }
@@ -819,6 +1020,73 @@ fn execute(
         .stop
         .take()
         .ok_or("user context resumed the kernel without an outcome")
+}
+
+/// Run a value-only frame on an initialized CPU.
+///
+/// # Safety
+///
+/// Only one CPU may execute a given saved frame at a time. The caller must keep
+/// its root and mapped frames live until the CPU returns to the kernel root
+/// and synchronize any concurrent mapping changes.
+#[cfg(smp_scheduler_lab)]
+pub(crate) unsafe fn run_remote(
+    mut context: RemoteContext,
+    kernel_root: u64,
+    quantum: u8,
+) -> Result<RemoteSlice, &'static str> {
+    let entry = current_cpu();
+    if !(*entry).active_run.is_null() || !(*entry).remote_run.is_null() {
+        return Err("a ring 3 program is already running on this CPU");
+    }
+    let mut run = RemoteRun {
+        frame: &raw mut context.frame,
+        remaining: quantum,
+        entry_stack: 0,
+        event: None,
+    };
+    (*entry).remote_run = &raw mut run;
+    write_msr(FS_BASE, context.tls);
+    qian_enter_task(run.frame, context.root, kernel_root);
+    write_msr(FS_BASE, 0);
+    (*entry).remote_run = null_mut();
+    if crate::memory::read_cr3() != kernel_root {
+        return Err("return from remote ring 3 did not restore kernel CR3");
+    }
+    Ok(RemoteSlice {
+        frame: context.frame,
+        quantum,
+        remaining: run.remaining,
+        entry_stack: run.entry_stack,
+        event: run.event.ok_or("remote ring 3 returned without an event")?,
+    })
+}
+
+#[cfg(smp_scheduler_lab)]
+unsafe fn dispatch_remote_syscall(frame: &mut Context, state: &mut RunState) -> bool {
+    let flags: u64;
+    let root: u64;
+    // Existing copy-in routines require the calling task's page-table root.
+    // Match the local syscall environment while keeping GS and the BSP stack.
+    asm!(
+        "pushfq",
+        "pop {flags}",
+        "cli",
+        "mov {root}, cr3",
+        "mov cr3, {task_root}",
+        flags = out(reg) flags,
+        root = out(reg) root,
+        task_root = in(reg) state.root,
+    );
+    let stopped = dispatch_syscall(frame, state);
+    asm!(
+        "mov cr3, {root}",
+        "push {flags}",
+        "popfq",
+        root = in(reg) root,
+        flags = in(reg) flags,
+    );
+    stopped
 }
 
 pub(crate) fn built_in_body(
@@ -919,7 +1187,7 @@ pub(crate) unsafe fn record_fault(
     cr2: Option<u64>,
     frame: *const Context,
 ) -> bool {
-    let Some(state) = ACTIVE_RUN.load(Ordering::Acquire).as_mut() else {
+    let Some(state) = (*current_cpu()).active_run.as_mut() else {
         return false;
     };
     // A page fault in a process can resume at the same instruction. Preserve
@@ -936,8 +1204,44 @@ pub(crate) unsafe fn record_fault(
     true
 }
 
+#[cfg(smp_scheduler_lab)]
+pub(crate) unsafe fn record_remote_fault(
+    vector: u64,
+    error: u64,
+    rip: u64,
+    cr2: Option<u64>,
+    frame: *const Context,
+) -> bool {
+    let Some(run) = (*current_cpu()).remote_run.as_mut() else {
+        return false;
+    };
+    run.stop(
+        frame,
+        RemoteEvent::Fault(Outcome::Fault {
+            vector,
+            error,
+            rip,
+            cr2,
+        }),
+    );
+    true
+}
+
 pub(crate) unsafe fn on_user_tick(tick: u64, frame: *const Context) -> bool {
-    let Some(state) = ACTIVE_RUN.load(Ordering::Acquire).as_mut() else {
+    let entry = current_cpu();
+    #[cfg(smp_scheduler_lab)]
+    if let Some(run) = (*entry).remote_run.as_mut() {
+        if run.remaining == 0 {
+            return false;
+        }
+        run.remaining -= 1;
+        if run.remaining == 0 {
+            run.stop(frame, RemoteEvent::Preempted(tick));
+            return true;
+        }
+        return false;
+    }
+    let Some(state) = (*entry).active_run.as_mut() else {
         return false;
     };
     if state.ticks_left == 0 {
@@ -948,7 +1252,7 @@ pub(crate) unsafe fn on_user_tick(tick: u64, frame: *const Context) -> bool {
         return false;
     }
     // The interrupt gate excludes another interrupt on this CPU. Copy the
-    // entire initialized frame off the shared TSS stack before rescheduling.
+    // entire initialized frame off the CPU-local TSS stack before rescheduling.
     copy_nonoverlapping(frame, state.context, 1);
     state.stop = Some(Slice::Preempted {
         tick,
@@ -960,13 +1264,26 @@ pub(crate) unsafe fn on_user_tick(tick: u64, frame: *const Context) -> bool {
 
 #[no_mangle]
 extern "C" fn qian_user_dispatch(frame: *mut Context) -> bool {
-    // The interrupt gate provides a complete frame and masks external interrupts on the boot CPU.
     let frame = unsafe { &mut *frame };
-    let state = unsafe { ACTIVE_RUN.load(Ordering::Acquire).as_mut() };
-    let Some(state) = state.filter(|_| frame.cs & 3 == 3) else {
+    if frame.cs & 3 != 3 {
         frame.registers[SAVED_RAX] = -1_i64 as u64;
         return false;
-    };
+    }
+    // The interrupt gate and SYSCALL FMASK both leave external IRQs masked.
+    let entry = unsafe { current_cpu() };
+    #[cfg(smp_scheduler_lab)]
+    if let Some(run) = unsafe { (*entry).remote_run.as_mut() } {
+        unsafe { run.stop(frame, RemoteEvent::Syscall) };
+        return true;
+    }
+    if let Some(state) = unsafe { (*entry).active_run.as_mut() } {
+        return dispatch_syscall(frame, state);
+    }
+    frame.registers[SAVED_RAX] = -1_i64 as u64;
+    false
+}
+
+fn dispatch_syscall(frame: &mut Context, state: &mut RunState) -> bool {
     state.syscalls += 1;
     let number = frame.registers[SAVED_RAX];
     let argument = frame.registers[SAVED_RDI];
@@ -1309,5 +1626,14 @@ impl RunState {
         unsafe { copy_nonoverlapping(frame, self.context, 1) };
         self.stop = Some(stop);
         true
+    }
+}
+
+#[cfg(smp_scheduler_lab)]
+impl RemoteRun {
+    unsafe fn stop(&mut self, frame: *const Context, event: RemoteEvent) {
+        copy_nonoverlapping(frame, self.frame, 1);
+        self.entry_stack = frame as u64;
+        self.event = Some(event);
     }
 }

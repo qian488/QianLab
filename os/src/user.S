@@ -1,10 +1,3 @@
-.section .bss
-.p2align 3
-.Lreturn_stack:
-    .quad 0
-.Lsyscall_rsp:
-    .quad 0
-
 .section .text
 .equ .Lcontext_size, 688
 
@@ -21,7 +14,7 @@ qian_enter_task:
     sub rsp, 528
     fxsave64 [rsp]
     mov [rsp + 512], rdx        # Kernel page-table root
-    mov [rip + .Lreturn_stack], rsp
+    mov gs:[{return_stack}], rsp
 
     # Restore through the kernel stack so the saved Context stays a Rust object.
     mov rax, rsi                # User page-table root
@@ -40,8 +33,8 @@ qian_enter_task:
 
 .global qian_resume_kernel
 qian_resume_kernel:
-    mov rsp, [rip + .Lreturn_stack]
-    mov qword ptr [rip + .Lreturn_stack], 0
+    mov rsp, gs:[{return_stack}]
+    mov qword ptr gs:[{return_stack}], 0
     mov rdx, [rsp + 512]
     mov cr3, rdx
     fxrstor64 [rsp]
@@ -57,16 +50,17 @@ qian_resume_kernel:
 
 .global qian_user_syscall
 qian_user_syscall:
-    mov [rip + .Lsyscall_rsp], rsp # Only the BSP enters ring 3, with IF masked.
-    mov rsp, [rip + QIAN_SYSCALL_STACK]
+    swapgs                       # FMASK has already cleared IF.
+    mov gs:[{syscall_rsp}], rsp
+    mov rsp, gs:[{syscall_stack}]
     push 0x1b                     # user SS
-    push qword ptr [rip + .Lsyscall_rsp]
+    push qword ptr gs:[{syscall_rsp}]
     push r11                      # user RFLAGS
     push 0x23                     # user CS
     push rcx                      # user RIP
     push 0                        # synthetic error code
     push 0x81                     # synthetic vector
-    jmp qian_user_interrupt_common
+    jmp qian_user_interrupt_with_kernel_gs
 
 .section .rodata
 .global qian_user_program_start

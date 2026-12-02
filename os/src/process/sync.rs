@@ -238,6 +238,12 @@ impl Processes {
             remaining: ticks,
             ..Measurement::default()
         };
+        #[cfg(smp_scheduler_lab)]
+        writeln!(
+            Serial,
+            "scheduler: sample begin pid={INIT_PID} ticks={ticks}"
+        )
+        .ok();
         0
     }
 

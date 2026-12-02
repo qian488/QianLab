@@ -7,6 +7,18 @@ use crate::interrupts;
 use crate::memory::Memory;
 use crate::Serial;
 
+#[cfg(smp_scheduler_lab)]
+mod scheduler;
+#[cfg(smp_scheduler_lab)]
+pub(crate) use scheduler::on_shootdown_ipi;
+#[cfg(smp_scheduler_lab)]
+pub(crate) use scheduler::{run_scheduler_lab, Scheduler};
+
+#[cfg(smp_scheduler_lab)]
+pub(crate) fn lapic_eoi() {
+    lapic_write(LAPIC + 0xb0, 0);
+}
+
 const TRAMPOLINE: usize = 0x8000;
 const LAPIC: u64 = 0xffff_8000_fee0_0000;
 const ICR_LOW: u64 = LAPIC + 0x300;
@@ -452,10 +464,21 @@ extern "C" fn ap_main() -> ! {
     if lapic_id() != 1 {
         crate::halt();
     }
+    #[cfg(smp_scheduler_lab)]
+    unsafe {
+        if crate::user::init_ap().is_err() {
+            crate::halt();
+        }
+    }
     AP_INFO.store(&guard as *const u64 as u64, Ordering::Relaxed);
     AP_ROOT.store(crate::memory::read_cr3(), Ordering::Relaxed);
     interrupts::enable();
     ONLINE.store(1, Ordering::Release);
+
+    #[cfg(smp_scheduler_lab)]
+    if cfg!(smp_scheduler_lab) {
+        scheduler::ap_loop();
+    }
 
     loop {
         match REQUEST.swap(0, Ordering::Acquire) {
