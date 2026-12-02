@@ -130,6 +130,13 @@ impl Disk {
         }
     }
 
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn gated_read_ready(&self) -> bool {
+        self.active
+            .as_ref()
+            .is_some_and(|request| request.gated && request.status.is_some())
+    }
+
     pub(crate) fn release_gate_for(&mut self, ticket: u64) {
         if self
             .active
@@ -219,9 +226,17 @@ impl ActiveRead {
     }
 
     fn capture_irq(&mut self) -> bool {
-        let Some(status) = take_irq() else {
+        let Some(mut status) = take_irq() else {
             return false;
         };
+        if self.dma.is_none() && !pio_ready(status) {
+            // A PIO sector is actionable only once the device offers data or
+            // reports an error. Alternate status leaves any new IRQ pending.
+            status = inb(CONTROL);
+            if !pio_ready(status) {
+                return false;
+            }
+        }
         writeln!(
             Serial,
             "ata-async: irq ticket={} status={status:#04x}",
@@ -298,4 +313,8 @@ impl ActiveRead {
         .ok();
         Ok(())
     }
+}
+
+fn pio_ready(status: u8) -> bool {
+    status & BSY == 0 && status & (DRQ | ERR | DF) != 0
 }

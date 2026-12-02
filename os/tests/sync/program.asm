@@ -65,6 +65,39 @@ _start:
     mov qword [STOP], 0
     mov dword [AUX], 0
 
+%ifdef UNMAP_MUTEX
+    mov dword [FIRST], 41
+    syscall 33, LOCK, -1
+    check 0
+
+    syscall 24, sibling_unmap, thread_stack_top
+    check 2
+    wait_child 2, 66
+
+    fork fork_unmap, 3
+    wait_child 3, 67
+    cmp dword [FIRST], 41
+    jne fail
+    syscall 34, LOCK
+    check 0
+    syscall 14, BASE, 4096
+    check 0
+    syscall 2, 340
+    exit 0
+
+sibling_unmap:
+    syscall 14, BASE, 4096
+    check -16
+    exit 66
+
+fork_unmap:
+    cmp dword [FIRST], 41
+    jne fail
+    syscall 14, BASE, 4096
+    check 0
+    exit 67
+%endif
+
 %ifdef PRIORITY
     fork low, 2
     fork high, 3
@@ -370,3 +403,10 @@ sleeper:
 
 fail:
     exit 200
+
+%ifdef UNMAP_MUTEX
+section .data
+align 4096
+thread_stack: times 4096 db 0
+thread_stack_top:
+%endif

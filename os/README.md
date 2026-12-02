@@ -274,3 +274,19 @@ python os/build.py run --initramfs archive.cpio --smp 2
 自备归档沿用 QianOS 的静态 ELF64 与 cpio `newc` 约定。`--smp` 接受 `1` 或 `2`，省略 `/etc/smp-scheduler-mode` 时从 `/bin/init` 进入进程模式。两核运行用户任务，BSP 在当前批次的核心离开用户态后按队列顺序处理陷入。 [归档要求](#只读-initramfs) · [调度与失效协议](../docs/23-smp-user-scheduling-plan.md)
 
 自动夹具在 `os/target/smp-scheduler/{debug,release}/` 生成 `summary.json`、各组串口、同名 `.run.json` 和每种实验模式的 `<mode>.img`。`.run.json` 保存指向该镜像的 QEMU 启动命令、构建配置和镜像 SHA-256，有数据盘时同时保存其启动前的 SHA-256。`pinned-2cpu.log` 记录会合与抢占，`migrate-2cpu.log` 记录停止与跨核派发。`shootdown-timeout-2cpu.log` 记录停止超时、TLB 确认超时、匹配确认和同根任务恢复。`process-2cpu.log` 的 `vector=0x81` 记录两核的 `SYSCALL` 陷入。 [读日志步骤](../docs/20-low-level-learning-path.md#9-双核任务何时交出页表和物理帧) · [实现状态](../docs/IMPLEMENTATION_STATUS.md#双核用户态调度)
+
+## 双核独立调度与跨核唤醒
+
+从仓库根目录运行集成验收，或用自备 initramfs 中的 `/bin/init` 启动独立调度。
+
+```sh
+python os/build.py smp-concurrency-test
+python os/build.py smp-concurrency-test --release
+python os/build.py run --initramfs archive.cpio --smp 2 --smp-concurrent
+```
+
+自备归档可使用 `--smp 1` 单核运行。省略归档内的 `/etc/smp-scheduler-mode` 时，`--smp-concurrent` 选择独立调度，单独使用 `--smp` 选择原批次调度。普通进程模式允许同页表根的线程并行运行。运行时间查询由当前核心直接应答。`mprotect` 和 `munmap` 可在对端仍处于用户态时更新页表，并等待远端失效确认。`fork`、COW 和 `exec` 在更新页表前等待同根核心切回内核 `CR3`。 [归档要求](#只读-initramfs) · [R5 当前实现](../docs/24-smp-concurrent-kernel-plan.md#当前实现与证据)
+
+运行结果位于 `os/target/smp-concurrency/{debug,release}/`。在 `concurrent-gate-2cpu.log` 中追踪 CPU 0 等待期间 CPU 1 的抢占和系统调用。在 `concurrent-shootdown-2cpu.log` 中查看两页失效、旧帧保留和归还。在 `concurrent-process-2cpu.log` 中沿票号查找 AP 阻塞、BSP 处理 ATA IRQ、页安装和 AP 恢复。`concurrent-futex-2cpu.log` 记录两核交替阻塞与唤醒。`process-comparison.json` 汇总同一负载在批次调度与独立调度下的输出、退出状态、扇区序列和资源计数。
+
+普通进程的范围失效记录在 `concurrent-vmem-{tighten,unmap,relax}-2cpu.log`。每组摘要的 `serial` 字段指向通过验收的那次启动。沿同一地址空间和代数检查 `vmem shootdown`、`vmem ack` 与 `vmem complete`。撤销映射时，`vmem: unmap` 在匹配确认后记录帧数变化。接着核对目标线程的缺页错误码或写入结果。

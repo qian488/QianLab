@@ -19,6 +19,7 @@ CASES = {
     "ordinary-lock": ("ROBUST=0", 330),
     "robust-repaired": ("ROBUST=1", 330),
     "robust-poisoned": ("ROBUST=2", 330),
+    "mutex-unmap": ("UNMAP_MUTEX=1", 340),
     "round-robin": ("WEIGHTED=0", 370),
     "weighted": ("WEIGHTED=3", 370),
     "round-robin-sleeper": ("WEIGHTED=0", "PERIODIC=1", 370),

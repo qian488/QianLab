@@ -44,6 +44,8 @@ pub(crate) fn run_elf(memory: &mut Memory, mut task: Task) -> Result<Outcome, &'
                 | Slice::Poll(_)
                 | Slice::Dup2 { .. },
             ) => break Err("unexpected process request"),
+            #[cfg(smp_scheduler_lab)]
+            Ok(Slice::ObserveDiskGate) => break Err("unexpected disk request"),
             Ok(Slice::ReadDiskAsync(..) | Slice::ReleaseDiskGate) => {
                 break Err("unexpected disk request")
             }
@@ -272,6 +274,8 @@ fn round_robin<const N: usize>(
                 | Slice::Dup2 { .. }
                 | Slice::ReadDiskAsync(..)
                 | Slice::ReleaseDiskGate => return Err("unexpected process request"),
+                #[cfg(smp_scheduler_lab)]
+                Slice::ObserveDiskGate => return Err("unexpected process request"),
             }
         }
         if waiting.iter().any(Option::is_some)

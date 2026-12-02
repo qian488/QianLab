@@ -10,6 +10,7 @@ global _start
 %define SAMPLE_COMPLETE 12
 %define PIPE_FDS (SHARED + 16)
 %define PIPE_BYTE (SHARED + 32)
+%define SWAP_DONE (SHARED + 36)
 
 %macro qcall 2-5 0, 0, int 0x80
     mov rdi, %2
@@ -89,12 +90,14 @@ _start:
     cmp dword [abs SHARED + 4], 1
     jne fail
 
+%ifndef CONCURRENT
     ; The waking thread ran alone in the preceding batch. This puts PID 1
     ; first in the next batch while the thread uses its whole time slice.
     qcall 38, 1
     expect 0
     qcall 38, 0
     expect 0
+%endif
     mov dword [abs SHARED + SAMPLE_COMPLETE], 1
     qcall 8, 2
     expect 21
@@ -115,6 +118,19 @@ _start:
 
     qcall 6, r14
     expect 0
+%ifdef CONCURRENT
+.release_swap:
+    qcall 42, 0
+    expect 0
+    cmp dword [abs SWAP_DONE], 1
+    je .swap_done
+    mov ecx, 65536
+.delay:
+    dec ecx
+    jnz .delay
+    jmp .release_swap
+.swap_done:
+%endif
     qcall 5, r13, PIPE_BYTE, 1
     expect 1
     cmp byte [abs PIPE_BYTE], 'P'
@@ -136,7 +152,11 @@ thread_entry:
     jne fail
     lock or dword [abs SHARED], 2
     wait_phase 0, 3
+%ifdef CONCURRENT
+    qcall 37, 0, 0, 0, syscall
+%else
     qcall 37, 0
+%endif
     mov r12, rax
 .produce:
     compute
@@ -179,6 +199,9 @@ child:
     mov al, 0x67
     repe scasb
     jne fail
+%ifdef CONCURRENT
+    mov dword [abs SWAP_DONE], 1
+%endif
     qcall 0, 'V'
 
     qcall 6, r13

@@ -1,8 +1,8 @@
 extern crate alloc;
 
-use alloc::rc::Rc;
+use crate::spin::SpinLock;
+use alloc::sync::Arc;
 use core::arch::{asm, global_asm};
-use core::cell::RefCell;
 use core::fmt::Write;
 use core::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, null_mut};
 
@@ -179,6 +179,7 @@ pub(crate) struct RemoteContext {
     frame: Context,
     root: u64,
     tls: u64,
+    runtime_before_slice: Option<u64>,
 }
 
 #[cfg(smp_scheduler_lab)]
@@ -195,12 +196,52 @@ pub(crate) struct RemoteSlice {
     remaining: u8,
     entry_stack: u64,
     event: RemoteEvent,
+    local_runtime_queries: u64,
 }
 
 #[cfg(smp_scheduler_lab)]
 impl RemoteSlice {
+    pub(crate) fn range_change(&self) -> Option<vmem::RangeChange> {
+        let (number, address) = self.syscall()?;
+        let length = self.frame.registers[SAVED_RSI];
+        match number {
+            14 => Some(vmem::RangeChange::Unmap { address, length }),
+            26 => Some(vmem::RangeChange::Protect {
+                address,
+                length,
+                prot: self.frame.registers[SAVED_RDX],
+            }),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn page_fault(&self) -> Option<(u64, u64)> {
+        match self.event {
+            RemoteEvent::Fault(Outcome::Fault {
+                vector: 14,
+                cr2: Some(address),
+                error,
+                ..
+            }) => Some((address, error)),
+            _ => None,
+        }
+    }
+
+    pub(crate) fn syscall(&self) -> Option<(u64, u64)> {
+        matches!(self.event, RemoteEvent::Syscall).then(|| {
+            (
+                self.frame.registers[SAVED_RAX],
+                self.frame.registers[SAVED_RDI],
+            )
+        })
+    }
+
     pub(crate) fn ticks(&self) -> u8 {
         self.quantum - self.remaining
+    }
+
+    pub(crate) fn local_runtime_queries(&self) -> u64 {
+        self.local_runtime_queries
     }
 
     pub(crate) fn entry_stack(&self) -> u64 {
@@ -234,9 +275,12 @@ enum RemoteEvent {
 #[cfg(smp_scheduler_lab)]
 struct RemoteRun {
     frame: *mut Context,
+    quantum: u8,
     remaining: u8,
     entry_stack: u64,
     event: Option<RemoteEvent>,
+    runtime_before_slice: Option<u64>,
+    local_runtime_queries: u64,
 }
 
 pub(crate) struct ProgramPath {
@@ -320,6 +364,8 @@ pub(crate) enum Slice {
     },
     ReadDiskAsync(ata::Read, ata::ReadMode),
     ReleaseDiskGate,
+    #[cfg(smp_scheduler_lab)]
+    ObserveDiskGate,
     Stopped(Outcome),
 }
 
@@ -403,19 +449,19 @@ impl PollRequest {
 }
 
 struct Image {
-    space: Rc<AddressSpace>,
+    space: Arc<AddressSpace>,
     context: Context,
     tls: u64,
 }
 
 struct AddressSpace {
     root: UserRoot,
-    regions: RefCell<vmem::Regions>,
+    regions: SpinLock<vmem::Regions>,
 }
 
 impl Image {
     fn release(self, memory: &mut Memory, pid: u64) {
-        if let Ok(space) = Rc::try_unwrap(self.space) {
+        if let Some(space) = Arc::into_inner(self.space) {
             memory.release_user_root(space.root);
             space.regions.into_inner().release(memory, pid);
         }
@@ -468,9 +514,9 @@ impl Image {
         let root = memory.create_user_root()?;
         match map(memory, &root) {
             Ok(stack) => Ok(Self {
-                space: Rc::new(AddressSpace {
+                space: Arc::new(AddressSpace {
                     root,
-                    regions: RefCell::default(),
+                    regions: SpinLock::new(vmem::Regions::default()),
                 }),
                 context: Context::initial(entry, stack),
                 tls: 0,
@@ -533,9 +579,9 @@ impl Task {
         let mut context = self.image.context.clone();
         context.registers[SAVED_RAX] = 0;
         let image = Image {
-            space: Rc::new(AddressSpace {
+            space: Arc::new(AddressSpace {
                 root,
-                regions: RefCell::new(self.image.space.regions.borrow().fork(memory)),
+                regions: SpinLock::new(self.image.space.regions.lock().fork(memory)),
             }),
             context,
             tls: self.image.tls,
@@ -571,7 +617,7 @@ impl Task {
         Ok(Self {
             files: self.files.clone(),
             ..Self::from_image(Image {
-                space: Rc::clone(&self.image.space),
+                space: Arc::clone(&self.image.space),
                 context: Context::initial(entry, stack),
                 tls,
             })
@@ -610,19 +656,35 @@ impl Task {
         self.image
             .space
             .regions
-            .borrow_mut()
+            .lock()
             .syscall(memory, self.user_root(), pid, call)
     }
 
+    /// The scheduler must retain this root and serialize its changes through ACK.
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) unsafe fn begin_live_change(
+        &self,
+        memory: &mut Memory,
+        change: vmem::RangeChange,
+    ) -> Result<vmem::LiveRange, i64> {
+        unsafe {
+            self.image
+                .space
+                .regions
+                .lock()
+                .begin_live_change(memory, self.user_root(), change)
+        }
+    }
+
     pub(crate) fn futex_key(&self, address: u64) -> Option<vmem::FutexKey> {
-        self.image.space.regions.borrow().futex_key(address)
+        self.image.space.regions.lock().futex_key(address)
     }
 
     pub(crate) fn swap_out(&self, memory: &mut Memory, disk: &mut ata::Disk, address: u64) -> i64 {
         self.image
             .space
             .regions
-            .borrow()
+            .lock()
             .swap_out(memory, disk, self.user_root(), address)
     }
 
@@ -636,7 +698,7 @@ impl Task {
         self.image
             .space
             .regions
-            .borrow()
+            .lock()
             .swap_in(memory, disk, self.user_root(), address, error)
     }
 
@@ -644,7 +706,7 @@ impl Task {
         self.image
             .space
             .regions
-            .borrow()
+            .lock()
             .swap_key(memory, self.user_root(), address, error)
     }
 
@@ -658,18 +720,18 @@ impl Task {
         self.image
             .space
             .regions
-            .borrow()
+            .lock()
             .swap_in_permissions(key.address)
     }
 
     pub(crate) fn file_page(&self, address: u64) -> Option<(crate::memory::BackingId, usize)> {
-        self.image.space.regions.borrow().file_page(address)
+        self.image.space.regions.lock().file_page(address)
     }
 
     pub(crate) fn anonymous_swap_candidate(&self, memory: &Memory, exclude: u64) -> Option<u64> {
-        let regions = self.image.space.regions.borrow();
+        let regions = self.image.space.regions.lock();
         let stack = self.image.context.rsp.saturating_sub(1) & !(PAGE as u64 - 1);
-        if Rc::strong_count(&self.image.space) != 1 {
+        if Arc::strong_count(&self.image.space) != 1 {
             return None;
         }
         let tls = self.image.tls & !(PAGE as u64 - 1);
@@ -686,7 +748,7 @@ impl Task {
         address: u64,
         error: u64,
     ) -> Option<(crate::memory::BackingId, u64, bool)> {
-        self.image.space.regions.borrow().disk_page(address, error)
+        self.image.space.regions.lock().disk_page(address, error)
     }
 
     pub(crate) fn resolve_page_fault(
@@ -702,7 +764,7 @@ impl Task {
         self.image
             .space
             .regions
-            .borrow()
+            .lock()
             .commit(memory, self.user_root(), pid, address, error)
     }
 
@@ -730,6 +792,15 @@ impl Task {
             frame: self.image.context.clone(),
             root: self.root(),
             tls: self.image.tls,
+            runtime_before_slice: None,
+        }
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn concurrent_context(&self) -> RemoteContext {
+        RemoteContext {
+            runtime_before_slice: Some(self.cpu_ticks),
+            ..self.remote_context()
         }
     }
 
@@ -741,6 +812,7 @@ impl Task {
         older_key_waiter: bool,
     ) -> Option<Slice> {
         self.cpu_ticks += u64::from(slice.ticks());
+        self.syscalls += slice.local_runtime_queries();
         self.image.context = slice.frame;
         match slice.event {
             RemoteEvent::Preempted(tick) => Some(Slice::Preempted {
@@ -982,6 +1054,8 @@ pub(crate) fn run(memory: &Memory, root: &UserRoot) -> Result<Outcome, &'static 
         | Slice::Dup2 { .. }
         | Slice::ReadDiskAsync(..)
         | Slice::ReleaseDiskGate => Err("a synchronous user program requested process work"),
+        #[cfg(smp_scheduler_lab)]
+        Slice::ObserveDiskGate => Err("a synchronous user program requested process work"),
     }
 }
 
@@ -1041,9 +1115,12 @@ pub(crate) unsafe fn run_remote(
     }
     let mut run = RemoteRun {
         frame: &raw mut context.frame,
+        quantum,
         remaining: quantum,
         entry_stack: 0,
         event: None,
+        runtime_before_slice: context.runtime_before_slice,
+        local_runtime_queries: 0,
     };
     (*entry).remote_run = &raw mut run;
     write_msr(FS_BASE, context.tls);
@@ -1059,6 +1136,7 @@ pub(crate) unsafe fn run_remote(
         remaining: run.remaining,
         entry_stack: run.entry_stack,
         event: run.event.ok_or("remote ring 3 returned without an event")?,
+        local_runtime_queries: run.local_runtime_queries,
     })
 }
 
@@ -1273,6 +1351,15 @@ extern "C" fn qian_user_dispatch(frame: *mut Context) -> bool {
     let entry = unsafe { current_cpu() };
     #[cfg(smp_scheduler_lab)]
     if let Some(run) = unsafe { (*entry).remote_run.as_mut() } {
+        // Syscall 37, field 0, reads only the executing task's recorded ticks.
+        // Include LAPIC ticks consumed since dispatch before resuming ring 3.
+        if frame.registers[SAVED_RAX] == 37 && frame.registers[SAVED_RDI] == 0 {
+            if let Some(prior_ticks) = run.runtime_before_slice {
+                frame.registers[SAVED_RAX] = prior_ticks + u64::from(run.quantum - run.remaining);
+                run.local_runtime_queries += 1;
+                return false;
+            }
+        }
         unsafe { run.stop(frame, RemoteEvent::Syscall) };
         return true;
     }
@@ -1580,6 +1667,10 @@ fn dispatch_syscall(frame: &mut Context, state: &mut RunState) -> bool {
                     mode,
                 ),
             );
+        }
+        #[cfg(smp_scheduler_lab)]
+        42 if state.process_calls && argument == 1 => {
+            return state.stop_at_syscall(frame, Slice::ObserveDiskGate);
         }
         42 if state.process_calls => return state.stop_at_syscall(frame, Slice::ReleaseDiskGate),
         23 | 43..=47 if state.process_calls => {

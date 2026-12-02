@@ -1,5 +1,5 @@
+use crate::spin::SpinLock;
 use core::alloc::{GlobalAlloc, Layout};
-use core::cell::UnsafeCell;
 use core::mem::{align_of, size_of};
 use core::ptr::null_mut;
 
@@ -13,13 +13,14 @@ struct FreeBlock {
     next: *mut FreeBlock,
 }
 
-struct KernelAllocator(UnsafeCell<*mut FreeBlock>);
+struct FreeList(*mut FreeBlock);
 
-// The boot CPU allocates outside interrupt handlers, which never allocate.
-unsafe impl Sync for KernelAllocator {}
+// The allocator lock guards the shared heap's free list.
+unsafe impl Send for FreeList {}
+struct KernelAllocator(SpinLock<FreeList>);
 
 #[global_allocator]
-static ALLOCATOR: KernelAllocator = KernelAllocator(UnsafeCell::new(null_mut()));
+static ALLOCATOR: KernelAllocator = KernelAllocator(SpinLock::new(FreeList(null_mut())));
 
 pub fn init() {
     unsafe {
@@ -28,7 +29,7 @@ pub fn init() {
             size: HEAP_SIZE,
             next: null_mut(),
         });
-        ALLOCATOR.0.get().write(block);
+        ALLOCATOR.0.lock().0 = block;
     }
 }
 
@@ -47,7 +48,8 @@ unsafe impl GlobalAlloc for KernelAllocator {
         let Some(layout) = block_layout(layout) else {
             return null_mut();
         };
-        let mut link = self.0.get();
+        let mut list = self.0.lock();
+        let mut link = &raw mut list.0;
         while !(*link).is_null() {
             let block = *link;
             let start = block as usize;
@@ -79,8 +81,9 @@ unsafe impl GlobalAlloc for KernelAllocator {
 
     unsafe fn dealloc(&self, address: *mut u8, layout: Layout) {
         let size = block_layout(layout).expect("allocated layout").size();
+        let mut list = self.0.lock();
         let mut previous: *mut FreeBlock = null_mut();
-        let mut next = *self.0.get();
+        let mut next = list.0;
         while !next.is_null() && (next as usize) < address as usize {
             previous = next;
             next = (*next).next;
@@ -94,7 +97,7 @@ unsafe impl GlobalAlloc for KernelAllocator {
         }
         if previous.is_null() {
             block.write(free);
-            *self.0.get() = block;
+            list.0 = block;
         } else if previous as usize + (*previous).size == address as usize {
             (*previous).size += free.size;
             (*previous).next = free.next;

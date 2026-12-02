@@ -6,7 +6,9 @@ kernel_addr equ 0x10000
 pml4 equ 0x1000
 pdpt equ 0x2000
 page_dir equ 0x3000
-stack_top equ 0x90000
+; QEMU PC reserves the conventional-memory area from 0x9fc00 for the BIOS.
+; Keep the boot CPU stack below it and above the kernel's 0x80000 link limit.
+stack_top equ 0x9f000
 memory_map equ 0x5000
 memory_entries equ memory_map + 16
 memory_entry_size equ 24

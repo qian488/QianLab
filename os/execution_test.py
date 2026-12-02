@@ -21,7 +21,7 @@ def verify(image, release, target_dir, qemu_monitor, wait_for, *, linker):
         with qemu_monitor(image(archive), folder / f"{name}.log",
                           folder / f"{name}.stderr.log", deterministic=True) as (_, process, logs):
             def complete():
-                lines = logs().splitlines()
+                lines = logs().split("\n")[:-1]
                 if any(line.startswith(("kernel panic:", "fs: error")) for line in lines):
                     raise RuntimeError("\n".join(lines))
                 return lines if any(line.startswith("fs: complete ") for line in lines) else None

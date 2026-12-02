@@ -61,6 +61,7 @@ static SHOOT_ROOT: AtomicU64 = AtomicU64::new(0);
 static SHOOT_VA: AtomicU64 = AtomicU64::new(0);
 static SHOOT_REQUEST: AtomicU32 = AtomicU32::new(0);
 static SHOOT_ACK: AtomicU32 = AtomicU32::new(0);
+static AP_MODE: AtomicU32 = AtomicU32::new(0);
 
 pub(crate) struct Scheduler {
     cpus: usize,
@@ -100,6 +101,10 @@ impl Scheduler {
 
     pub(crate) fn cpu_count(&self) -> usize {
         self.cpus
+    }
+
+    pub(crate) fn kernel_root(&self) -> u64 {
+        self.kernel_root
     }
 
     fn next_sequence(&mut self) -> u32 {
@@ -158,6 +163,14 @@ impl Scheduler {
 
 pub(super) fn ap_loop() -> ! {
     loop {
+        match AP_MODE.load(Ordering::Acquire) {
+            1 => super::concurrent::ap_loop(),
+            2 => crate::process::concurrent_ap(),
+            _ => {}
+        }
+        if super::shootdown::run_ap_command() {
+            continue;
+        }
         if MAILBOX.state.load(Ordering::Acquire) != DISPATCHED {
             core::hint::spin_loop();
             continue;
@@ -174,7 +187,11 @@ pub(super) fn ap_loop() -> ! {
     }
 }
 
-fn execute(context: RemoteContext, root: u64, quantum: u8) -> Result<RemoteSlice, &'static str> {
+pub(crate) fn execute(
+    context: RemoteContext,
+    root: u64,
+    quantum: u8,
+) -> Result<RemoteSlice, &'static str> {
     disarm_timer()?;
     if quantum != 0 {
         lapic_write(TIMER_DIVIDE, 0x3);
@@ -218,23 +235,39 @@ pub(crate) fn on_shootdown_ipi() {
 }
 
 pub(crate) fn run_scheduler_lab(
-    memory: &mut Memory,
+    mut memory: Memory,
     initramfs: &'static [u8],
 ) -> Result<(), &'static str> {
     let archive = alloc::boxed::Box::leak(alloc::boxed::Box::new(Archive::parse(initramfs)?));
     let mode = match archive.find("/etc/smp-scheduler-mode") {
         Ok(file) => file.data,
+        Err("initramfs file not found") if cfg!(smp_concurrent_default) => b"concurrent-process",
         Err("initramfs file not found") => b"process",
         Err(error) => return Err(error),
     };
-    let mut scheduler = Scheduler::start(memory)?;
+    let mut scheduler = Scheduler::start(&mut memory)?;
     let before = memory.available_pages();
+    let concurrent = mode.starts_with(b"concurrent");
     match mode {
-        b"pinned" => execution_lab(memory, archive, &mut scheduler, false)?,
-        b"migrate" => execution_lab(memory, archive, &mut scheduler, true)?,
+        b"concurrent" | b"concurrent-gate" | b"concurrent-migrate" | b"concurrent-stress" => {
+            memory = super::concurrent::run_lab(memory, archive, &scheduler, mode)?;
+        }
+        b"concurrent-shootdown" => super::shootdown::run_lab(&mut memory, archive, &mut scheduler)?,
+        b"concurrent-process" => {
+            let init = load_task(&mut memory, archive, "/bin/init")?;
+            AP_MODE.store(2, Ordering::Release);
+            let (returned, result) =
+                crate::process::run_concurrent(memory, init, archive, &scheduler);
+            memory = returned;
+            if !matches!(result?, Outcome::Exit { status: 0, .. }) {
+                return Err("concurrent init failed");
+            }
+        }
+        b"pinned" => execution_lab(&mut memory, archive, &mut scheduler, false)?,
+        b"migrate" => execution_lab(&mut memory, archive, &mut scheduler, true)?,
         b"shootdown" | b"shootdown-delayed" | b"shootdown-timeout" => {
             shootdown_lab(
-                memory,
+                &mut memory,
                 archive,
                 &mut scheduler,
                 mode == b"shootdown-delayed",
@@ -242,9 +275,9 @@ pub(crate) fn run_scheduler_lab(
             )?;
         }
         b"process" => {
-            let init = load_task(memory, archive, "/bin/init")?;
+            let init = load_task(&mut memory, archive, "/bin/init")?;
             if !matches!(
-                crate::process::run_smp(memory, init, archive, &mut scheduler)?,
+                crate::process::run_smp(&mut memory, init, archive, &mut scheduler)?,
                 Outcome::Exit { status: 0, .. }
             ) {
                 return Err("SMP init failed");
@@ -258,14 +291,23 @@ pub(crate) fn run_scheduler_lab(
     }
     writeln!(
         Serial,
-        "smp-sched: complete cpus={} pages-before={before} pages-after={after}",
+        "{}: complete cpus={} pages-before={before} pages-after={after}",
+        if concurrent {
+            "smp-concurrent"
+        } else {
+            "smp-sched"
+        },
         scheduler.cpus
     )
     .ok();
     Ok(())
 }
 
-fn load_task(
+pub(super) fn activate_concurrent() {
+    AP_MODE.store(1, Ordering::Release);
+}
+
+pub(super) fn load_task(
     memory: &mut Memory,
     archive: &Archive<'static>,
     path: &str,

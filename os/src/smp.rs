@@ -8,15 +8,42 @@ use crate::memory::Memory;
 use crate::Serial;
 
 #[cfg(smp_scheduler_lab)]
+mod concurrent;
+#[cfg(smp_scheduler_lab)]
 mod scheduler;
+#[cfg(smp_scheduler_lab)]
+mod shootdown;
+#[cfg(smp_scheduler_lab)]
+pub(crate) use crate::spin::SpinLock;
+#[cfg(smp_scheduler_lab)]
+pub(crate) use scheduler::execute as run_slice;
 #[cfg(smp_scheduler_lab)]
 pub(crate) use scheduler::on_shootdown_ipi;
 #[cfg(smp_scheduler_lab)]
 pub(crate) use scheduler::{run_scheduler_lab, Scheduler};
+#[cfg(smp_scheduler_lab)]
+pub(crate) use shootdown::on_range_ipi;
+#[cfg(smp_scheduler_lab)]
+pub(crate) use shootdown::RangeRequest;
 
 #[cfg(smp_scheduler_lab)]
 pub(crate) fn lapic_eoi() {
     lapic_write(LAPIC + 0xb0, 0);
+}
+
+#[cfg(smp_scheduler_lab)]
+pub(crate) fn notify(cpu: usize) -> Result<(), &'static str> {
+    send_interrupt(cpu as u32, 0xf4)
+}
+
+#[cfg(smp_scheduler_lab)]
+pub(crate) fn idle_when(idle: impl FnOnce() -> bool) {
+    unsafe { asm!("cli", options(nostack)) };
+    if idle() {
+        unsafe { asm!("sti", "hlt", options(nostack)) };
+    } else {
+        interrupts::enable();
+    }
 }
 
 const TRAMPOLINE: usize = 0x8000;

@@ -1,0 +1,475 @@
+use core::arch::asm;
+use core::cell::UnsafeCell;
+use core::fmt::Write;
+use core::mem::MaybeUninit;
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+
+use crate::initramfs::Archive;
+use crate::memory::{read_cr3, Memory, UserPageReplacement, PAGE_SIZE};
+use crate::user::{Outcome, RemoteSlice, Slice, Task};
+use crate::{interrupts, Serial};
+
+use super::scheduler::Scheduler;
+use super::{lapic_eoi, lapic_id, send_interrupt, wait_value};
+
+const VECTOR: u32 = 0xf5;
+const CONTROL: u64 = 0x6000_0000;
+const FIRST_PAGE: u64 = CONTROL + PAGE_SIZE;
+const SECOND_PAGE: u64 = FIRST_PAGE + PAGE_SIZE;
+const PAGES: u32 = 2;
+const WARM: u64 = 1;
+const REPLACED: u64 = 2;
+
+struct RequestSlot {
+    root: AtomicU64,
+    first: AtomicU64,
+    pages: AtomicU32,
+    pending: AtomicU32,
+    arrived: AtomicU32,
+    acknowledgement: AtomicU32,
+    invalidated: AtomicBool,
+    defer_ack: AtomicBool,
+}
+
+impl RequestSlot {
+    const fn new() -> Self {
+        Self {
+            root: AtomicU64::new(0),
+            first: AtomicU64::new(0),
+            pages: AtomicU32::new(0),
+            pending: AtomicU32::new(0),
+            arrived: AtomicU32::new(0),
+            acknowledgement: AtomicU32::new(0),
+            invalidated: AtomicBool::new(false),
+            defer_ack: AtomicBool::new(false),
+        }
+    }
+}
+
+// Each target has a single sender because the runtime supports two CPUs.
+static REQUESTS: [RequestSlot; 2] = [const { RequestSlot::new() }; 2];
+
+pub(crate) struct RangeRequest {
+    pub(crate) target: u32,
+    pub(crate) generation: u32,
+    slot: &'static RequestSlot,
+}
+
+impl RangeRequest {
+    pub(crate) fn for_peer(root: u64, first: u64, pages: u32) -> Result<Self, &'static str> {
+        Self::publish(root, first, pages, false)
+    }
+
+    /// Publish the range after its leaves have been updated. The caller must
+    /// retain the root, modified page tables and replaced frames until finish.
+    fn publish(root: u64, first: u64, pages: u32, defer_ack: bool) -> Result<Self, &'static str> {
+        let target = lapic_id() ^ 1;
+        let slot = &REQUESTS[target as usize];
+        if slot.pending.load(Ordering::Acquire) != 0
+            || root == 0
+            || !first.is_multiple_of(PAGE_SIZE)
+            || pages == 0
+            || first.checked_add(u64::from(pages) * PAGE_SIZE).is_none()
+        {
+            return Err("invalid or occupied range shootdown");
+        }
+        let generation = slot
+            .acknowledgement
+            .load(Ordering::Relaxed)
+            .checked_add(1)
+            .ok_or("range shootdown generation exhausted")?;
+        if read_cr3() == root {
+            invalidate_range(first, pages);
+        }
+        slot.root.store(root, Ordering::Relaxed);
+        slot.first.store(first, Ordering::Relaxed);
+        slot.pages.store(pages, Ordering::Relaxed);
+        slot.defer_ack.store(defer_ack, Ordering::Relaxed);
+        slot.pending.store(generation, Ordering::Release);
+        Ok(Self {
+            target,
+            generation,
+            slot,
+        })
+    }
+
+    pub(crate) fn send(&self) -> Result<(), &'static str> {
+        send_interrupt(self.target, VECTOR)
+    }
+
+    fn wait(&self) -> Result<(), &'static str> {
+        wait_value(
+            &self.slot.acknowledgement,
+            self.generation,
+            "range shootdown acknowledgement timed out",
+        )
+    }
+
+    pub(crate) fn finish(self) -> Result<bool, &'static str> {
+        self.wait()?;
+        let invalidated = self.slot.invalidated.load(Ordering::Relaxed);
+        self.slot.pending.store(0, Ordering::Release);
+        Ok(invalidated)
+    }
+}
+
+pub(crate) fn on_range_ipi() {
+    let slot = &REQUESTS[lapic_id() as usize];
+    let generation = slot.pending.load(Ordering::Acquire);
+    if generation != 0 && generation != slot.acknowledgement.load(Ordering::Relaxed) {
+        slot.arrived.store(generation, Ordering::Release);
+        if !slot.defer_ack.load(Ordering::Acquire) {
+            let invalidated = read_cr3() == slot.root.load(Ordering::Relaxed);
+            if invalidated {
+                invalidate_range(
+                    slot.first.load(Ordering::Relaxed),
+                    slot.pages.load(Ordering::Relaxed),
+                );
+            }
+            // QianOS uses no PCID and no global user translations. A different
+            // CR3 proves the CPU either flushed this root or never loaded it.
+            slot.invalidated.store(invalidated, Ordering::Relaxed);
+            slot.acknowledgement.store(generation, Ordering::Release);
+        }
+    }
+    lapic_eoi();
+}
+
+fn invalidate_range(first: u64, pages: u32) {
+    for index in 0..u64::from(pages) {
+        let address = first + index * PAGE_SIZE;
+        unsafe { asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags)) };
+    }
+}
+
+struct Replacement {
+    pages: [UserPageReplacement; 2],
+    root: u64,
+    phase: *const AtomicU64,
+}
+
+impl Replacement {
+    fn new(memory: &mut Memory, task: &Task, switched_root: bool) -> Result<Self, &'static str> {
+        let root = task.user_root();
+        unsafe {
+            memory
+                .map_user_page(root, CONTROL, true, false)?
+                .add(8)
+                .write(switched_root.into());
+            memory
+                .map_user_page(root, FIRST_PAGE, false, false)?
+                .write(0x35);
+            memory
+                .map_user_page(root, SECOND_PAGE, false, false)?
+                .write(0x4a);
+        }
+        let phase = unsafe { memory.smp_control_word(root, CONTROL)? };
+        let first = memory.smp_prepare_user_replacement(root, FIRST_PAGE, 0x6c)?;
+        let second = match memory.smp_prepare_user_replacement(root, SECOND_PAGE, 0x97) {
+            Ok(page) => page,
+            Err(error) => {
+                memory.smp_cancel_user_replacement(first);
+                return Err(error);
+            }
+        };
+        Ok(Self {
+            pages: [first, second],
+            root: task.root(),
+            phase,
+        })
+    }
+
+    fn wait_for_warm(&self) -> Result<(), &'static str> {
+        let phase = unsafe { &*self.phase };
+        let deadline = interrupts::ticks() + 100;
+        while phase.load(Ordering::Acquire) != WARM {
+            if interrupts::ticks() >= deadline {
+                return Err("remote task did not warm both range pages");
+            }
+            core::hint::spin_loop();
+        }
+        Ok(())
+    }
+
+    fn replace(self, memory: &mut Memory) -> Result<RangeEvidence, &'static str> {
+        let source = lapic_id();
+        let [first_page, second_page] = self.pages;
+        let first_page = unsafe { first_page.install() };
+        let second_page = unsafe { second_page.install() };
+        let first = first_page.physical_address();
+        let second = second_page.physical_address();
+        let request = RangeRequest::publish(self.root, FIRST_PAGE, PAGES, true)?;
+        let target = request.target;
+        let generation = request.generation;
+        let stale = request.slot.acknowledgement.load(Ordering::Acquire);
+        request.send()?;
+        wait_value(
+            &request.slot.arrived,
+            generation,
+            "range IPI did not arrive",
+        )?;
+        if request.wait().is_ok() {
+            return Err("deferred range IPI acknowledged before release");
+        }
+        let probe = memory.smp_allocate_page()?;
+        if probe == first || probe == second {
+            return Err("range allocated a frame before matching acknowledgement");
+        }
+        memory.smp_release_frame(probe);
+        request.slot.defer_ack.store(false, Ordering::Release);
+        request.send()?;
+        let invalidated = request.finish()?;
+        // Allocate both frames again to verify that this precise pair was
+        // unavailable until acknowledgement and is now back in the allocator.
+        unsafe {
+            memory.smp_release_detached_page(first_page);
+            memory.smp_release_detached_page(second_page);
+        }
+        let recycled_second = memory.smp_allocate_page()?;
+        let recycled_first = memory.smp_allocate_page()?;
+        if (recycled_first, recycled_second) != (first, second) {
+            return Err("range did not reap both revoked frames");
+        }
+        memory.smp_release_frame(recycled_first);
+        memory.smp_release_frame(recycled_second);
+        unsafe { &*self.phase }.store(REPLACED, Ordering::Release);
+        Ok(RangeEvidence {
+            source,
+            target,
+            generation,
+            invalidated,
+            stale,
+            first,
+            second,
+            probe,
+        })
+    }
+}
+
+struct RangeEvidence {
+    source: u32,
+    target: u32,
+    generation: u32,
+    invalidated: bool,
+    stale: u32,
+    first: u64,
+    second: u64,
+    probe: u64,
+}
+
+struct ApCommand {
+    replacement: Replacement,
+    memory: *mut Memory,
+}
+
+struct CommandSlot {
+    request: UnsafeCell<MaybeUninit<ApCommand>>,
+    reply: UnsafeCell<MaybeUninit<RangeEvidence>>,
+    state: AtomicU32,
+}
+
+// BSP publishes one request, AP consumes it once and publishes one result.
+unsafe impl Sync for CommandSlot {}
+
+const IDLE: u32 = 0;
+const DISPATCHED: u32 = 1;
+const STOPPED: u32 = 2;
+static COMMAND: CommandSlot = CommandSlot {
+    request: UnsafeCell::new(MaybeUninit::uninit()),
+    reply: UnsafeCell::new(MaybeUninit::uninit()),
+    state: AtomicU32::new(IDLE),
+};
+
+static RECIPROCAL_ROOTS: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static RECIPROCAL_START: AtomicBool = AtomicBool::new(false);
+static RECIPROCAL_READY: AtomicU32 = AtomicU32::new(0);
+static RECIPROCAL_DONE: AtomicU32 = AtomicU32::new(0);
+static RECIPROCAL_AP_GENERATION: AtomicU32 = AtomicU32::new(0);
+
+pub(super) fn run_ap_command() -> bool {
+    if RECIPROCAL_START.swap(false, Ordering::AcqRel) {
+        let generation = reciprocal(1).unwrap_or_else(|error| lab_halt(error));
+        RECIPROCAL_AP_GENERATION.store(generation, Ordering::Release);
+        return true;
+    }
+    if COMMAND.state.load(Ordering::Acquire) != DISPATCHED {
+        return false;
+    }
+    let command = unsafe { (*COMMAND.request.get()).assume_init_read() };
+    // The BSP only runs a copied user frame until this reply relinquishes
+    // the exclusive borrow of Memory. The fixture also retains the task root.
+    let memory = unsafe { &mut *command.memory };
+    let evidence = command
+        .replacement
+        .wait_for_warm()
+        .and_then(|()| command.replacement.replace(memory))
+        .unwrap_or_else(|error| lab_halt(error));
+    unsafe { (*COMMAND.reply.get()).write(evidence) };
+    COMMAND.state.store(STOPPED, Ordering::Release);
+    true
+}
+
+fn reciprocal(cpu: usize) -> Result<u32, &'static str> {
+    // Each side stays on its own root until both acknowledgements complete.
+    // The BSP keeps both roots mapped and alive throughout this exchange.
+    let kernel_root = read_cr3();
+    let own_root = RECIPROCAL_ROOTS[cpu].load(Ordering::Relaxed);
+    let target_root = RECIPROCAL_ROOTS[cpu ^ 1].load(Ordering::Relaxed);
+    unsafe { asm!("mov cr3, {}", in(reg) own_root, options(nostack, preserves_flags)) };
+    let result = (|| {
+        let request = RangeRequest::publish(target_root, FIRST_PAGE, PAGES, false)?;
+        let generation = request.generation;
+        RECIPROCAL_READY.fetch_or(1 << cpu, Ordering::Release);
+        wait_value(&RECIPROCAL_READY, 3, "both range IPIs were not published")?;
+        request.send()?;
+        if !request.finish()? {
+            return Err("reciprocal IPI missed the active target root");
+        }
+        RECIPROCAL_DONE.fetch_or(1 << cpu, Ordering::Release);
+        wait_value(&RECIPROCAL_DONE, 3, "both range IPIs were not acknowledged")?;
+        Ok(generation)
+    })();
+    unsafe { asm!("mov cr3, {}", in(reg) kernel_root, options(nostack, preserves_flags)) };
+    result
+}
+
+fn reciprocal_lab(memory: &mut Memory, executable: &[u8]) -> Result<(), &'static str> {
+    let bsp = Task::from_elf(memory, executable)?;
+    let ap = match Task::from_elf(memory, executable) {
+        Ok(task) => task,
+        Err(error) => {
+            bsp.release(memory);
+            return Err(error);
+        }
+    };
+    RECIPROCAL_ROOTS[0].store(bsp.root(), Ordering::Relaxed);
+    RECIPROCAL_ROOTS[1].store(ap.root(), Ordering::Relaxed);
+    RECIPROCAL_START.store(true, Ordering::Release);
+    let bsp_generation = reciprocal(0).unwrap_or_else(|error| lab_halt(error));
+    let deadline = interrupts::ticks() + 100;
+    let ap_generation = loop {
+        let generation = RECIPROCAL_AP_GENERATION.load(Ordering::Acquire);
+        if generation != 0 {
+            break generation;
+        }
+        if interrupts::ticks() >= deadline {
+            lab_halt("AP did not leave the reciprocal range root");
+        }
+        core::hint::spin_loop();
+    };
+    ap.release(memory);
+    bsp.release(memory);
+    writeln!(Serial, "smp-range: reciprocal generation-0={ap_generation} generation-1={bsp_generation} ack=invlpg").ok();
+    Ok(())
+}
+
+pub(super) fn run_lab(
+    memory: &mut Memory,
+    archive: &Archive<'static>,
+    scheduler: &mut Scheduler,
+) -> Result<(), &'static str> {
+    if scheduler.cpu_count() != 2 {
+        return Err("range shootdown requires two CPUs");
+    }
+    let executable = archive.find("/bin/shootdown-range")?.data;
+    for (source, switched_root) in [(0, false), (1, false), (0, true)] {
+        let mut task = Task::from_elf(memory, executable)?;
+        let replacement = match Replacement::new(memory, &task, switched_root) {
+            Ok(replacement) => replacement,
+            Err(error) => {
+                task.release(memory);
+                return Err(error);
+            }
+        };
+        let context = task.remote_context();
+        let (evidence, stopped) = if source == 0 {
+            scheduler
+                .dispatch_ap(context, 0)
+                .unwrap_or_else(|error| lab_halt(error));
+            if switched_root {
+                let stopped = scheduler
+                    .collect_ap()
+                    .unwrap_or_else(|error| lab_halt(error));
+                if stopped.entry_vector() != 0x81
+                    || task.complete_remote(memory, stopped, false).is_some()
+                {
+                    lab_halt("range fixture did not switch to the kernel root");
+                }
+            }
+            replacement
+                .wait_for_warm()
+                .unwrap_or_else(|error| lab_halt(error));
+            let evidence = replacement
+                .replace(memory)
+                .unwrap_or_else(|error| lab_halt(error));
+            if switched_root {
+                scheduler
+                    .dispatch_ap(task.remote_context(), 0)
+                    .unwrap_or_else(|error| lab_halt(error));
+            }
+            (
+                evidence,
+                scheduler
+                    .collect_ap()
+                    .unwrap_or_else(|error| lab_halt(error)),
+            )
+        } else {
+            assert_eq!(COMMAND.state.load(Ordering::Acquire), IDLE);
+            unsafe {
+                (*COMMAND.request.get()).write(ApCommand {
+                    replacement,
+                    memory,
+                });
+            }
+            COMMAND.state.store(DISPATCHED, Ordering::Release);
+            let stopped = scheduler
+                .run_local(context, 0)
+                .unwrap_or_else(|error| lab_halt(error));
+            wait_value(&COMMAND.state, STOPPED, "AP range command did not finish")
+                .unwrap_or_else(|error| lab_halt(error));
+            let evidence = unsafe { (*COMMAND.reply.get()).assume_init_read() };
+            COMMAND.state.store(IDLE, Ordering::Release);
+            (evidence, stopped)
+        };
+        let outcome = check_user_reads(memory, &mut task, stopped);
+        task.release(memory);
+        outcome?;
+        if evidence.invalidated == switched_root {
+            return Err("range shootdown used an unexpected CR3 path");
+        }
+        let RangeEvidence {
+            source,
+            target,
+            generation,
+            invalidated,
+            stale,
+            first,
+            second,
+            probe,
+        } = evidence;
+        let ack = if invalidated { "invlpg" } else { "cr3" };
+        writeln!(Serial, "smp-range: held source={source} target={target} generation={generation} stale={stale} first={first:#x} second={second:#x} probe={probe:#x}").ok();
+        writeln!(Serial, "smp-range: reaped source={source} target={target} generation={generation} first={first:#x} second={second:#x}").ok();
+        writeln!(Serial, "smp-range: complete source={source} target={target} generation={generation} pages={PAGES} ack={ack} reads=2").ok();
+    }
+    reciprocal_lab(memory, executable)
+}
+
+fn check_user_reads(
+    memory: &Memory,
+    task: &mut Task,
+    stopped: RemoteSlice,
+) -> Result<(), &'static str> {
+    if matches!(
+        task.complete_remote(memory, stopped, false),
+        Some(Slice::Stopped(Outcome::Exit { status: 0, .. }))
+    ) {
+        return Ok(());
+    }
+    Err("user task did not observe both new range pages")
+}
+
+fn lab_halt(error: &str) -> ! {
+    writeln!(Serial, "smp-range: error {error}").ok();
+    crate::halt()
+}

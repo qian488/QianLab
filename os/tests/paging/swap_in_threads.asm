@@ -47,14 +47,20 @@ _start:
     mov al, 0xa6
     rep stosb
 
-    ; Start both readers before swapping, then yield to them by waiting.
+%ifdef CONCURRENT
+    ; The AP can run a newly created thread before this parent resumes.
+    syscall 28, TARGET
+    expect 0
+%endif
     thread first_reader, first_stack_top, 2
     thread second_reader, second_stack_top, 3
 %if CHANGE = JOIN
     thread gate_helper, gate_stack_top, 4
 %endif
+%ifndef CONCURRENT
     syscall 28, TARGET
     expect 0
+%endif
     syscall 8, 2
 %if CHANGE = PROTECT
     expect -5
@@ -73,6 +79,11 @@ _start:
 
 first_reader:
     mov r15d, 207
+%ifdef CONCURRENT
+    ; Both readers use the AP queue. This reader keeps priority until faulting.
+    syscall 36, 1, 2
+    expect 0
+%endif
     syscall 0, 'R'
     mov edi, TARGET
     mov ecx, PAGE
@@ -99,6 +110,13 @@ second_reader:
     expect 0
     syscall 0, 'P'
 %elif CHANGE = REMAP
+%ifdef CONCURRENT
+    ; Wait for the first IRQ for the old page before changing its mapping.
+.wait_irq:
+    syscall 42, 1
+    cmp rax, 1
+    jne .wait_irq
+%endif
     syscall 14, TARGET, PAGE
     expect 0
     syscall 13, TARGET, PAGE, 3

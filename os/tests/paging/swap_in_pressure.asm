@@ -10,6 +10,10 @@ global _start
     %define DONOR 0
 %endif
 
+%ifndef RESERVED_FRAMES
+    %define RESERVED_FRAMES 0
+%endif
+
 %define PAGE 4096
 %define TARGET 0x40010000
 %define CLEAN 0x40011000
@@ -17,6 +21,7 @@ global _start
 %define DONOR_VALUE 0x82
 %define FILLER 0x50000000
 %define REGION_SPAN 0x200000
+%define FILLER_TAIL (21 - RECLAIM - DONOR - RESERVED_FRAMES)
 
 %macro syscall 2-4 0, 0
     mov rdi, %2
@@ -56,7 +61,7 @@ _start:
 .region:
     cmp r12d, 1
     jne .reserve
-    mov r14d, 21 - RECLAIM - DONOR
+    mov r14d, FILLER_TAIL
 .reserve:
     mov esi, r14d
     shl esi, 12
@@ -114,7 +119,7 @@ _start:
     syscall 0, 'D'
 %if DONOR
     ; Free one filler range before faulting the donor back from slot one.
-    syscall 14, FILLER + 3 * REGION_SPAN, (21 - DONOR) * PAGE
+    syscall 14, FILLER + 3 * REGION_SPAN, FILLER_TAIL * PAGE
     expect 0
     mov edi, DONOR_ADDRESS
     mov ecx, PAGE

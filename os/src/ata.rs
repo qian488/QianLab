@@ -390,6 +390,8 @@ fn write_sector(lba: u32, buffer: &[u8; SECTOR_SIZE]) -> Result<u8, Failure> {
 
 fn wait_status(drq: bool, check_error: bool) -> Result<u8, Failure> {
     let started = interrupts::ticks();
+    #[cfg(smp_scheduler_lab)]
+    let runs_on_ap = (core::arch::x86_64::__cpuid(1).ebx >> 24) != 0;
     loop {
         let tick = interrupts::ticks();
         let status = inb(CONTROL);
@@ -410,8 +412,13 @@ fn wait_status(drq: bool, check_error: bool) -> Result<u8, Failure> {
         if tick.wrapping_sub(started) >= STATUS_TIMEOUT_TICKS {
             return Err(Failure::Timeout(status));
         }
-        // These commands run on the boot CPU with the PIT enabled. While the
-        // device is busy, let the next tick wake us for another status check.
+        // The PIT advances the timeout for either CPU, but it only interrupts
+        // the BSP. A synchronous command running on the AP must poll.
+        #[cfg(smp_scheduler_lab)]
+        if runs_on_ap {
+            core::hint::spin_loop();
+            continue;
+        }
         interrupts::idle_until_event(false, Some(tick));
     }
 }

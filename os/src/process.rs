@@ -14,8 +14,12 @@ use crate::user::{FileCall, Outcome, PollRequest, Slice, Task, MAX_POLL_FDS};
 use crate::vmem::{self, FutexKey};
 use crate::{interrupts, journal, Serial};
 
+#[cfg(smp_scheduler_lab)]
+mod concurrent;
 mod swap;
 mod sync;
+#[cfg(smp_scheduler_lab)]
+pub(crate) use concurrent::{concurrent_ap, run_concurrent};
 
 pub(crate) const CAPACITY: usize = 8;
 const INIT_PID: u64 = 1;
@@ -38,6 +42,16 @@ enum State {
     Ready,
     #[cfg(smp_scheduler_lab)]
     BatchStopped,
+    #[cfg(smp_scheduler_lab)]
+    Running {
+        cpu: usize,
+        sequence: u64,
+    },
+    #[cfg(smp_scheduler_lab)]
+    TrapPending {
+        cpu: usize,
+        sequence: u64,
+    },
     WaitingKey(u64),
     WaitingDisk {
         ticket: u64,
@@ -94,6 +108,12 @@ struct Processes {
     synchronization: sync::Synchronization,
     #[cfg(smp_scheduler_lab)]
     batch_sequence: u64,
+    #[cfg(smp_scheduler_lab)]
+    concurrent: Option<concurrent::ProcessCpus>,
+    #[cfg(smp_scheduler_lab)]
+    disk_completion: Option<(u64, Result<usize, i64>)>,
+    #[cfg(smp_scheduler_lab)]
+    observe_disk_gate: bool,
 }
 
 pub(crate) fn run(
@@ -126,53 +146,106 @@ fn run_with_scheduler(
     archive: &'static Archive<'static>,
     #[cfg(smp_scheduler_lab)] scheduler: Option<&mut Scheduler>,
 ) -> Result<Outcome, &'static str> {
-    let swap_in_mode = match swap::Mode::from_archive(archive) {
-        Ok(mode) => mode,
-        Err(error) => {
-            init.release_process(memory, INIT_PID);
-            return Err(error);
-        }
-    };
-    let mut processes = Processes {
-        slots: [const { None }; CAPACITY],
-        next_pid: INIT_PID + 1,
-        next_reader: 0,
-        next_disk: 1,
-        next_futex: 0,
-        cursor: 0,
-        archive,
-        pipes: Pipes::default(),
-        files: OpenFiles::default(),
-        disk: Disk::default(),
-        pressure_swap: false,
-        swap_in_mode,
-        reclaim_policy: ReclaimPolicy::default(),
-        synchronization: sync::Synchronization::default(),
-        #[cfg(smp_scheduler_lab)]
-        batch_sequence: 0,
-    };
-    processes.slots[0] = Some(Process::new(INIT_PID, 0, init));
+    let mut processes = Processes::new(memory, init, archive)?;
     let result = processes.schedule(
         memory,
         #[cfg(smp_scheduler_lab)]
         scheduler,
     );
-    processes.disk.abort_read();
-    for process in processes.slots.into_iter().flatten() {
-        if let Some(task) = process.task {
-            release_task(
-                &mut processes.pipes,
-                &mut processes.files,
-                memory,
-                task,
-                process.pid,
-            );
-            if process.pid != INIT_PID {
-                writeln!(Serial, "process: cleanup pid={}", process.pid).ok();
+    processes.cleanup(memory);
+    result
+}
+
+impl Processes {
+    fn new(
+        memory: &mut Memory,
+        init: Task,
+        archive: &'static Archive<'static>,
+    ) -> Result<Self, &'static str> {
+        let swap_in_mode = match swap::Mode::from_archive(archive) {
+            Ok(mode) => mode,
+            Err(error) => {
+                init.release_process(memory, INIT_PID);
+                return Err(error);
+            }
+        };
+        let mut processes = Self {
+            slots: [const { None }; CAPACITY],
+            next_pid: INIT_PID + 1,
+            next_reader: 0,
+            next_disk: 1,
+            next_futex: 0,
+            cursor: 0,
+            archive,
+            pipes: Pipes::default(),
+            files: OpenFiles::default(),
+            disk: Disk::default(),
+            pressure_swap: false,
+            swap_in_mode,
+            reclaim_policy: ReclaimPolicy::default(),
+            synchronization: sync::Synchronization::default(),
+            #[cfg(smp_scheduler_lab)]
+            batch_sequence: 0,
+            #[cfg(smp_scheduler_lab)]
+            concurrent: None,
+            #[cfg(smp_scheduler_lab)]
+            disk_completion: None,
+            #[cfg(smp_scheduler_lab)]
+            observe_disk_gate: archive.find("/etc/observe-disk-gate").is_ok(),
+        };
+        processes.slots[0] = Some(Process::new(INIT_PID, 0, init));
+        Ok(processes)
+    }
+
+    fn cleanup(mut self, memory: &mut Memory) {
+        self.disk.abort_read();
+        for process in self.slots.into_iter().flatten() {
+            if let Some(task) = process.task {
+                release_task(&mut self.pipes, &mut self.files, memory, task, process.pid);
+                if process.pid != INIT_PID {
+                    writeln!(Serial, "process: cleanup pid={}", process.pid).ok();
+                }
             }
         }
     }
-    result
+
+    fn active_roots(&self) -> [Option<u64>; 2] {
+        #[cfg(smp_scheduler_lab)]
+        if let Some(cpus) = self.concurrent.as_ref() {
+            return cpus.roots;
+        }
+        [None; 2]
+    }
+
+    fn has_waiters(&self) -> bool {
+        #[cfg(smp_scheduler_lab)]
+        if self.concurrent.is_some()
+            && self
+                .slots
+                .iter()
+                .flatten()
+                .any(|process| process.state.disk_ticket().is_some())
+        {
+            return true;
+        }
+        self.has_futex_deadlines()
+            || self.has_mutex_deadlines()
+            || self.has_timed_poll()
+            || self.oldest_reader().is_some()
+            || self.disk.busy()
+    }
+
+    fn has_address_space_owner(&self, root: u64) -> bool {
+        self.active_roots().contains(&Some(root))
+    }
+
+    fn queue_disk_read(&self) -> bool {
+        #[cfg(smp_scheduler_lab)]
+        if self.concurrent.is_some() {
+            return true;
+        }
+        self.disk.busy()
+    }
 }
 
 fn release_task(
@@ -232,21 +305,10 @@ impl Processes {
         loop {
             let tick = interrupts::ticks();
             self.service_disk(memory);
-            while let Some((index, outcome)) =
-                self.slots.iter().enumerate().find_map(|(index, slot)| {
-                    let process = slot.as_ref()?;
-                    let State::PageReadFailed(address) = process.state else {
-                        return None;
-                    };
-                    let task = process.task.as_ref().expect("faulting task");
-                    Some((index, task.disk_page_failure(address)))
-                })
-            {
-                if index == 0 {
-                    Self::log_outcome(INIT_PID, &outcome);
+            while let Some((index, outcome)) = self.next_page_read_failure() {
+                if let Some(outcome) = self.finish_process(memory, index, outcome) {
                     return Ok(outcome);
                 }
-                self.finish_child(memory, index, outcome);
             }
             self.wake_futex_timeouts(tick);
             self.wake_mutex_timeouts(tick);
@@ -255,14 +317,14 @@ impl Processes {
             self.wake_poll_waiters(memory, interrupts::ticks());
             let older_reader = self.oldest_reader().is_some();
             let Some(index) = self.next_ready() else {
+                if !self.has_waiters() {
+                    return Err("process table has no runnable process or device waiter");
+                }
                 let timer_sample = (self.has_futex_deadlines()
                     || self.has_mutex_deadlines()
                     || self.has_timed_poll()
                     || self.disk.busy())
                 .then_some(tick);
-                if !older_reader && timer_sample.is_none() {
-                    return Err("process table has no runnable process or device waiter");
-                }
                 interrupts::idle_until_io(older_reader, timer_sample, self.disk.busy());
                 continue;
             };
@@ -280,10 +342,23 @@ impl Processes {
         }
     }
 
+    fn next_page_read_failure(&self) -> Option<(usize, Outcome)> {
+        self.slots.iter().enumerate().find_map(|(index, slot)| {
+            let process = slot.as_ref()?;
+            let State::PageReadFailed(address) = process.state else {
+                return None;
+            };
+            let task = process.task.as_ref().expect("faulting task");
+            (!self.has_address_space_owner(task.root()))
+                .then(|| (index, task.disk_page_failure(address)))
+        })
+    }
+
     fn handle_slice(&mut self, memory: &mut Memory, index: usize, event: Slice) -> Option<Outcome> {
         if let Slice::Stopped(outcome) = event {
             return self.handle_stopped(memory, index, outcome);
         }
+        let disk_queued = matches!(event, Slice::ReadDiskAsync(..)) && self.queue_disk_read();
         let current = self.slots[index].as_mut().expect("ready process");
         let task = current.task.as_mut().expect("ready task");
         match event {
@@ -395,7 +470,7 @@ impl Processes {
             Slice::Dup2 { old, new } => self.duplicate_descriptor(index, old, new),
             Slice::ReadDiskAsync(read, mode) => {
                 let ticket = Self::take_disk_ticket(&mut self.next_disk);
-                if !self.disk.busy() {
+                if !disk_queued {
                     if let Err(error) = self.disk.begin_read(ticket, read.lba, read.sectors, mode) {
                         current.reply(error);
                         return None;
@@ -416,6 +491,15 @@ impl Processes {
                 )
                 .ok();
             }
+            #[cfg(smp_scheduler_lab)]
+            Slice::ObserveDiskGate if self.observe_disk_gate => {
+                current.reply(i64::from(self.disk.gated_read_ready()));
+            }
+            #[cfg(smp_scheduler_lab)]
+            Slice::ObserveDiskGate => {
+                self.disk.release_gate();
+                current.reply(0);
+            }
             Slice::ReleaseDiskGate => {
                 self.disk.release_gate();
                 current.reply(0);
@@ -431,7 +515,6 @@ impl Processes {
         index: usize,
         outcome: Outcome,
     ) -> Option<Outcome> {
-        let pid = self.slots[index].as_ref().expect("stopped process").pid;
         if let Outcome::Fault {
             vector: 14,
             error,
@@ -445,6 +528,16 @@ impl Processes {
                 return None;
             }
         }
+        self.finish_process(memory, index, outcome)
+    }
+
+    fn finish_process(
+        &mut self,
+        memory: &mut Memory,
+        index: usize,
+        outcome: Outcome,
+    ) -> Option<Outcome> {
+        let pid = self.slots[index].as_ref().expect("stopped process").pid;
         if pid == INIT_PID {
             Self::log_outcome(INIT_PID, &outcome);
             Some(outcome)
@@ -551,6 +644,12 @@ impl Processes {
             result.entry_vector()
         )
         .ok();
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    fn record_concurrent_stop(&mut self, index: usize, ticks: u8) {
+        self.slots[index].as_mut().expect("stopped process").state = State::BatchStopped;
+        self.charge_slice(index, u64::from(ticks));
     }
 
     #[cfg(smp_scheduler_lab)]
@@ -674,6 +773,12 @@ impl Processes {
             .filter_map(|proc| proc.task.as_ref());
         let mut count = 0;
         for root in tasks.map(Task::user_root) {
+            // An active address space may retain a translation to a clean
+            // cache frame. Excluding its aliases also excludes that frame by
+            // the file cache's alias/reference count check.
+            if self.has_address_space_owner(root.physical_address()) {
+                continue;
+            }
             if roots[..count]
                 .iter()
                 .flatten()
@@ -702,6 +807,9 @@ impl Processes {
                 continue;
             }
             let Some(task) = &process.task else { continue };
+            if self.has_address_space_owner(task.root()) {
+                continue;
+            }
             let excluded = if task.root() == fault_root {
                 fault_page
             } else {
@@ -922,8 +1030,16 @@ impl Processes {
     }
 
     fn service_disk(&mut self, memory: &mut Memory) {
+        #[cfg(smp_scheduler_lab)]
+        if let Some((ticket, result)) = self.disk_completion.take() {
+            if !self.publish_disk_read(memory, ticket, result) {
+                return;
+            }
+        }
         if let Some((ticket, result)) = self.disk.poll_read() {
-            self.finish_disk_read(memory, ticket, result);
+            if !self.publish_disk_read(memory, ticket, result) {
+                return;
+            }
         }
 
         while !self.disk.busy() {
@@ -967,9 +1083,43 @@ impl Processes {
             };
             match self.disk.begin_read(ticket, lba, sectors, mode) {
                 Ok(()) => break,
-                Err(error) => self.finish_disk_read(memory, ticket, Err(error)),
+                Err(error) if !self.publish_disk_read(memory, ticket, Err(error)) => break,
+                Err(_) => {}
             }
         }
+    }
+
+    fn publish_disk_read(
+        &mut self,
+        memory: &mut Memory,
+        ticket: u64,
+        result: Result<usize, i64>,
+    ) -> bool {
+        #[cfg(smp_scheduler_lab)]
+        if self
+            .active_roots()
+            .into_iter()
+            .flatten()
+            .any(|root| self.disk_wait_uses_root(ticket, root))
+        {
+            // The disk buffer stays reserved until all matching roots stop.
+            // Dispatch skips those roots while this completion is pending.
+            self.disk_completion = Some((ticket, result));
+            return false;
+        }
+        self.finish_disk_read(memory, ticket, result);
+        true
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    fn disk_wait_uses_root(&self, ticket: u64, root: u64) -> bool {
+        self.slots.iter().flatten().any(|process| {
+            process.state.disk_ticket() == Some(ticket)
+                && process
+                    .task
+                    .as_ref()
+                    .is_some_and(|task| task.root() == root)
+        })
     }
 
     fn finish_disk_read(&mut self, memory: &mut Memory, ticket: u64, result: Result<usize, i64>) {
@@ -1163,15 +1313,10 @@ impl Processes {
             process.reply(EINVAL);
             return;
         };
-        let mut value = [0; 4];
-        if memory
-            .copy_from_task(task.user_root(), address, &mut value)
-            .is_err()
-        {
+        let Ok(actual) = read_futex_word(memory, task.user_root(), address) else {
             process.reply(EFAULT);
             return;
-        }
-        let actual = u32::from_le_bytes(value);
+        };
         let pid = process.pid;
         if actual != expected {
             process.reply(EAGAIN);
@@ -1198,8 +1343,8 @@ impl Processes {
             .ok();
             return;
         }
-        // This scheduler runs on one CPU. No user writer or futex wake can
-        // run between reading the word and marking the caller as waiting.
+        // The process lock keeps a remote wake from crossing this read/wait
+        // transition. The user word can still change on a different CPU.
         process.state = State::WaitingFutex {
             key: FutexKey { object, offset },
             ticket: self.next_futex,
@@ -1557,10 +1702,15 @@ impl Processes {
     }
 
     fn wake_poll_waiters(&mut self, memory: &mut Memory, now: u64) {
+        let active_roots = self.active_roots();
         for process in self.slots.iter_mut().flatten() {
             let State::WaitingPoll(request) = process.state else {
                 continue;
             };
+            let root = process.task.as_ref().expect("poll waiter").root();
+            if active_roots.contains(&Some(root)) {
+                continue;
+            }
             if let Some(result) = Self::poll_ready(&self.pipes, memory, process, request, now) {
                 let pid = process.pid;
                 process.reply(result);
@@ -1643,6 +1793,7 @@ impl Processes {
     fn wake_pipe_waiters(&mut self, memory: &mut Memory) {
         // One transfer may make the opposite operation possible. Retest waiters
         // until a full pass leaves them unchanged. Each completion removes a waiter.
+        let active_roots = self.active_roots();
         loop {
             let mut completed = false;
             for process in self.slots.iter_mut().flatten() {
@@ -1650,6 +1801,9 @@ impl Processes {
                     continue;
                 };
                 let task = process.task.as_ref().expect("waiting task");
+                if active_roots.contains(&Some(task.root())) {
+                    continue;
+                }
                 if let Some(result) =
                     self.pipes
                         .transfer(memory, task.user_root(), process.pid, request)
@@ -1759,5 +1913,18 @@ impl Processes {
             }
         }
         .ok();
+    }
+}
+
+fn read_futex_word(memory: &Memory, root: &UserRoot, address: u64) -> Result<u32, ()> {
+    #[cfg(smp_scheduler_lab)]
+    {
+        memory.read_futex_word(root, address)
+    }
+    #[cfg(not(smp_scheduler_lab))]
+    {
+        let mut word = [0; 4];
+        memory.copy_from_task(root, address, &mut word)?;
+        Ok(u32::from_le_bytes(word))
     }
 }

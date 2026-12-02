@@ -1,6 +1,9 @@
 use core::{cmp::Reverse, fmt::Write};
 
-use super::{Process, Processes, State, CAPACITY, EAGAIN, EFAULT, EINVAL, ETIMEDOUT, INIT_PID};
+use super::{
+    read_futex_word, Process, Processes, State, CAPACITY, EAGAIN, EFAULT, EINVAL, ETIMEDOUT,
+    INIT_PID,
+};
 use crate::interrupts;
 use crate::memory::Memory;
 use crate::user::SyncCall;
@@ -111,23 +114,41 @@ impl Synchronization {
 }
 
 impl Processes {
+    pub(super) fn mapping_has_local_mutex_owner(&self, index: usize, address: u64) -> bool {
+        let caller = self.ready_task(index);
+        let Some(key) = caller.futex_key(address) else {
+            return false;
+        };
+        let root = caller.root();
+        self.synchronization
+            .mutexes
+            .iter()
+            .flatten()
+            .filter(|mutex| mutex.key.object == key.object)
+            .filter_map(|mutex| mutex.owner)
+            .any(|owner| {
+                self.slots.iter().flatten().any(|process| {
+                    process.pid == owner
+                        && process
+                            .task
+                            .as_ref()
+                            .is_some_and(|task| task.root() == root)
+                })
+            })
+    }
+
     pub(super) fn sync_vmem_call(&mut self, memory: &mut Memory, index: usize, call: vmem::Call) {
-        let process = self.slots[index].as_mut().expect("mapping caller");
-        let task = process.task.as_mut().expect("live caller");
         if let vmem::Call::Unmap { address, .. } = call {
-            if let Some(key) = task.futex_key(address) {
-                if self
-                    .synchronization
-                    .mutexes
-                    .iter()
-                    .flatten()
-                    .any(|mutex| mutex.key.object == key.object && mutex.owner == Some(process.pid))
-                {
-                    process.reply(EBUSY);
-                    return;
-                }
+            if self.mapping_has_local_mutex_owner(index, address) {
+                self.slots[index]
+                    .as_mut()
+                    .expect("mapping caller")
+                    .reply(EBUSY);
+                return;
             }
         }
+        let process = self.slots[index].as_mut().expect("mapping caller");
+        let task = process.task.as_mut().expect("live caller");
         let result = task.vmem_call(memory, process.pid, call);
         process.reply(result);
     }
@@ -268,13 +289,9 @@ impl Processes {
             let caller = self.slots[index].as_ref().expect("requeue caller");
             let pid = caller.pid;
             let root = caller.task.as_ref().expect("requeue task").user_root();
-            let mut value = [0; 4];
-            for address in [request.target, request.source] {
-                memory
-                    .copy_from_task(root, address, &mut value)
-                    .map_err(|_| EFAULT)?;
-            }
-            if u32::from_le_bytes(value) != expected {
+            read_futex_word(memory, root, request.target).map_err(|_| EFAULT)?;
+            let actual = read_futex_word(memory, root, request.source).map_err(|_| EFAULT)?;
+            if actual != expected {
                 return Err(EAGAIN);
             }
 

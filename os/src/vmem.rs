@@ -2,6 +2,8 @@ use core::fmt::Write;
 
 use crate::ata::Disk;
 use crate::elf::{STACK_GUARD_SIZE, STACK_SIZE, STACK_TOP, USER_START};
+#[cfg(smp_scheduler_lab)]
+use crate::memory::RetiredUserFrames;
 use crate::memory::{BackingId, Memory, SwapKey, UserRoot, PAGES_PER_BACKING, PAGE_SIZE};
 use crate::Serial;
 
@@ -49,6 +51,68 @@ pub(crate) enum Call {
         address: u64,
         deferred: bool,
     },
+}
+
+#[cfg(smp_scheduler_lab)]
+#[derive(Clone, Copy)]
+pub(crate) enum RangeChange {
+    Protect {
+        address: u64,
+        length: u64,
+        prot: u64,
+    },
+    Unmap {
+        address: u64,
+        length: u64,
+    },
+}
+
+#[cfg(smp_scheduler_lab)]
+struct LiveUnmap {
+    root: u64,
+    region: Region,
+    frames: RetiredUserFrames,
+    before: usize,
+}
+
+#[cfg(smp_scheduler_lab)]
+#[must_use = "finish the range change after acknowledging the shootdown"]
+pub(crate) struct LiveRange {
+    first: u64,
+    pages: u32,
+    unmap: Option<LiveUnmap>,
+}
+
+#[cfg(smp_scheduler_lab)]
+impl LiveRange {
+    pub(crate) fn first(&self) -> u64 {
+        self.first
+    }
+
+    pub(crate) fn pages(&self) -> u32 {
+        self.pages
+    }
+
+    pub(crate) fn retired_frames(&self) -> impl Iterator<Item = u64> + '_ {
+        self.unmap.iter().flat_map(|unmap| unmap.frames.addresses())
+    }
+
+    /// # Safety
+    /// Every CPU must already have invalidated the range or flushed this root.
+    pub(crate) unsafe fn finish(self, memory: &mut Memory, pid: u64) {
+        if let Some(LiveUnmap {
+            root,
+            region,
+            frames,
+            before,
+        }) = self.unmap
+        {
+            let resident = frames.resident();
+            memory.release_swap_range(root, region.start, region.end);
+            unsafe { memory.release_retired_user_frames(frames) };
+            finish_unmap(memory, pid, region, resident, before);
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -111,7 +175,10 @@ impl Regions {
                 address,
                 length,
                 prot,
-            } => self.protect(memory, root, address, length, prot),
+            } => self
+                .protect(memory, root, address, length, prot)
+                .err()
+                .unwrap_or(0),
             Call::MapDisk { address, deferred } => self.reserve(
                 memory,
                 root,
@@ -127,6 +194,47 @@ impl Regions {
         }
     }
 
+    /// Apply a range change before the request is published to the peer.
+    ///
+    /// # Safety
+    /// The caller must serialize writers and region operations, retain the
+    /// user root and prevent new dispatches while the shootdown is pending.
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) unsafe fn begin_live_change(
+        &mut self,
+        memory: &mut Memory,
+        root: &UserRoot,
+        call: RangeChange,
+    ) -> Result<LiveRange, i64> {
+        let (first, length, unmap) = match call {
+            RangeChange::Protect {
+                address,
+                length,
+                prot,
+            } => {
+                self.protect(memory, root, address, length, prot)?;
+                (address, length, None)
+            }
+            RangeChange::Unmap { address, length } => {
+                let region = self.take_region(address, length)?;
+                let before = memory.available_pages();
+                let frames = unsafe { memory.detach_user_range(root, region.start, region.end) };
+                let unmap = LiveUnmap {
+                    root: root.physical_address(),
+                    region,
+                    frames,
+                    before,
+                };
+                (address, length, Some(unmap))
+            }
+        };
+        Ok(LiveRange {
+            first,
+            pages: (length / PAGE_SIZE) as u32,
+            unmap,
+        })
+    }
+
     fn protect(
         &mut self,
         memory: &mut Memory,
@@ -134,22 +242,18 @@ impl Regions {
         address: u64,
         length: u64,
         prot: u64,
-    ) -> i64 {
-        let Some(region) = self
-            .slots
-            .iter_mut()
-            .flatten()
-            .find(|region| region.start == address && region.end - region.start == length)
-        else {
-            return EINVAL;
-        };
+    ) -> Result<(), i64> {
+        let region = self
+            .range_slot(address, length)?
+            .as_mut()
+            .expect("matching memory region");
         if !matches!(prot, 1 | 3) {
-            return EINVAL;
+            return Err(EINVAL);
         }
         if prot == 3
             && (region.disk_file.is_some() || (region.shared && region.file_offset.is_some()))
         {
-            return EACCES;
+            return Err(EACCES);
         }
         region.writable = prot == 3;
         for page in (region.start..region.end).step_by(PAGE_SIZE as usize) {
@@ -161,7 +265,7 @@ impl Regions {
             root.physical_address()
         )
         .ok();
-        0
+        Ok(())
     }
 
     pub(crate) fn swap_out(
@@ -337,31 +441,36 @@ impl Regions {
         address: u64,
         length: u64,
     ) -> i64 {
-        let Some(slot) = self.slots.iter_mut().find(|slot| {
-            slot.as_ref().is_some_and(|region| {
-                region.start == address && region.end - region.start == length
-            })
-        }) else {
-            return EINVAL;
+        let region = match self.take_region(address, length) {
+            Ok(region) => region,
+            Err(error) => return error,
         };
-        let region = slot.take().expect("matching memory region");
-        memory.release_swap_range(root, region.start, region.end);
+        memory.release_swap_range(root.physical_address(), region.start, region.end);
         let before = memory.available_pages();
         let resident = (region.start..region.end)
             .step_by(PAGE_SIZE as usize)
             .filter(|&page| memory.unmap_user_page(root, page))
             .count();
-        if let Some(id) = region.backing {
-            detach(
-                memory,
-                pid,
-                id,
-                region.file_offset.is_some() || region.disk_file.is_some(),
-            );
-        } else {
-            writeln!(Serial, "vmem: unmap pid={pid} address={address:#x} length={length:#x} resident={resident} pages-before={before} pages-after={}", memory.available_pages()).ok();
-        }
+        finish_unmap(memory, pid, region, resident, before);
         0
+    }
+
+    fn take_region(&mut self, address: u64, length: u64) -> Result<Region, i64> {
+        Ok(self
+            .range_slot(address, length)?
+            .take()
+            .expect("matching memory region"))
+    }
+
+    fn range_slot(&mut self, address: u64, length: u64) -> Result<&mut Option<Region>, i64> {
+        self.slots
+            .iter_mut()
+            .find(|slot| {
+                slot.as_ref().is_some_and(|region| {
+                    region.start == address && region.end - region.start == length
+                })
+            })
+            .ok_or(EINVAL)
     }
 
     pub(crate) fn fork(&self, memory: &mut Memory) -> Self {
@@ -455,6 +564,21 @@ impl Regions {
             .iter()
             .flatten()
             .find(|region| (region.start..region.end).contains(&address))
+    }
+}
+
+fn finish_unmap(memory: &mut Memory, pid: u64, region: Region, resident: usize, before: usize) {
+    if let Some(id) = region.backing {
+        detach(
+            memory,
+            pid,
+            id,
+            region.file_offset.is_some() || region.disk_file.is_some(),
+        );
+    } else {
+        let address = region.start;
+        let length = region.end - region.start;
+        writeln!(Serial, "vmem: unmap pid={pid} address={address:#x} length={length:#x} resident={resident} pages-before={before} pages-after={}", memory.available_pages()).ok();
     }
 }
 

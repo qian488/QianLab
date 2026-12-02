@@ -239,6 +239,16 @@ extern "C" fn qian_interrupt_dispatch(
             crate::smp::on_shootdown_ipi();
             return false;
         }
+        #[cfg(smp_scheduler_lab)]
+        0xf4 => {
+            crate::smp::lapic_eoi();
+            return false;
+        }
+        #[cfg(smp_scheduler_lab)]
+        0xf5 => {
+            crate::smp::on_range_ipi();
+            return false;
+        }
         #[cfg(smp_lab)]
         0xf1 => {
             crate::smp::on_ipi();

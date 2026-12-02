@@ -42,6 +42,11 @@ pub(super) struct Engine {
     region: NonNull<u8>,
 }
 
+// The Engine uniquely owns the DMA allocation. Moving it through the process
+// lock keeps port access and transfer completion serialized across CPU cores.
+#[cfg(smp_scheduler_lab)]
+unsafe impl Send for Engine {}
+
 impl Engine {
     pub(super) fn find() -> Option<Self> {
         for slot in 0..32 {

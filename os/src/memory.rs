@@ -2,6 +2,7 @@ use core::arch::{asm, x86_64::__cpuid};
 use core::fmt::Write;
 use core::ptr::{read_volatile, write_volatile};
 #[cfg(smp_scheduler_lab)]
+use core::sync::atomic::AtomicU32;
 use core::sync::atomic::{AtomicU64, Ordering};
 
 use crate::{ata::Disk, Serial};
@@ -140,6 +141,35 @@ pub struct UserRoot {
     pml4: Frame,
 }
 
+struct UnmappedUserPage {
+    data: Frame,
+    table: Option<Frame>,
+    directory: Option<Frame>,
+}
+
+#[cfg(smp_scheduler_lab)]
+#[must_use = "retain unmapped user frames until the TLB acknowledgement"]
+pub(crate) struct RetiredUserFrames {
+    data: [Option<Frame>; PAGES_PER_BACKING],
+    tables: [Option<Frame>; 3],
+    resident: usize,
+}
+
+#[cfg(smp_scheduler_lab)]
+impl RetiredUserFrames {
+    pub(crate) fn addresses(&self) -> impl Iterator<Item = u64> + '_ {
+        self.data
+            .iter()
+            .chain(&self.tables)
+            .flatten()
+            .map(|frame| frame.0)
+    }
+
+    pub(crate) fn resident(&self) -> usize {
+        self.resident
+    }
+}
+
 #[cfg(smp_scheduler_lab)]
 #[must_use = "keep the detached frame reserved until remote TLB acknowledgement"]
 pub(crate) struct DetachedUserPage {
@@ -155,6 +185,33 @@ impl DetachedUserPage {
 
     pub(crate) fn address(&self) -> u64 {
         self.address
+    }
+}
+
+#[cfg(smp_scheduler_lab)]
+#[must_use = "install or return the replacement frame"]
+pub(crate) struct UserPageReplacement {
+    slot: *mut u64,
+    old: u64,
+    new: Frame,
+    address: u64,
+}
+
+#[cfg(smp_scheduler_lab)]
+impl UserPageReplacement {
+    /// # Safety
+    /// The caller must retain the root and page tables, and must be the sole
+    /// writer to the mapping. The returned frame requires remote invalidation
+    /// before it can be released.
+    pub(crate) unsafe fn install(self) -> DetachedUserPage {
+        let entry = unsafe { AtomicU64::from_ptr(self.slot) };
+        let flags = self.old & !(PAGE_ADDRESS | ACCESSED | DIRTY);
+        let old = entry.swap(flags | self.new.0, Ordering::AcqRel);
+        assert_eq!(old & !(ACCESSED | DIRTY), self.old & !(ACCESSED | DIRTY));
+        DetachedUserPage {
+            frame: Frame(old & PAGE_ADDRESS),
+            address: self.address,
+        }
     }
 }
 
@@ -312,6 +369,46 @@ impl Memory {
     #[cfg(smp_scheduler_lab)]
     pub(crate) unsafe fn smp_release_detached_page(&mut self, page: DetachedUserPage) {
         self.frames.release(page.frame);
+    }
+
+    /// Reserve a new data frame for one existing private page and fill its
+    /// first byte before publishing the replacement PTE.
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn smp_prepare_user_replacement(
+        &mut self,
+        root: &UserRoot,
+        address: u64,
+        first_byte: u8,
+    ) -> Result<UserPageReplacement, &'static str> {
+        if !address.is_multiple_of(PAGE_SIZE) {
+            return Err("SMP replacement address is not page-aligned");
+        }
+        let slot = self
+            .user_leaf_slot(root.physical_address(), address, false)
+            .ok_or("SMP replacement has no user page table")?;
+        let old = unsafe { AtomicU64::from_ptr(slot) }.load(Ordering::Relaxed);
+        if old & (PRESENT | USER | COW | SHARED) != PRESENT | USER
+            || self.shared_frames.contains(old & PAGE_ADDRESS)
+        {
+            return Err("SMP replacement requires an exclusively mapped frame");
+        }
+        let new = self.frames.allocate()?;
+        unsafe {
+            let pointer = direct_pointer(new.0);
+            pointer.write_bytes(0, PAGE_SIZE as usize);
+            pointer.write(first_byte);
+        }
+        Ok(UserPageReplacement {
+            slot,
+            old,
+            new,
+            address,
+        })
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn smp_cancel_user_replacement(&mut self, replacement: UserPageReplacement) {
+        self.frames.release(replacement.new);
     }
 
     /// Map a zeroed control page in both roots and return its physical alias
@@ -555,7 +652,8 @@ impl Memory {
     }
 
     unsafe fn private_directory_slot(&self, root: &UserRoot) -> *mut u64 {
-        let low = self.table(self.table(root.physical_address()).read() & PAGE_ADDRESS);
+        let entry = AtomicU64::from_ptr(self.table(root.physical_address()));
+        let low = self.table(entry.load(Ordering::Relaxed) & PAGE_ADDRESS);
         // PDPT slot 0 is shared with the kernel, while slot 1 owns user mappings.
         low.add(1)
     }
@@ -622,6 +720,18 @@ impl Memory {
             .is_some()
     }
 
+    /// Read a naturally aligned futex word through the direct map. The
+    /// caller must keep the backing and mapping stable for the atomic read.
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn read_futex_word(&self, root: &UserRoot, address: u64) -> Result<u32, ()> {
+        if !address.is_multiple_of(core::mem::align_of::<AtomicU32>() as u64) {
+            return Err(());
+        }
+        let physical = self.user_frame(root, address).ok_or(())?;
+        let word = direct_pointer(physical + address % PAGE_SIZE).cast::<u32>();
+        Ok(unsafe { AtomicU32::from_ptr(word) }.load(Ordering::Acquire))
+    }
+
     pub(crate) fn user_frame(&self, root: &UserRoot, address: u64) -> Option<u64> {
         let slot = self.user_leaf(root.physical_address(), address, false)?;
         Some(unsafe { slot.read() } & PAGE_ADDRESS)
@@ -668,22 +778,27 @@ impl Memory {
         address: u64,
         writable: bool,
     ) -> bool {
-        let Some(slot) = self.user_leaf(root.physical_address(), address, false) else {
+        let Some(slot) = self.user_leaf_slot(root.physical_address(), address, false) else {
             return false;
         };
-        unsafe {
-            let mut entry = slot.read();
-            if writable {
-                entry |= if entry & SHARED == 0 && self.shared_frames.contains(entry & PAGE_ADDRESS)
-                {
-                    COW
-                } else {
-                    WRITABLE
-                };
-            } else {
-                entry &= !(WRITABLE | COW);
+        let entry = unsafe { AtomicU64::from_ptr(slot) };
+        // A page walk can set A/D while the syscall updates protection.
+        // Retry with the current entry so those bits survive the update.
+        let updated = entry.try_update(Ordering::AcqRel, Ordering::Relaxed, |old| {
+            if old & (PRESENT | USER) != PRESENT | USER {
+                return None;
             }
-            slot.write(entry);
+            let permissions = if !writable {
+                0
+            } else if old & SHARED == 0 && self.shared_frames.contains(old & PAGE_ADDRESS) {
+                COW
+            } else {
+                WRITABLE
+            };
+            Some((old & !(WRITABLE | COW)) | permissions)
+        });
+        if updated.is_err() {
+            return false;
         }
         if read_cr3() == root.physical_address() {
             invalidate(address);
@@ -973,11 +1088,11 @@ impl Memory {
             .any(|entry| entry.root == root.physical_address())
     }
 
-    pub(crate) fn release_swap_range(&mut self, root: &UserRoot, start: u64, end: u64) {
+    pub(crate) fn release_swap_range(&mut self, root: u64, start: u64, end: u64) {
         for (slot, entry) in self.swap.iter_mut().enumerate() {
-            if entry.is_some_and(|entry| {
-                entry.root == root.physical_address() && (start..end).contains(&entry.address)
-            }) {
+            if entry
+                .is_some_and(|entry| entry.root == root && (start..end).contains(&entry.address))
+            {
                 *entry = None;
                 writeln!(Serial, "swap: discard slot={slot}").ok();
             }
@@ -985,48 +1100,105 @@ impl Memory {
     }
 
     pub(crate) fn unmap_user_page(&mut self, root: &UserRoot, address: u64) -> bool {
+        let Some(page) = self.detach_user_page(root, address) else {
+            return false;
+        };
+        if read_cr3() == root.physical_address() {
+            invalidate(address);
+        }
+        self.release_user_frame(page.data);
+        for frame in [page.table, page.directory].into_iter().flatten() {
+            self.frames.release(frame);
+        }
+        true
+    }
+
+    /// # Safety
+    /// The caller must serialize page-table writers, retain the root and
+    /// prevent redispatch while coordinating remote invalidation.
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) unsafe fn detach_user_range(
+        &mut self,
+        root: &UserRoot,
+        start: u64,
+        end: u64,
+    ) -> RetiredUserFrames {
+        // At most 64 consecutive leaves can span two tables. Both tables
+        // are beneath the one private page directory of this user root.
+        const { assert!(PAGES_PER_BACKING <= 512) };
+        assert!(end - start <= PAGES_PER_BACKING as u64 * PAGE_SIZE);
+        let mut retired = RetiredUserFrames {
+            data: [const { None }; PAGES_PER_BACKING],
+            tables: [const { None }; 3],
+            resident: 0,
+        };
+        let mut table_count = 0;
+        for address in (start..end).step_by(PAGE_SIZE as usize) {
+            if let Some(page) = self.detach_user_page(root, address) {
+                retired.data[retired.resident] = Some(page.data);
+                retired.resident += 1;
+                for frame in [page.table, page.directory].into_iter().flatten() {
+                    retired.tables[table_count] = Some(frame);
+                    table_count += 1;
+                }
+            }
+        }
+        retired
+    }
+
+    /// # Safety
+    /// Every CPU must have invalidated this range or flushed the user root.
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) unsafe fn release_retired_user_frames(&mut self, retired: RetiredUserFrames) {
+        for frame in retired.data.into_iter().flatten() {
+            self.release_user_frame(frame);
+        }
+        for frame in retired.tables.into_iter().flatten() {
+            self.frames.release(frame);
+        }
+    }
+
+    fn detach_user_page(&self, root: &UserRoot, address: u64) -> Option<UnmappedUserPage> {
         assert!((ALIAS_A..USER_END).contains(&address) && address.is_multiple_of(PAGE_SIZE));
         unsafe {
             // The root and its low PDPT keep the shared supervisor mapping. Only
             // detach page tables owned by the PDPT's private user slot.
-            let directory_slot = self.private_directory_slot(root);
-            let directory_entry = directory_slot.read();
+            let directory_slot = AtomicU64::from_ptr(self.private_directory_slot(root));
+            let directory_entry = directory_slot.load(Ordering::Relaxed);
             if directory_entry & PRESENT == 0 {
-                return false;
+                return None;
             }
             let directory_frame = directory_entry & PAGE_ADDRESS;
             let directory = self.table(directory_frame);
-            let table_slot = directory.add(page_index(address, 21));
-            let table_entry = table_slot.read();
+            let table_slot = AtomicU64::from_ptr(directory.add(page_index(address, 21)));
+            let table_entry = table_slot.load(Ordering::Relaxed);
             if table_entry & PRESENT == 0 {
-                return false;
+                return None;
             }
             let table_frame = table_entry & PAGE_ADDRESS;
             let table = self.table(table_frame);
-            let leaf = table.add(page_index(address, 12));
-            let entry = leaf.read();
+            let leaf = AtomicU64::from_ptr(table.add(page_index(address, 12)));
+            let entry = leaf.swap(0, Ordering::AcqRel);
             if entry & PRESENT == 0 {
-                return false;
+                return None;
             }
-            leaf.write(0);
-            let mut freed_tables = [None, None];
+            let mut removed = UnmappedUserPage {
+                data: Frame(entry & PAGE_ADDRESS),
+                table: None,
+                directory: None,
+            };
             if table_empty(table) {
-                table_slot.write(0);
-                freed_tables[0] = Some(Frame(table_frame));
+                // Remove parent links before invalidation so a post-ACK
+                // page walk cannot recache a link about to be reclaimed.
+                table_slot.swap(0, Ordering::AcqRel);
+                removed.table = Some(Frame(table_frame));
                 if table_empty(directory) {
-                    directory_slot.write(0);
-                    freed_tables[1] = Some(Frame(directory_frame));
+                    directory_slot.swap(0, Ordering::AcqRel);
+                    removed.directory = Some(Frame(directory_frame));
                 }
             }
-            if read_cr3() == root.physical_address() {
-                invalidate(address);
-            }
-            self.release_user_frame(Frame(entry & PAGE_ADDRESS));
-            for frame in freed_tables.into_iter().flatten() {
-                self.frames.release(frame);
-            }
+            Some(removed)
         }
-        true
     }
 
     pub(crate) fn copy_from_user(
@@ -1056,10 +1228,12 @@ impl Memory {
             let slot = self.user_leaf(root, address, false).ok_or(())?;
             // The walker checks each present user mapping and the in-page bounds.
             unsafe {
-                core::ptr::copy_nonoverlapping(
-                    direct_pointer((slot.read() & PAGE_ADDRESS) + address % PAGE_SIZE),
+                let entry = slot.read();
+                Self::copy_user_chunk(
+                    direct_pointer((entry & PAGE_ADDRESS) + address % PAGE_SIZE),
                     destination.as_mut_ptr().add(copied),
                     count,
+                    entry,
                 );
             }
             copied += count;
@@ -1077,8 +1251,8 @@ impl Memory {
         self.check_task_write(root, address, source.len())?;
         let physical_root = root.physical_address();
         let chunks = self.user_chunks(physical_root, address, source.len())?;
-        // The boot CPU owns the task and allocator through both passes. Every
-        // destination is checked and all required private frames are available.
+        // The caller serializes page-table and allocator changes through both
+        // passes. All destination pages and private frames are preflighted.
         let mut copied = 0;
         for (address, count) in chunks {
             let slot = self
@@ -1089,15 +1263,36 @@ impl Memory {
                     .expect("preflighted COW frames");
             }
             unsafe {
-                core::ptr::copy_nonoverlapping(
+                let entry = slot.read();
+                Self::copy_user_chunk(
                     source.as_ptr().add(copied),
-                    direct_pointer((slot.read() & PAGE_ADDRESS) + address % PAGE_SIZE),
+                    direct_pointer((entry & PAGE_ADDRESS) + address % PAGE_SIZE),
                     count,
+                    entry,
                 );
             }
             copied += count;
         }
         Ok(())
+    }
+
+    unsafe fn copy_user_chunk(source: *const u8, destination: *mut u8, count: usize, entry: u64) {
+        if cfg!(smp_scheduler_lab) && entry & SHARED != 0 {
+            // A different root can run on the peer while the shared backing
+            // stays pinned. Keep the user accesses outside Rust's copy
+            // intrinsic. The caller sees ordinary racy byte-copy semantics.
+            unsafe {
+                asm!(
+                    "cld", "rep movsb",
+                    inout("rsi") source => _,
+                    inout("rdi") destination => _,
+                    inout("rcx") count => _,
+                    options(nostack),
+                )
+            };
+        } else {
+            unsafe { core::ptr::copy_nonoverlapping(source, destination, count) };
+        }
     }
 
     pub(crate) fn check_task_write(
@@ -1160,7 +1355,10 @@ impl Memory {
         let mut physical = root;
         for shift in [39, 30, 21] {
             // Only the kernel creates user page tables. These accesses use its direct map.
-            let entry = unsafe { self.table(physical).add(page_index(address, shift)).read() };
+            let entry = unsafe {
+                AtomicU64::from_ptr(self.table(physical).add(page_index(address, shift)))
+            }
+            .load(Ordering::Relaxed);
             if entry & required != required || entry & HUGE != 0 {
                 return None;
             }
@@ -1174,7 +1372,7 @@ impl Memory {
     }
 
     pub fn release_user_root(&mut self, root: UserRoot) {
-        self.release_swap_range(&root, ALIAS_A, USER_END);
+        self.release_swap_range(root.physical_address(), ALIAS_A, USER_END);
         if read_cr3() == root.physical_address() {
             self.activate_kernel_root();
         }
@@ -1534,8 +1732,9 @@ fn fork_entry(entry: u64) -> u64 {
     }
 }
 
-unsafe fn table_empty(table: *const u64) -> bool {
-    (0..512).all(|index| table.add(index).read() & PRESENT == 0)
+unsafe fn table_empty(table: *mut u64) -> bool {
+    (0..512)
+        .all(|index| AtomicU64::from_ptr(table.add(index)).load(Ordering::Relaxed) & PRESENT == 0)
 }
 
 fn direct_pointer(physical: u64) -> *mut u8 {

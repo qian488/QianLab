@@ -128,7 +128,7 @@ jobs:
       - run: python os/build.py runtime-disk-test --release
       - name: Run QianOS experiments
         run: |
-          for lab in sync execution async-disk storage file-cache-budget memory-pressure mixed-pressure page-reclaim-policy io-scheduling pressure-scheduling swap-in-scheduling advanced paging smp smp-scheduler; do
+          for lab in sync execution async-disk storage file-cache-budget memory-pressure mixed-pressure page-reclaim-policy io-scheduling pressure-scheduling swap-in-scheduling advanced paging smp smp-scheduler smp-concurrency; do
             python os/build.py "${lab}-test"
             python os/build.py "${lab}-test" --release
           done
@@ -187,6 +187,7 @@ jobs:
             os/target/paging/
             os/target/smp/
             os/target/smp-scheduler/
+            os/target/smp-concurrency/
             os/target/replay/
             target/lantern.qbc
           if-no-files-found: ignore

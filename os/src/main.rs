@@ -26,6 +26,7 @@ mod scheduler;
 mod screen;
 #[cfg(smp_lab)]
 mod smp;
+mod spin;
 mod user;
 mod vmem;
 
@@ -98,7 +99,7 @@ extern "C" fn kernel_main() -> ! {
         {
             #[cfg(smp_scheduler_lab)]
             if cfg!(smp_scheduler_lab) {
-                lab_result(smp::run_scheduler_lab(&mut memory, INITRAMFS));
+                lab_result(smp::run_scheduler_lab(memory, INITRAMFS));
                 halt();
             }
             lab_result(smp::run(&mut memory));
