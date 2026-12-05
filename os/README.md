@@ -303,9 +303,22 @@ python os/build.py smp-scaling-bench --release
 python os/build.py smp-scaling-bench --release --smoke
 ```
 
-`balanced-process` 支持 1 至 4 个 vCPU。归档中的 `/etc/smp-ready-policy` 可设为 `static` 或 `steal`，默认使用 `steal`。`static` 将任务留在分配的核，`steal` 允许空闲核接手其他核的就绪任务。PID 1 固定在 BSP。
+`balanced-process` 支持 1 至 4 个 vCPU。归档中的 `/etc/smp-ready-policy` 可设为 `static`、`steal` 或 `affinity`，默认使用 `steal`。`static` 将任务留在分配的核，`steal` 允许空闲核接手其他核的就绪任务。PID 1 固定在 BSP。
 
 正确性摘要保存在 `os/target/smp-scaling/{debug,release}/summary.json`。在 `skew-steal-4cpu.log` 中用 PID 和派发序号配对 `smp-scale: migrate` 与目标核派发，再查找源核上一次停止记录。在 `vmem-release-4cpu.log` 中沿同一个失效代数核对延迟确认、三核确认和四帧归还。完整基准报告、原始数据和时间线保存在 `os/target/smp-scaling-bench/release/`。 [实现与实测](../docs/25-smp-scaling-plan.md#实现与本地结果)
+
+## CPU 亲和调度
+
+使用 `affinity` 时，阻塞结束的任务优先回到上一执行核。空闲核可接手已积压或等待满两个 PIT tick 的任务。`/etc/smp-ready-lock` 可设为 `shared` 或 `per-cpu`，省略时选择 `per-cpu`。逐核队列锁保护候选快照，实际派发仍由运行时锁提交。
+
+```powershell
+python os/build.py smp-locality-test
+python os/build.py smp-locality-test --release
+python os/build.py smp-locality-bench --release --smoke
+python os/build.py smp-locality-bench --release
+```
+
+`os/target/smp-locality/{debug,release}/correctness.json` 保存验收结果。沿 `park-window-2cpu.log` 中的 PID 与就绪代数可以看到任务入队、预约、跨核 IPI 和派发。`independent-root-4cpu.log` 记录延迟一条 TLB 失效确认期间，独立地址空间的缺页和分配结果。Release 的 `report.md` 链接每种负载的时间线和原始采样。快速基准单独写入 `release/smoke/`。 [R8 设计与实测](../docs/26-smp-scheduler-locality-plan.md)
 
 ## 双核性能基准
 

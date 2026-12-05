@@ -241,6 +241,7 @@ extern "C" fn qian_interrupt_dispatch(
         }
         #[cfg(smp_scheduler_lab)]
         0xf4 => {
+            crate::process::park_test_on_ipi(crate::smp::lapic_id() as usize);
             crate::smp::lapic_eoi();
             return false;
         }

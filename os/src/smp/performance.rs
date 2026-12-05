@@ -11,7 +11,7 @@ use super::{lapic_eoi, lapic_id, send_interrupt, MAX_CPUS};
 
 pub(crate) const CLOCK_VECTOR: u32 = 0xf6;
 const CLOCK_SAMPLES: usize = 32;
-const EVENTS_PER_CPU: usize = 1024;
+const EVENTS_PER_CPU: usize = 2048;
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static SCALING: AtomicBool = AtomicBool::new(false);
 static TRACE: AtomicBool = AtomicBool::new(false);

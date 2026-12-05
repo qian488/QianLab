@@ -30,15 +30,19 @@ FINISH = re.compile(
 )
 CLOCK = re.compile(r"^smp-perf: clock phase=(start|end) (?:cpu=(\d+) )?before=(\d+) remote=(\d+) after=(\d+)$")
 METRICS = re.compile(r"^smp-scale: metrics migrations=(\d+)$")
+LOCALITY_METRICS = re.compile(
+    r"^smp-locality: metrics queued=(\d+) notifications=(\d+) coalesced=(\d+) empty=(\d+) steal-attempts=(\d+)$"
+)
+LOCALITY_FIELDS = ("queued", "notifications", "coalesced", "empty", "steal_attempts")
 EVENT = re.compile(
     r"^smp-perf: event cpu=(\d+) seq=(\d+) tsc=(\d+) tick=(\d+) "
     r"kind=([a-z-]+) pid=(\d+) id=(\d+) value=(\d+)$"
 )
 EVENT_FIELDS = ("cpu", "seq", "tsc", "tick", "kind", "pid", "id", "value")
 EVENT_KINDS = {"enter", "stop", "ready", "resume", "syscall", "batch", "root-wait", "lock", "hold", "ipi", "swap",
-               "migrate"}
+               "migrate", "enqueue", "reserve", "schedule", "queue-lock", "parked", "notify"}
 FAILURE = re.compile(
-    r"^(?:exception:|kernel panic:|memory: error|smp-(?:sched|concurrent|perf|scale): error)", re.MULTILINE
+    r"^(?:exception:|kernel panic:|memory: error|smp-(?:sched|concurrent|perf|scale|locality): error)", re.MULTILINE
 )
 
 
@@ -49,6 +53,7 @@ class Config:
     cpus: int
     wait: str
     ready_policy: str | None = None
+    ready_lock: str | None = None
 
 
 CONFIGS = (
@@ -91,6 +96,9 @@ def lcg(seed, count):
 
 def expected_work(workload):
     count = workload["units"]
+    if workload["name"] == "mixed":
+        handed_off = count * (count + 1) + 1024 * count
+        return 2 * count, (lcg(17, workload["compute_units"]) << 32) | handed_off
     if workload.get("workers") == 4:
         return 4 * count, sum(lcg(seed, count) for seed in range(1, 5))
     match workload["name"]:
@@ -151,7 +159,7 @@ def run_matrix(image, profile, folder, qemu_monitor, wait_for, linker, smoke, su
         prepared = {}
         timed = {}
         for config in configurations:
-            key = (config.mode, config.wait, config.ready_policy)
+            key = (config.mode, config.wait, config.ready_policy, config.ready_lock)
             if key not in prepared:
                 prepared[key] = build_boot(image, case, program, config, "timed", workload)
             timed[config.name] = prepared[key]
@@ -160,6 +168,7 @@ def run_matrix(image, profile, folder, qemu_monitor, wait_for, linker, smoke, su
                 "mode": config.mode,
                 "stop_wait": config.wait,
                 "ready_policy": config.ready_policy,
+                "ready_lock": config.ready_lock,
                 "samples": [],
                 "warmups": [],
             }
@@ -176,12 +185,16 @@ def run_matrix(image, profile, folder, qemu_monitor, wait_for, linker, smoke, su
                 entry["configs"][config.name][f"{phase}s"].append(sample)
         validate_runs(workload, entry["configs"])
         trace_workload = {**workload, "defines": workload["trace_defines"], "units": workload["trace_units"]}
+        if "compute_units" in workload:
+            trace_workload["compute_units"] = workload["trace_compute_units"]
+            entry["compute_units"] = workload["compute_units"]
+            entry["trace_compute_units"] = workload["trace_compute_units"]
         trace_program = fs_test.link_program(linker, case, "trace-init", fixture, trace_workload["defines"])
         entry["trace_init_sha256"] = sha256(trace_program).hexdigest()
         prepared.clear()
         diagnostics = {}
         for config in configurations:
-            key = (config.mode, config.wait, config.ready_policy)
+            key = (config.mode, config.wait, config.ready_policy, config.ready_lock)
             if key not in prepared:
                 prepared[key] = build_boot(image, case, trace_program, config, "trace", trace_workload)
             diagnostics[config.name] = prepared[key]
@@ -205,7 +218,7 @@ def run_matrix(image, profile, folder, qemu_monitor, wait_for, linker, smoke, su
 
 
 def build_boot(image, folder, program, config, phase, workload):
-    settings = (config.mode, config.wait, config.ready_policy, phase)
+    settings = (config.mode, config.wait, config.ready_policy, config.ready_lock, phase)
     name = "-".join(setting for setting in settings if setting)
     directory = stat.S_IFDIR | 0o755
     regular = stat.S_IFREG | 0o644
@@ -219,6 +232,8 @@ def build_boot(image, folder, program, config, phase, workload):
     ]
     if config.ready_policy is not None:
         entries.append(("etc/smp-ready-policy", regular, config.ready_policy.encode("ascii")))
+    if config.ready_lock is not None:
+        entries.append(("etc/smp-ready-lock", regular, config.ready_lock.encode("ascii")))
     if workload.get("skewed"):
         entries.append(("etc/smp-test-placement", regular, b"cpu1"))
     if workload["name"] == "swap":
@@ -270,6 +285,7 @@ def parse_guest(data, config, workload, trace, name):
     events = []
     clocks = defaultdict(lambda: defaultdict(list))
     migration_totals = []
+    locality_metrics = []
     for line in data.splitlines():
         if line.startswith("smp-perf: result "):
             fields = re.findall(r"([a-z-]+)=(0x[0-9a-f]+|\d+)", line)
@@ -281,6 +297,8 @@ def parse_guest(data, config, workload, trace, name):
             clocks[int(cpu or 1)][phase].append([int(before), int(remote), int(after)])
         elif match := METRICS.fullmatch(line):
             migration_totals.append(int(match[1]))
+        elif match := LOCALITY_METRICS.fullmatch(line):
+            locality_metrics.append(dict(zip(LOCALITY_FIELDS, map(int, match.groups()), strict=True)))
         elif match := EVENT.fullmatch(line):
             cpu, seq, tsc, tick, kind, pid, dispatch, value = match.groups()
             event = (int(cpu), int(seq), int(tsc), int(tick), kind, int(pid), int(dispatch), int(value))
@@ -295,6 +313,11 @@ def parse_guest(data, config, workload, trace, name):
     cpus, before, after = map(int, (reported_cpus, reported_before, reported_after))
     require(cpus == config.cpus and before == after and before > 0, "physical page baseline changed")
     result = reports[0]
+    require(len(locality_metrics) <= 1, "duplicated locality metrics")
+    if locality_metrics:
+        result["locality"] = locality_metrics[0]
+    if "compute_units" in workload:
+        result["compute_units"] = workload["compute_units"]
     if config.mode == "balanced-process":
         expected_mask = (1 << config.cpus) - 1
         require(mode == "scale" and online and stopped and
@@ -365,6 +388,8 @@ def analyze_trace(events, clock, config, workload, require):
     per_cpu = defaultdict(list)
     entries = defaultdict(list)
     entry_by_dispatch = {}
+    enqueued = {}
+    scheduled = {}
     batch_stops = defaultdict(list)
     ready = {}
     resumes = {}
@@ -402,6 +427,11 @@ def analyze_trace(events, clock, config, workload, require):
             wake = (event["pid"], event["value"])
             require(wake not in collection, f"duplicate {event['kind']} for {wake}")
             collection[wake] = event
+        elif event["kind"] in {"enqueue", "schedule"}:
+            collection = enqueued if event["kind"] == "enqueue" else scheduled
+            ready_key = (event["pid"], event["id"])
+            require(ready_key not in collection, f"duplicate {event['kind']} for {ready_key}")
+            collection[ready_key] = event
         elif event["kind"] == "swap":
             swaps.append(event)
         elif workload["name"] == "same-root" and event["kind"] == "syscall" and event["pid"] == 1 and event["value"] == 25:
@@ -418,6 +448,13 @@ def analyze_trace(events, clock, config, workload, require):
             entry = entry_by_dispatch.get(key)
             require(entry is not None and event["seq"] < entry["seq"],
                     f"migration {key} has no following slice entry")
+    queue_delays = []
+    for ready_key in enqueued.keys() & scheduled.keys():
+        dispatch = scheduled[ready_key]
+        entry = entry_by_dispatch.get((dispatch["cpu"], dispatch["pid"], dispatch["value"]))
+        require(entry is not None and dispatch["seq"] < entry["seq"],
+                f"ready generation {ready_key} has no matching user entry")
+        queue_delays.append(latency(enqueued[ready_key], entry, clock, require))
 
     paired = ready.keys() & resumes.keys()
     wakes = []
@@ -450,7 +487,7 @@ def analyze_trace(events, clock, config, workload, require):
     if workload["name"] == "futex":
         require(len(wakes) >= workload["units"], "missing completed futex wake samples")
     futex = None
-    if workload["name"] == "futex":
+    if workload["name"] in {"futex", "mixed"}:
         wake_calls = sum(event["kind"] == "syscall" and event["value"] == 18 for event in events)
         require(wake_calls >= len(wakes), "futex wake count exceeds measured wake calls")
         futex = {"wake_calls": wake_calls, "blocked_and_resumed": len(wakes),
@@ -473,10 +510,13 @@ def analyze_trace(events, clock, config, workload, require):
         "batch_wait_intervals": batch_waits,
         "batch_latency": distribution([wait["end"] - wait["start"] for wait in batch_waits], clock["unit"]),
         "wake_latency": distribution(wakes, clock["unit"]),
+        "queue_latency": distribution(queue_delays, clock["unit"]),
         "syscall_latency": distribution(call_return, clock["unit"]),
         "swap_blocked_latency": distribution(swap_wait, clock["unit"]),
         "user_slices": summarize_slice_overlap(intervals, clock["unit"], config, require),
         "futex": futex,
+        "longest_ready_wait": max(wakes, default=None),
+        "queue_lock_wait": sum(event["value"] for event in events if event["kind"] == "queue-lock"),
         "unpaired_wake_events": len(ready.keys() ^ resumes.keys()),
     }
 
@@ -548,12 +588,17 @@ def summarize(samples, traces):
     trace_metrics = ("lock-wait", "lock-hold", "root-wait")
     overlap = {}
     all_cpu_overlap = {}
+    longest_ready_wait = {}
     for unit in ("tsc", "pit"):
         slices = [trace["user_slices"] for trace in traces if trace["user_slices"]["unit"] == unit]
         if slices:
             overlap[unit] = {**percentiles([sample["overlap"] for sample in slices]), "count": len(slices)}
             all_cpu_overlap[unit] = {**percentiles([sample["occupancy"][-1] for sample in slices]),
                                      "count": len(slices)}
+        waits = [trace["longest_ready_wait"] for trace in traces
+                 if trace["clock"]["unit"] == unit and trace["longest_ready_wait"] is not None]
+        if waits:
+            longest_ready_wait[unit] = max(waits)
     return {
         "units_per_million_tsc": percentiles([item["units"] * 1_000_000 / item["cycles"] for item in samples]),
         "per_run_rechecks_per_wait": percentiles([item["rechecks"] / item["waits"] for item in samples if item["waits"]]),
@@ -564,13 +609,21 @@ def summarize(samples, traces):
         **{field: percentiles([item[field] for item in samples]) for field in RESULT_FIELDS[2:]
            if field not in trace_metrics},
         "wake_latency": combine_latencies(traces, "wake_latency"),
+        "queue_latency": combine_latencies(traces, "queue_latency"),
+        "longest_ready_wait": longest_ready_wait,
         "syscall_latency": combine_latencies(traces, "syscall_latency"),
         "swap_blocked_latency": combine_latencies(traces, "swap_blocked_latency"),
         "batch_latency": combine_latencies(traces, "batch_latency"),
         "user_slice_overlap": overlap,
         "all_cpu_user_slice_overlap": all_cpu_overlap,
+        "queue_lock_wait": percentiles([trace["queue_lock_wait"] for trace in traces]),
         **({"migrations": percentiles([item["migrations"] for item in samples])}
            if "migrations" in samples[0] else {}),
+        **({"compute_per_million_tsc": percentiles(
+            [item["compute_units"] * 1_000_000 / item["cycles"] for item in samples])}
+           if "compute_units" in samples[0] else {}),
+        **({"locality": {field: percentiles([item["locality"][field] for item in samples])
+                         for field in LOCALITY_FIELDS}} if "locality" in samples[0] else {}),
         "futex": {field: sum(trace["futex"][field] for trace in traces)
                   for field in traces[0]["futex"]} if traces[0]["futex"] is not None else None,
     }

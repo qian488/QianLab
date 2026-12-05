@@ -193,6 +193,27 @@ def verify_boot(cpus, lines, require):
 def verify_trace(cpus, lines, name, *, policy, skewed):
     require = trace_checks(lines, name)
     boot = verify_boot(cpus, lines, require)
+    trace = process_trace(cpus, lines, require)
+    require(set(trace["roots"]) == {1, 2, 3, 4} and len(set(trace["roots"].values())) == 4
+            and trace["dispatch_cpus"][1] == [0],
+            "all four processes need separate roots and PID 1 must stay on CPU 0")
+    require(trace["reaped"] == [(2, 41), (3, 42), (4, 43)], "workers did not verify their saved context")
+    timer_expected = [0, 1] if skewed and policy == "static" else list(range(cpus))
+    require(trace["preempted_cpus"] == trace["syscall_cpus"] == timer_expected,
+            "missing timer preemption or user syscall")
+    require(trace["peak_overlapping_slices"] == len(timer_expected),
+            "did not observe overlapping slices on the expected cores")
+    if policy == "static":
+        require(not trace["migrations"], "static policy unexpectedly moved a task")
+        require(all(trace["dispatch_cpus"][pid] == [1 if skewed else (pid - 1) % cpus] for pid in range(2, 5)),
+                "static policy dispatched outside the assigned CPU")
+    else:
+        require(len(trace["migrations"]) >= 2, "did not observe two task migrations")
+    del trace["roots"], trace["reaped"]
+    return {**boot, **trace}
+
+
+def process_trace(cpus, lines, require):
     expected = set(range(cpus))
     active = {}
     pending = {}
@@ -248,22 +269,12 @@ def verify_trace(cpus, lines, name, *, policy, skewed):
             reaped.append(tuple(map(int, match.groups())))
     require(not active and not pending and set(dispatches) == set(stopped) == committed,
             "incomplete dispatch, stop, or commit sequence")
-    require(set(roots) == {1, 2, 3, 4} and len(set(roots.values())) == 4 and history[1] == {0},
-            "all four processes need separate roots and PID 1 must stay on CPU 0")
-    require(reaped == [(2, 41), (3, 42), (4, 43)], "workers did not verify their saved context")
-    timer_expected = {0, 1} if skewed and policy == "static" else expected
-    require(preemptions == syscall_cpus == timer_expected, "missing timer preemption or user syscall")
-    require(overlap == len(timer_expected), "did not observe overlapping slices on the expected cores")
-    if policy == "static":
-        require(not migrations, "static policy unexpectedly moved a task")
-        require(all(history[pid] == {1 if skewed else (pid - 1) % cpus} for pid in range(2, 5)),
-                "static policy dispatched outside the assigned CPU")
-    else:
-        require(len(migrations) >= 2 and all(item["source"] != item["target"] and item["source"] in expected
-                    and dispatches.get(item["sequence"], ())[:2] == (item["target"], item["pid"])
-                    for item in migrations), "migration did not match its destination dispatch")
+    require(all(item["source"] != item["target"] and item["source"] in expected
+                and dispatches.get(item["sequence"], ())[:2] == (item["target"], item["pid"])
+                for item in migrations), "migration did not match its destination dispatch")
     return {
-        **boot,
+        "roots": roots,
+        "reaped": reaped,
         "dispatch_cpus": {pid: sorted(cpus) for pid, cpus in history.items()},
         "preempted_cpus": sorted(preemptions),
         "syscall_cpus": sorted(syscall_cpus),

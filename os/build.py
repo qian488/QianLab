@@ -43,6 +43,8 @@ import scheduler_test
 import shmem_test
 import smp_concurrency_test
 import smp_performance_test
+import smp_locality_bench
+import smp_locality_test
 import smp_scaling_bench
 import smp_scaling_test
 import smp_scheduler_test
@@ -676,13 +678,16 @@ def main():
         "smp-performance-test": smp_performance_test,
         "smp-scaling-test": smp_scaling_test,
         "smp-scaling-bench": smp_scaling_bench,
+        "smp-locality-test": smp_locality_test,
+        "smp-locality-bench": smp_locality_bench,
     }
     tests_without_input = {"fs-test", "vmem-test", "file-mapping-test", "runtime-disk-test",
                            "storage-test", "async-disk-test", "execution-test", "paging-test",
                            "sync-test", "file-cache-budget-test", "memory-pressure-test",
                            "mixed-pressure-test", "page-reclaim-policy-test", "io-scheduling-test",
                            "pressure-scheduling-test", "swap-in-scheduling-test", "smp-concurrency-test",
-                           "smp-performance-test", "smp-scaling-test", "smp-scaling-bench"}
+                           "smp-performance-test", "smp-scaling-test", "smp-scaling-bench",
+                           "smp-locality-test", "smp-locality-bench"}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["check", "build", "run", "smoke", "replay", "memory-test",
                                            "native-test", "scheduler-test", "advanced-test", "keyboard-test", "elf-test", "smp-test",
@@ -711,8 +716,8 @@ def main():
     smp_mode.add_argument("--smp-balanced", action="store_true",
                           help="run an initramfs with per-CPU queues and load balancing")
     args = parser.parse_args()
-    if args.smoke and args.action not in {"smp-performance-test", "smp-scaling-bench"}:
-        parser.error("--smoke requires smp-performance-test or smp-scaling-bench")
+    if args.smoke and args.action not in {"smp-performance-test", "smp-scaling-bench", "smp-locality-bench"}:
+        parser.error("--smoke requires an SMP benchmark action")
     if args.action == "replay" and args.buttons is None:
         parser.error("replay requires --buttons MASK,MASK,...")
     if args.action != "replay" and args.buttons is not None:
@@ -788,14 +793,16 @@ def main():
                 return build(args.release, objcopy, initramfs=archive,
                              smp_scheduler_lab=args.action in {"smp-scheduler-test", "smp-concurrency-test",
                                                                "smp-performance-test", "smp-scaling-test",
-                                                               "smp-scaling-bench"},
-                             smp_performance_lab=args.action in {"smp-performance-test", "smp-scaling-bench"})
+                                                               "smp-scaling-bench", "smp-locality-test",
+                                                               "smp-locality-bench"},
+                             smp_performance_lab=args.action in {"smp-performance-test", "smp-scaling-bench",
+                                                                 "smp-locality-bench"})
 
             linker = objcopy.with_name("rust-lld.exe" if os.name == "nt" else "rust-lld")
             if not linker.is_file():
                 raise RuntimeError(f"Rust ELF linker not found: {linker}")
             options = {"linker": linker}
-            if args.action in {"smp-performance-test", "smp-scaling-bench"}:
+            if args.action in {"smp-performance-test", "smp-scaling-bench", "smp-locality-bench"}:
                 options["smoke"] = args.smoke
             if args.action not in tests_without_input:
                 options["qmp_command"] = qmp_command
@@ -803,7 +810,8 @@ def main():
             if args.action in {"memory-pressure-test", "mixed-pressure-test", "page-reclaim-policy-test",
                                "io-scheduling-test", "pressure-scheduling-test", "swap-in-scheduling-test",
                                "smp-scheduler-test", "smp-concurrency-test", "smp-performance-test",
-                               "smp-scaling-test", "smp-scaling-bench"}:
+                               "smp-scaling-test", "smp-scaling-bench", "smp-locality-test",
+                               "smp-locality-bench"}:
                 monitor = partial(qemu_monitor, record_profile="release" if args.release else "debug")
             archive_tests[args.action].verify(image_for_archive, args.release, TARGET_DIR,
                                              monitor, wait_for, **options)

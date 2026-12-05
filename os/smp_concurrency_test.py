@@ -470,18 +470,21 @@ def verify_futex_case(image, folder, qemu_monitor, wait_for, linker):
     }
 
 
-def verify_futex_trace(lines, require):
-    placements = {1: set(), 2: set()}
-    for line in lines:
-        if match := PROCESS_DISPATCH.fullmatch(line):
-            pid = int(match["pid"])
-            require(pid in placements, f"unexpected PID in {line}")
-            placements[pid].add((int(match["cpu"]), match["root"]))
-    require(all(len(history) == 1 for history in placements.values()), f"wrong task placements {placements}")
-    (parent_cpu, parent_root), = placements[1]
-    (child_cpu, child_root), = placements[2]
-    require((parent_cpu, child_cpu) == (0, 1) and parent_root != child_root,
-            "expected separate roots on the BSP and AP")
+def verify_futex_trace(lines, require, *, cpus=2, fixed_placement=True):
+    result = {}
+    if fixed_placement:
+        placements = {1: set(), 2: set()}
+        for line in lines:
+            if match := PROCESS_DISPATCH.fullmatch(line):
+                pid = int(match["pid"])
+                require(pid in placements, f"unexpected PID in {line}")
+                placements[pid].add((int(match["cpu"]), match["root"]))
+        require(all(len(history) == 1 for history in placements.values()), f"wrong task placements {placements}")
+        (parent_cpu, parent_root), = placements[1]
+        (child_cpu, child_root), = placements[2]
+        require((parent_cpu, child_cpu) == (0, 1) and parent_root != child_root,
+                "expected separate roots on the BSP and AP")
+        result["roots_by_cpu"] = [parent_root, child_root]
 
     events = iter(line for line in lines if line.startswith("futex:") or
                   line.startswith("smp-concurrent: process ") and " reason=futex " in line)
@@ -494,10 +497,9 @@ def verify_futex_trace(lines, require):
 
     object_id = None
     retries = 0
-    blocked_by_cpu = [0, 0]
+    blocked_by_cpu = [0] * cpus
     for round_number in range(1, FUTEX_ROUNDS + 1):
-        waiter_cpu = round_number % 2
-        waiter, waker = waiter_cpu + 1, 2 - waiter_cpu
+        waiter, waker = round_number % 2 + 1, 2 - round_number % 2
         object_pattern = r"\d+" if object_id is None else object_id
         object_id = take(rf"futex: wake pid={waker} object=({object_pattern}) offset=0x0 limit=1 woken=0")[1]
         take(rf"futex: mismatch pid={waiter} object={object_id} offset=0x0 "
@@ -511,7 +513,10 @@ def verify_futex_trace(lines, require):
         require(line == f"futex: block pid={waiter} object={object_id} offset=0x4 value=0",
                 f"round {round_number} did not block as expected: {line}")
         ticket = round_number - 1
-        take(rf"smp-concurrent: process block cpu={waiter_cpu} pid={waiter} reason=futex ticket={ticket}")
+        block = take(rf"smp-concurrent: process block cpu=(\d+) pid={waiter} reason=futex ticket={ticket}")
+        waiter_cpu = int(block[1])
+        require(waiter_cpu < cpus and (not fixed_placement or waiter_cpu == waiter - 1),
+                f"waiter ran on an unexpected CPU in round {round_number}")
         take(rf"futex: ready pid={waiter} object={object_id} offset=0x4")
         take(rf"futex: wake pid={waker} object={object_id} offset=0x4 limit=1 woken=1")
         take(rf"smp-concurrent: process wake cpu={waiter_cpu} pid={waiter} reason=futex ticket={ticket}")
@@ -522,8 +527,8 @@ def verify_futex_trace(lines, require):
     require(exits == ["process: exit pid=2 status=71", "process: exit pid=1 status=0"], f"unexpected exits {exits}")
     require(lines.count("process: reap parent=1 pid=2 result=71") == 1, "missing child reap")
     return {
+        **result,
         "shared_object": int(object_id),
-        "roots_by_cpu": [parent_root, child_root],
         "rounds": FUTEX_ROUNDS,
         "early_wake_mismatches": FUTEX_ROUNDS,
         "immediate_timeouts": FUTEX_ROUNDS,

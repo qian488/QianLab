@@ -21,7 +21,9 @@ mod concurrent;
 mod swap;
 mod sync;
 #[cfg(smp_scheduler_lab)]
-pub(crate) use concurrent::{concurrent_ap, run_concurrent, stopped_cpus, ReadyPolicy};
+pub(crate) use concurrent::{
+    concurrent_ap, park_test_on_ipi, run_concurrent, stopped_cpus, ReadyPolicy,
+};
 
 pub(crate) const CAPACITY: usize = 8;
 const INIT_PID: u64 = 1;

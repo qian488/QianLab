@@ -136,6 +136,9 @@ jobs:
       - run: python os/build.py smp-scaling-test
       - run: python os/build.py smp-scaling-test --release
       - run: python os/build.py smp-scaling-bench --release --smoke
+      - run: python os/build.py smp-locality-test
+      - run: python os/build.py smp-locality-test --release
+      - run: python os/build.py smp-locality-bench --release --smoke
       - run: python os/build.py smoke --count 5
       - run: python os/build.py smoke --count 5 --release
       - run: cargo build -p qian-cli --locked
@@ -195,6 +198,7 @@ jobs:
             os/target/smp-performance/
             os/target/smp-scaling/
             os/target/smp-scaling-bench/
+            os/target/smp-locality/
             os/target/replay/
             target/lantern.qbc
           if-no-files-found: ignore
