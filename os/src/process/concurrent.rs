@@ -1,12 +1,12 @@
 use alloc::boxed::Box;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::initramfs::Archive;
 use crate::memory::Memory;
 #[cfg(smp_performance_lab)]
 use crate::smp::performance;
-use crate::smp::{self, RangeRequest, Scheduler, SpinLock};
+use crate::smp::{self, RangeBatch, RangeRequest, Scheduler, SpinLock, MAX_CPUS};
 use crate::spin::Guard;
 use crate::user::{Outcome, RemoteContext, RemoteSlice, Slice, Task};
 use crate::vmem::{LiveRange, RangeChange};
@@ -16,8 +16,32 @@ use super::{Processes, State, CAPACITY, EBUSY, INIT_PID, QUANTUM};
 
 static RUNTIME: SpinLock<Option<Box<Runtime>>> = SpinLock::new(None);
 static PUBLISHED: AtomicBool = AtomicBool::new(false);
-static AP_STOPPED: AtomicBool = AtomicBool::new(false);
-static STOP_EPOCH: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+static STOPPED: AtomicU32 = AtomicU32::new(0);
+static STOP_EPOCH: AtomicU64 = AtomicU64::new(0);
+
+#[derive(Clone, Copy)]
+pub(crate) enum ReadyPolicy {
+    Static { skewed: bool },
+    Steal { skewed: bool },
+}
+
+impl ReadyPolicy {
+    pub(crate) fn from_archive(archive: &Archive<'_>) -> Result<Self, &'static str> {
+        let skewed = match archive.find("/etc/smp-test-placement") {
+            Ok(file) if file.data == b"cpu1" => true,
+            Ok(_) => return Err("invalid SMP test placement"),
+            Err("initramfs file not found") => false,
+            Err(error) => return Err(error),
+        };
+        match archive.find("/etc/smp-ready-policy") {
+            Ok(file) if file.data == b"static" => Ok(Self::Static { skewed }),
+            Ok(file) if file.data == b"steal" => Ok(Self::Steal { skewed }),
+            Ok(_) => Err("invalid SMP ready policy"),
+            Err("initramfs file not found") => Ok(Self::Steal { skewed }),
+            Err(error) => Err(error),
+        }
+    }
+}
 
 struct MeasuredGuard {
     guard: Guard<'static, Option<Box<Runtime>>>,
@@ -57,9 +81,13 @@ impl Drop for MeasuredGuard {
 
 pub(super) struct ProcessCpus {
     count: usize,
-    cursor: [usize; 2],
-    idle: [bool; 2],
-    pub(super) roots: [Option<u64>; 2],
+    cursor: [usize; MAX_CPUS],
+    idle: [bool; MAX_CPUS],
+    pub(super) roots: [Option<u64>; MAX_CPUS],
+    policy: Option<ReadyPolicy>,
+    ready: [u8; MAX_CPUS],
+    placements: [(u64, usize); CAPACITY],
+    shootdown_test: Option<bool>,
     live_change: Option<u64>,
     quantum: u8,
     epoch_wait: bool,
@@ -67,12 +95,16 @@ pub(super) struct ProcessCpus {
 }
 
 impl ProcessCpus {
-    fn new(count: usize, quantum: u8, epoch_wait: bool) -> Self {
+    fn new(count: usize, quantum: u8, epoch_wait: bool, policy: Option<ReadyPolicy>) -> Self {
         Self {
             count,
-            cursor: [0; 2],
-            idle: [false, count == 2],
-            roots: [None; 2],
+            cursor: [0; MAX_CPUS],
+            idle: [true; MAX_CPUS],
+            roots: [None; MAX_CPUS],
+            policy,
+            ready: [0; MAX_CPUS],
+            placements: [(0, 0); CAPACITY],
+            shootdown_test: None,
             live_change: None,
             quantum,
             epoch_wait,
@@ -80,13 +112,26 @@ impl ProcessCpus {
         }
     }
 
-    fn target(&self, pid: u64) -> usize {
-        usize::from(self.count == 2 && pid != INIT_PID)
+    fn target(&self, index: usize, pid: u64) -> usize {
+        if pid == INIT_PID || self.count == 1 {
+            return 0;
+        }
+        if self.policy.is_none() {
+            return 1;
+        }
+        let (placed_pid, cpu) = self.placements[index];
+        if placed_pid == pid {
+            return cpu;
+        }
+        match self.policy {
+            Some(ReadyPolicy::Static { skewed: true } | ReadyPolicy::Steal { skewed: true }) => 1,
+            _ => (pid - 1) as usize % self.count,
+        }
     }
 
     fn release_root(&mut self, cpu: usize) {
         self.roots[cpu] = None;
-        STOP_EPOCH[cpu].fetch_add(1, Ordering::Release);
+        STOP_EPOCH.fetch_add(1, Ordering::Release);
     }
 }
 
@@ -110,8 +155,13 @@ struct Work {
 struct PendingRange {
     root: u64,
     range: LiveRange,
-    request: RangeRequest,
+    request: PendingRequest,
     operation: &'static str,
+}
+
+enum PendingRequest {
+    Peer(RangeRequest),
+    Targets(RangeBatch, u8, Option<bool>),
 }
 
 impl PendingRange {
@@ -122,11 +172,67 @@ impl PendingRange {
             request,
             operation,
         } = self;
-        let target = request.target;
-        let generation = request.generation;
         // Keep interrupts enabled and release the runtime lock during the wait.
-        request.send().unwrap_or_else(|error| fatal(error));
-        let invalidated = request.finish().unwrap_or_else(|error| fatal(error));
+        let (targets, generation, invalidated, legacy) = match request {
+            PendingRequest::Peer(request) => {
+                let targets = 1 << request.target;
+                let generation = request.generation;
+                request.send().unwrap_or_else(|error| fatal(error));
+                let invalidated = request.finish().unwrap_or_else(|error| fatal(error));
+                (
+                    targets,
+                    generation,
+                    if invalidated { targets } else { 0 },
+                    true,
+                )
+            }
+            PendingRequest::Targets(request, targets, test) => {
+                let generation = request.generation;
+                request.send().unwrap_or_else(|error| fatal(error));
+                if let Some(release) = test {
+                    let previous = request
+                        .test_deferred(3)
+                        .unwrap_or_else(|error| fatal(error));
+                    {
+                        let mut guard = RUNTIME.lock();
+                        let memory = &mut guard.as_mut().expect("active process scheduler").memory;
+                        let probe = memory
+                            .smp_allocate_page()
+                            .unwrap_or_else(|error| fatal(error));
+                        if range.retired_frames().any(|frame| frame == probe) {
+                            fatal("allocator returned a frame before all confirmations");
+                        }
+                        writeln!(Serial, "smp-scale: vmem held generation={generation} target=3 frame={probe:#x} retired={} previous={previous} deliveries=2", range.retired_frames().count()).ok();
+                        memory.smp_release_frame(probe);
+                    }
+                    if release {
+                        let deadline = interrupts::ticks() + 100;
+                        while RUNTIME
+                            .lock()
+                            .as_ref()
+                            .expect("active process scheduler")
+                            .cpus()
+                            .roots[3]
+                            == Some(root)
+                        {
+                            if interrupts::ticks() >= deadline {
+                                fatal("test target did not leave the user root");
+                            }
+                            core::hint::spin_loop();
+                        }
+                        request
+                            .release_deferred(3)
+                            .unwrap_or_else(|error| fatal(error));
+                    }
+                }
+                (
+                    targets,
+                    generation,
+                    request.finish().unwrap_or_else(|error| fatal(error)),
+                    false,
+                )
+            }
+        };
 
         let mut guard = RUNTIME.lock();
         let runtime = guard.as_mut().expect("active process scheduler");
@@ -134,10 +240,23 @@ impl PendingRange {
         let retired = range.retired_frames().count();
         let address = range.first();
         let pages = range.pages();
-        let ack = if invalidated { "invlpg" } else { "cr3" };
-        writeln!(Serial, "smp-concurrent: vmem ack cpu={cpu} target={target} pid={pid} root={root:#x} address={address:#x} pages={pages} generation={generation} op={operation} ack={ack}").ok();
+        for target in 0..MAX_CPUS {
+            if targets & (1 << target) != 0 {
+                let ack = if invalidated & (1 << target) != 0 {
+                    "invlpg"
+                } else {
+                    "cr3"
+                };
+                writeln!(Serial, "smp-concurrent: vmem ack cpu={cpu} target={target} pid={pid} root={root:#x} address={address:#x} pages={pages} generation={generation} op={operation} ack={ack}").ok();
+            }
+        }
         unsafe { range.finish(&mut runtime.memory, pid) };
-        writeln!(Serial, "smp-concurrent: vmem complete cpu={cpu} target={target} pid={pid} root={root:#x} address={address:#x} pages={pages} generation={generation} op={operation} retired={retired}").ok();
+        if legacy {
+            let target = targets.trailing_zeros();
+            writeln!(Serial, "smp-concurrent: vmem complete cpu={cpu} target={target} pid={pid} root={root:#x} address={address:#x} pages={pages} generation={generation} op={operation} retired={retired}").ok();
+        } else {
+            writeln!(Serial, "smp-scale: vmem complete cpu={cpu} targets={targets:#x} pid={pid} root={root:#x} address={address:#x} pages={pages} generation={generation} op={operation} retired={retired}").ok();
+        }
         runtime.processes.slots[index]
             .as_mut()
             .expect("mapping caller")
@@ -152,6 +271,7 @@ pub(crate) fn run_concurrent(
     init: Task,
     archive: &'static Archive<'static>,
     scheduler: &Scheduler,
+    policy: Option<ReadyPolicy>,
 ) -> (Memory, Result<Outcome, &'static str>) {
     let mut processes = match Processes::new(&mut memory, init, archive) {
         Ok(processes) => processes,
@@ -169,7 +289,18 @@ pub(crate) fn run_concurrent(
     let epoch_wait = archive
         .find("/etc/smp-stop-wait")
         .is_ok_and(|file| file.data == b"epoch");
-    processes.concurrent = Some(ProcessCpus::new(scheduler.cpu_count(), quantum, epoch_wait));
+    let mut cpus = ProcessCpus::new(scheduler.cpu_count(), quantum, epoch_wait, policy);
+    if policy.is_some() && cpus.count == 4 {
+        cpus.shootdown_test = archive
+            .find("/etc/smp-test-shootdown")
+            .ok()
+            .and_then(|file| match file.data {
+                b"release" => Some(true),
+                b"timeout" => Some(false),
+                _ => None,
+            });
+    }
+    processes.concurrent = Some(cpus);
     *RUNTIME.lock() = Some(Box::new(Runtime {
         memory,
         processes,
@@ -178,15 +309,20 @@ pub(crate) fn run_concurrent(
     }));
     PUBLISHED.store(true, Ordering::Release);
     run_cpu(0);
-    if scheduler.cpu_count() == 2 {
-        let deadline = interrupts::ticks().saturating_add(100);
-        while !AP_STOPPED.load(Ordering::Acquire) {
-            if interrupts::ticks() >= deadline {
-                // The AP may still hold its task's root.
-                fatal("AP did not quiesce after init exited");
-            }
-            core::hint::spin_loop();
+    STOPPED.fetch_or(1, Ordering::Release);
+    let expected = (1 << scheduler.cpu_count()) - 1;
+    let deadline = interrupts::ticks().saturating_add(100);
+    while stopped_cpus() != expected {
+        if interrupts::ticks() >= deadline {
+            writeln!(
+                Serial,
+                "smp-scale: waiting stopped-mask={:#x} expected={expected:#x}",
+                stopped_cpus()
+            )
+            .ok();
+            fatal("AP did not quiesce after init exited");
         }
+        core::hint::spin_loop();
     }
     let Runtime {
         mut memory,
@@ -194,16 +330,26 @@ pub(crate) fn run_concurrent(
         outcome,
         ..
     } = *RUNTIME.lock().take().expect("published process scheduler");
+    if policy.is_some() {
+        for cpu in 0..scheduler.cpu_count() {
+            smp::checked_boot_stack(cpu).unwrap_or_else(|error| fatal(error));
+            crate::user::checked_entry_stack(cpu).unwrap_or_else(|error| fatal(error));
+        }
+    }
     processes.cleanup(&mut memory);
     (memory, outcome.expect("init outcome"))
 }
 
-pub(crate) fn concurrent_ap() -> ! {
+pub(crate) fn stopped_cpus() -> u32 {
+    STOPPED.load(Ordering::Acquire)
+}
+
+pub(crate) fn concurrent_ap(cpu: usize) -> ! {
     while !PUBLISHED.load(Ordering::Acquire) {
         core::hint::spin_loop();
     }
-    run_cpu(1);
-    AP_STOPPED.store(true, Ordering::Release);
+    run_cpu(cpu);
+    STOPPED.fetch_or(1 << cpu, Ordering::Release);
     crate::halt()
 }
 
@@ -227,7 +373,7 @@ fn run_cpu(cpu: usize) {
                 tick,
             )
         };
-        notify_peer(cpu, peer);
+        notify_peers(peer);
         let Some(work) = work else {
             smp::idle_when(|| {
                 // The peer may need the BSP's PIT while holding this lock.
@@ -274,12 +420,10 @@ fn run_cpu(cpu: usize) {
                 #[cfg(smp_performance_lab)]
                 performance::root_wait(pid, rechecks, waiting_since);
                 runtime.complete(cpu, index, pid, sequence, result.take().unwrap());
+                runtime.refresh_ready();
                 break runtime.should_notify(cpu);
             }
-            if runtime.outcome.is_none()
-                && runtime.cpus().live_change.is_none()
-                && runtime.cpus().roots[cpu ^ 1] == Some(root)
-            {
+            if runtime.outcome.is_none() && runtime.cpus().live_change.is_none() {
                 if let Some(change) = result.as_ref().and_then(RemoteSlice::range_change) {
                     #[cfg(smp_performance_lab)]
                     performance::root_wait(pid, rechecks, waiting_since);
@@ -289,11 +433,10 @@ fn run_cpu(cpu: usize) {
                     if let Some(pending) = pending {
                         pending.finish(cpu, index, pid);
                     }
-                    break RUNTIME
-                        .lock()
-                        .as_ref()
-                        .expect("active process scheduler")
-                        .should_notify(cpu);
+                    let mut guard = RUNTIME.lock();
+                    let runtime = guard.as_mut().expect("active process scheduler");
+                    runtime.refresh_ready();
+                    break runtime.should_notify(cpu);
                 }
             }
             if interrupts::ticks() >= deadline {
@@ -307,11 +450,10 @@ fn run_cpu(cpu: usize) {
             let epoch = runtime
                 .cpus()
                 .epoch_wait
-                .then(|| STOP_EPOCH[cpu ^ 1].load(Ordering::Relaxed));
+                .then(|| STOP_EPOCH.load(Ordering::Relaxed));
             drop(guard);
             if let Some(epoch) = epoch {
-                while STOP_EPOCH[cpu ^ 1].load(Ordering::Acquire) == epoch
-                    && interrupts::ticks() < deadline
+                while STOP_EPOCH.load(Ordering::Acquire) == epoch && interrupts::ticks() < deadline
                 {
                     core::hint::spin_loop();
                 }
@@ -319,19 +461,20 @@ fn run_cpu(cpu: usize) {
                 core::hint::spin_loop();
             }
         };
-        notify_peer(cpu, peer);
+        notify_peers(peer);
     }
-    notify_peer(cpu, true);
+    let targets = RUNTIME
+        .lock()
+        .as_ref()
+        .expect("active process scheduler")
+        .should_notify(cpu);
+    notify_peers(targets);
 }
 
-fn notify_peer(cpu: usize, notify: bool) {
-    if notify {
-        let cpus = RUNTIME
-            .lock()
-            .as_ref()
-            .map_or(0, |runtime| runtime.cpus().count);
-        if cpus == 2 {
-            smp::notify(cpu ^ 1).unwrap_or_else(|error| fatal(error));
+fn notify_peers(targets: u8) {
+    for target in 0..MAX_CPUS {
+        if targets & (1 << target) != 0 {
+            smp::notify(target).unwrap_or_else(|error| fatal(error));
         }
     }
 }
@@ -352,13 +495,56 @@ impl Runtime {
         self.processes.concurrent.as_mut().expect("concurrent CPUs")
     }
 
+    fn refresh_ready(&mut self) {
+        if self.cpus().policy.is_none() {
+            return;
+        }
+        let mut ready = [0; MAX_CPUS];
+        for (index, process) in self.processes.slots.iter().enumerate() {
+            if let Some(process) = process.as_ref().filter(|p| p.state == State::Ready) {
+                ready[self.cpus().target(index, process.pid)] |= 1 << index;
+            }
+        }
+        self.cpus_mut().ready = ready;
+    }
+
     fn next_task(&self, cpu: usize) -> Option<usize> {
+        if let Some(index) = self.pick_task(cpu, cpu, false) {
+            return Some(index);
+        }
         let cpus = self.cpus();
-        (0..CAPACITY)
+        if !matches!(cpus.policy, Some(ReadyPolicy::Steal { .. })) {
+            return None;
+        }
+        (0..cpus.count)
+            .filter(|&source| source != cpu)
+            .filter_map(|source| {
+                let (index, count) = self.runnable(source, cpu, true);
+                index.map(|index| (index, count, core::cmp::Reverse(source)))
+            })
+            .max_by_key(|&(_, count, source)| (count, source))
+            .map(|(index, _, _)| index)
+    }
+
+    fn pick_task(&self, source: usize, cpu: usize, migrating: bool) -> Option<usize> {
+        self.runnable(source, cpu, migrating).0
+    }
+
+    fn runnable(&self, source: usize, cpu: usize, migrating: bool) -> (Option<usize>, usize) {
+        let cpus = self.cpus();
+        let mut count = 0;
+        let index = (0..CAPACITY)
             .map(|offset| (cpus.cursor[cpu] + offset) % CAPACITY)
             .filter(|&index| {
                 self.processes.slots[index].as_ref().is_some_and(|process| {
-                    if process.state != State::Ready || cpus.target(process.pid) != cpu {
+                    if process.state != State::Ready
+                        || (migrating && process.pid == INIT_PID)
+                        || if cpus.policy.is_some() {
+                            cpus.ready[source] & (1 << index) == 0
+                        } else {
+                            cpus.target(index, process.pid) != source
+                        }
+                    {
                         return false;
                     }
                     let root = process.task.as_ref().expect("ready task").root();
@@ -371,7 +557,9 @@ impl Runtime {
                         .is_some_and(|(ticket, _)| self.processes.disk_wait_uses_root(ticket, root))
                 })
             })
-            .min_by_key(|&index| self.processes.schedule_key(index))
+            .inspect(|_| count += 1)
+            .min_by_key(|&index| self.processes.schedule_key(index));
+        (index, count)
     }
 
     fn dispatch(&mut self, cpu: usize) -> Option<Work> {
@@ -380,7 +568,16 @@ impl Runtime {
         let index = index?;
         self.processes.advance_virtual_clock(index);
         let root = self.processes.ready_task(index).root();
+        let pid = self.processes.slots[index]
+            .as_ref()
+            .expect("ready task")
+            .pid;
+        let source = self.cpus().target(index, pid);
         let cpus = self.cpus_mut();
+        if cpus.policy.is_some() {
+            cpus.ready[source] &= !(1 << index);
+            cpus.placements[index] = (pid, cpu);
+        }
         assert!(cpus.roots[cpu].is_none());
         cpus.roots[cpu] = Some(root);
         cpus.cursor[cpu] = (index + 1) % CAPACITY;
@@ -392,7 +589,15 @@ impl Runtime {
             .as_mut()
             .expect("dispatched process");
         process.state = State::Running { cpu, sequence };
-        let pid = process.pid;
+        if source != cpu {
+            #[cfg(smp_performance_lab)]
+            performance::migration(pid, sequence, source, cpu);
+            writeln!(
+                Serial,
+                "smp-scale: migrate pid={pid} from={source} to={cpu} seq={sequence}"
+            )
+            .ok();
+        }
         writeln!(
             Serial,
             "smp-concurrent: process dispatch cpu={cpu} pid={pid} seq={sequence} root={root:#x}"
@@ -476,13 +681,32 @@ impl Runtime {
                 return None;
             }
         };
-        let request = RangeRequest::for_peer(root, range.first(), range.pages())
-            .unwrap_or_else(|error| fatal(error));
-        writeln!(
-            Serial,
-            "smp-concurrent: vmem shootdown cpu={cpu} target={} pid={pid} root={root:#x} address={:#x} pages={} generation={} op={operation}",
-            request.target, range.first(), range.pages(), request.generation
-        ).ok();
+        let address = range.first();
+        let pages = range.pages();
+        let request = if self.cpus().policy.is_none() {
+            let request =
+                RangeRequest::for_peer(root, address, pages).unwrap_or_else(|error| fatal(error));
+            writeln!(Serial, "smp-concurrent: vmem shootdown cpu={cpu} target={} pid={pid} root={root:#x} address={address:#x} pages={pages} generation={} op={operation}", request.target, request.generation).ok();
+            PendingRequest::Peer(request)
+        } else {
+            let targets = self
+                .cpus()
+                .roots
+                .iter()
+                .enumerate()
+                .fold(0, |mask, (target, owner)| {
+                    mask | if *owner == Some(root) { 1 << target } else { 0 }
+                });
+            let test = self
+                .cpus()
+                .shootdown_test
+                .filter(|_| cpu == 0 && targets == 0xe && operation == "unmap");
+            let deferred = if test.is_some() { 1 << 3 } else { 0 };
+            let request = RangeBatch::publish(root, address, pages, targets, deferred)
+                .unwrap_or_else(|error| fatal(error));
+            writeln!(Serial, "smp-scale: vmem shootdown cpu={cpu} targets={targets:#x} pid={pid} root={root:#x} address={address:#x} pages={pages} generation={} op={operation}", request.generation).ok();
+            PendingRequest::Targets(request, targets, test)
+        };
         self.cpus_mut().live_change = Some(root);
         // Protect this root from both trap commits and deferred copyout/
         // reclaim when the peer has already announced its stop.
@@ -547,6 +771,7 @@ impl Runtime {
         processes.wake_pipe_waiters(&mut self.memory);
         processes.wake_poll_waiters(&mut self.memory, tick);
         self.log_wakes(waiting);
+        self.refresh_ready();
         if cpu == 0
             && self.cpus().roots.iter().all(Option::is_none)
             && !self.processes.has_waiters()
@@ -556,8 +781,7 @@ impl Runtime {
                 .iter()
                 .flatten()
                 .any(|process| matches!(process.state, State::TrapPending { .. }))
-            && self.next_task(0).is_none()
-            && self.next_task(1).is_none()
+            && (0..self.cpus().count).all(|cpu| self.next_task(cpu).is_none())
         {
             self.outcome = Some(Err(
                 "concurrent process table has no runnable process or device waiter",
@@ -565,16 +789,24 @@ impl Runtime {
         }
     }
 
-    fn should_notify(&self, cpu: usize) -> bool {
-        self.cpus().count == 2
-            && self.cpus().idle[cpu ^ 1]
-            && (self.outcome.is_some()
-                || self.next_task(cpu ^ 1).is_some()
-                || (cpu == 1
-                    && self.processes.slots.iter().flatten().any(|process| {
-                        process.state.disk_ticket().is_some()
-                            || matches!(process.state, State::PageReadFailed(_))
-                    })))
+    fn should_notify(&self, cpu: usize) -> u8 {
+        let cpus = self.cpus();
+        let mut targets = 0;
+        for (target, &idle) in cpus.idle[..cpus.count].iter().enumerate() {
+            if target != cpu
+                && idle
+                && (self.outcome.is_some()
+                    || self.next_task(target).is_some()
+                    || (target == 0
+                        && self.processes.slots.iter().flatten().any(|process| {
+                            process.state.disk_ticket().is_some()
+                                || matches!(process.state, State::PageReadFailed(_))
+                        })))
+            {
+                targets |= 1 << target;
+            }
+        }
+        targets
     }
 
     fn waiting(&self) -> [Option<(u64, State)>; CAPACITY] {
@@ -585,13 +817,15 @@ impl Runtime {
     }
 
     fn log_wakes(&self, waiting: [Option<(u64, State)>; CAPACITY]) {
-        for (previous, current) in waiting.into_iter().zip(&self.processes.slots) {
+        for (index, (previous, current)) in
+            waiting.into_iter().zip(&self.processes.slots).enumerate()
+        {
             let Some(((pid, state), current)) = previous.zip(current.as_ref()) else {
                 continue;
             };
             if pid == current.pid && current.state == State::Ready {
                 let (reason, ticket) = wait_data(state).expect("blocked state");
-                let cpu = self.cpus().target(pid);
+                let cpu = self.cpus().target(index, pid);
                 writeln!(Serial, "smp-concurrent: process wake cpu={cpu} pid={pid} reason={reason} ticket={ticket}").ok();
             }
         }

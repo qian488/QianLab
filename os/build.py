@@ -43,6 +43,8 @@ import scheduler_test
 import shmem_test
 import smp_concurrency_test
 import smp_performance_test
+import smp_scaling_bench
+import smp_scaling_test
 import smp_scheduler_test
 import smp_test
 import storage_test
@@ -108,7 +110,7 @@ def check(require_qemu):
 def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, native_programs=None,
           scheduler_lab=False, keyboard_case=None, elf_programs=None, elf_failure_test=False,
           initramfs=None, advanced_lab=False, smp_lab=False, smp_scheduler_lab=False,
-          smp_concurrent_default=False, smp_performance_lab=False):
+          smp_concurrent_default=False, smp_performance_lab=False, smp_balanced_default=False):
     profile = "release" if release else "debug"
     image = CONSOLE_IMAGE if cartridge else IMAGE
     if replay:
@@ -150,12 +152,15 @@ def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, nativ
     environment.pop("QIAN_OS_SMP_SCHEDULER", None)
     environment.pop("QIAN_OS_SMP_CONCURRENT", None)
     environment.pop("QIAN_OS_SMP_PERFORMANCE", None)
+    environment.pop("QIAN_OS_SMP_BALANCED", None)
     if smp_scheduler_lab:
         environment["QIAN_OS_SMP_SCHEDULER"] = "1"
     if smp_concurrent_default:
         environment["QIAN_OS_SMP_CONCURRENT"] = "1"
     if smp_performance_lab:
         environment["QIAN_OS_SMP_PERFORMANCE"] = "1"
+    if smp_balanced_default:
+        environment["QIAN_OS_SMP_BALANCED"] = "1"
     if smp_lab:
         environment["QIAN_OS_SMP"] = "1"
     if cartridge:
@@ -210,15 +215,16 @@ def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, nativ
 
 
 def qemu_args(image, memory_mib=32, *, data_drive=None, persistent_data=False, cpus=1,
-              threaded_tcg=False):
+              threaded_tcg=False, explicit_topology=False):
     # QEMU treats a comma inside a -drive value as a separator unless doubled.
     image = str(image).replace(",", ",,")
     boot_drive = f"format=raw,file={image}" + (",snapshot=on" if persistent_data else "")
     machine = ["-machine", "pc", "-accel", "tcg,thread=multi"] if threaded_tcg else [
         "-machine", "pc,accel=tcg",
     ]
+    topology = f"cpus={cpus},sockets=1,cores={cpus},threads=1" if explicit_topology or cpus > 2 else str(cpus)
     command = ["qemu-system-x86_64", *machine, "-m", f"{memory_mib}M",
-               "-smp", str(cpus), "-drive", boot_drive, "-boot", "c", "-no-reboot"]
+               "-smp", topology, "-drive", boot_drive, "-boot", "c", "-no-reboot"]
     if not persistent_data:
         command += ["-snapshot"]
     if isinstance(data_drive, dict):
@@ -279,13 +285,14 @@ def image_pixels(file):
 @contextmanager
 def qemu_monitor(image, serial, errors, memory_mib=32, *, deterministic=False,
                  data_drive=None, persistent_data=False, cpus=1, record_profile=None,
-                 threaded_tcg=False):
+                 threaded_tcg=False, explicit_topology=False):
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
         port = reserved.getsockname()[1]
     serial.write_text("", encoding="utf-8")
     command = qemu_args(image, memory_mib, data_drive=data_drive,
-                        persistent_data=persistent_data, cpus=cpus, threaded_tcg=threaded_tcg) + [
+                        persistent_data=persistent_data, cpus=cpus, threaded_tcg=threaded_tcg,
+                        explicit_topology=explicit_topology) + [
         "-display", "none", "-serial", "file:" + str(serial), "-monitor", "none",
         "-qmp", f"tcp:127.0.0.1:{port},server=on,wait=off",
     ]
@@ -667,13 +674,15 @@ def main():
         "smp-scheduler-test": smp_scheduler_test,
         "smp-concurrency-test": smp_concurrency_test,
         "smp-performance-test": smp_performance_test,
+        "smp-scaling-test": smp_scaling_test,
+        "smp-scaling-bench": smp_scaling_bench,
     }
     tests_without_input = {"fs-test", "vmem-test", "file-mapping-test", "runtime-disk-test",
                            "storage-test", "async-disk-test", "execution-test", "paging-test",
                            "sync-test", "file-cache-budget-test", "memory-pressure-test",
                            "mixed-pressure-test", "page-reclaim-policy-test", "io-scheduling-test",
                            "pressure-scheduling-test", "swap-in-scheduling-test", "smp-concurrency-test",
-                           "smp-performance-test"}
+                           "smp-performance-test", "smp-scaling-test", "smp-scaling-bench"}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["check", "build", "run", "smoke", "replay", "memory-test",
                                            "native-test", "scheduler-test", "advanced-test", "keyboard-test", "elf-test", "smp-test",
@@ -694,13 +703,16 @@ def main():
                         help="boot a statically linked QianOS ELF64 user program with run")
     parser.add_argument("--initramfs", type=Path, metavar="FILE.cpio",
                         help="boot /bin/init from an uncompressed cpio newc archive with run")
-    parser.add_argument("--smp", type=int, choices=(1, 2),
-                        help="run an initramfs using the SMP scheduler with one or two vCPUs")
-    parser.add_argument("--smp-concurrent", action="store_true",
-                        help="run an initramfs with independent per-CPU scheduling")
+    parser.add_argument("--smp", type=int, choices=range(1, 5), metavar="{1,2,3,4}",
+                        help="run an initramfs using the SMP scheduler")
+    smp_mode = parser.add_mutually_exclusive_group()
+    smp_mode.add_argument("--smp-concurrent", action="store_true",
+                          help="run an initramfs with independent per-CPU scheduling")
+    smp_mode.add_argument("--smp-balanced", action="store_true",
+                          help="run an initramfs with per-CPU queues and load balancing")
     args = parser.parse_args()
-    if args.smoke and args.action != "smp-performance-test":
-        parser.error("--smoke requires smp-performance-test")
+    if args.smoke and args.action not in {"smp-performance-test", "smp-scaling-bench"}:
+        parser.error("--smoke requires smp-performance-test or smp-scaling-bench")
     if args.action == "replay" and args.buttons is None:
         parser.error("replay requires --buttons MASK,MASK,...")
     if args.action != "replay" and args.buttons is not None:
@@ -719,6 +731,8 @@ def main():
         parser.error("--smp requires run --initramfs")
     if args.smp_concurrent and args.smp is None:
         parser.error("--smp-concurrent requires run --initramfs --smp")
+    if args.smp_balanced and args.smp is None:
+        parser.error("--smp-balanced requires run --initramfs --smp")
     if args.linux and (sys.platform != "linux" or platform.machine() != "x86_64"):
         parser.error("--linux requires a Linux x86-64 host")
     try:
@@ -773,21 +787,23 @@ def main():
             def image_for_archive(archive):
                 return build(args.release, objcopy, initramfs=archive,
                              smp_scheduler_lab=args.action in {"smp-scheduler-test", "smp-concurrency-test",
-                                                               "smp-performance-test"},
-                             smp_performance_lab=args.action == "smp-performance-test")
+                                                               "smp-performance-test", "smp-scaling-test",
+                                                               "smp-scaling-bench"},
+                             smp_performance_lab=args.action in {"smp-performance-test", "smp-scaling-bench"})
 
             linker = objcopy.with_name("rust-lld.exe" if os.name == "nt" else "rust-lld")
             if not linker.is_file():
                 raise RuntimeError(f"Rust ELF linker not found: {linker}")
             options = {"linker": linker}
-            if args.action == "smp-performance-test":
+            if args.action in {"smp-performance-test", "smp-scaling-bench"}:
                 options["smoke"] = args.smoke
             if args.action not in tests_without_input:
                 options["qmp_command"] = qmp_command
             monitor = qemu_monitor
             if args.action in {"memory-pressure-test", "mixed-pressure-test", "page-reclaim-policy-test",
                                "io-scheduling-test", "pressure-scheduling-test", "swap-in-scheduling-test",
-                               "smp-scheduler-test", "smp-concurrency-test", "smp-performance-test"}:
+                               "smp-scheduler-test", "smp-concurrency-test", "smp-performance-test",
+                               "smp-scaling-test", "smp-scaling-bench"}:
                 monitor = partial(qemu_monitor, record_profile="release" if args.release else "debug")
             archive_tests[args.action].verify(image_for_archive, args.release, TARGET_DIR,
                                              monitor, wait_for, **options)
@@ -809,10 +825,12 @@ def main():
         image = build(args.release, objcopy, args.cartridge, args.buttons,
                       memory_lab=args.action == "memory-test", scheduler_lab=args.action == "scheduler-test",
                       initramfs=args.initramfs, smp_scheduler_lab=args.smp is not None,
-                      smp_concurrent_default=args.smp_concurrent)
+                      smp_concurrent_default=args.smp_concurrent, smp_balanced_default=args.smp_balanced)
         if args.action == "run":
             return subprocess.call(qemu_args(image, cpus=args.smp or 1,
-                                             threaded_tcg=args.smp_concurrent and args.smp == 2)
+                                             threaded_tcg=(args.smp or 1) > 2 or
+                                             (args.smp_concurrent or args.smp_balanced) and args.smp == 2,
+                                             explicit_topology=args.smp_balanced)
                                    + ["-serial", "stdio", "-monitor", "none"])
         if args.action == "replay":
             replay_console(image, args.buttons)

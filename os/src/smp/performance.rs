@@ -7,17 +7,22 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::{initramfs::Archive, interrupts, spin::SpinLock, Serial};
 
-use super::{lapic_eoi, lapic_id, send_interrupt};
+use super::{lapic_eoi, lapic_id, send_interrupt, MAX_CPUS};
 
 pub(crate) const CLOCK_VECTOR: u32 = 0xf6;
 const CLOCK_SAMPLES: usize = 32;
 const EVENTS_PER_CPU: usize = 1024;
 static ENABLED: AtomicBool = AtomicBool::new(false);
+static SCALING: AtomicBool = AtomicBool::new(false);
 static TRACE: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
-static CLOCK_ACK: AtomicU32 = AtomicU32::new(0);
-static CLOCK_TSC: AtomicU64 = AtomicU64::new(0);
-static EVENTS: [SpinLock<Vec<Event>>; 2] = [const { SpinLock::new(Vec::new()) }; 2];
+static CLOCK_REPLIES: [ClockReply; MAX_CPUS] = [const {
+    ClockReply {
+        ack: AtomicU32::new(0),
+        tsc: AtomicU64::new(0),
+    }
+}; MAX_CPUS];
+static EVENTS: [SpinLock<Vec<Event>>; MAX_CPUS] = [const { SpinLock::new(Vec::new()) }; MAX_CPUS];
 static OVERFLOW: AtomicBool = AtomicBool::new(false);
 static CPUS: AtomicU32 = AtomicU32::new(0);
 static MEASUREMENT: SpinLock<Measurement> = SpinLock::new(Measurement {
@@ -25,7 +30,7 @@ static MEASUREMENT: SpinLock<Measurement> = SpinLock::new(Measurement {
     end: None,
     units: 0,
     checksum: 0,
-    clocks: [[Clock::EMPTY; CLOCK_SAMPLES]; 2],
+    clocks: [[[Clock::EMPTY; CLOCK_SAMPLES]; MAX_CPUS - 1]; 2],
 });
 static WAIT_EPISODES: AtomicU64 = AtomicU64::new(0);
 static RECHECKS: AtomicU64 = AtomicU64::new(0);
@@ -35,7 +40,13 @@ static ROOT_WAIT: AtomicU64 = AtomicU64::new(0);
 static IPIS: AtomicU64 = AtomicU64::new(0);
 static RECLAIMS: AtomicU64 = AtomicU64::new(0);
 static SWAPS: AtomicU64 = AtomicU64::new(0);
+static MIGRATIONS: AtomicU64 = AtomicU64::new(0);
 static READY_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+struct ClockReply {
+    ack: AtomicU32,
+    tsc: AtomicU64,
+}
 
 #[derive(Clone, Copy)]
 struct Stamp {
@@ -72,7 +83,7 @@ struct Measurement {
     end: Option<Stamp>,
     units: u64,
     checksum: u64,
-    clocks: [[Clock; CLOCK_SAMPLES]; 2],
+    clocks: [[[Clock; CLOCK_SAMPLES]; MAX_CPUS - 1]; 2],
 }
 
 struct Event {
@@ -83,7 +94,11 @@ struct Event {
     value: u64,
 }
 
-pub(crate) fn configure(archive: &Archive<'_>, cpus: usize) -> Result<(), &'static str> {
+pub(crate) fn configure(
+    archive: &Archive<'_>,
+    cpus: usize,
+    scaling: bool,
+) -> Result<(), &'static str> {
     let file = match archive.find("/etc/smp-performance") {
         Ok(file) => file,
         Err("initramfs file not found") => return Ok(()),
@@ -99,6 +114,7 @@ pub(crate) fn configure(archive: &Archive<'_>, cpus: usize) -> Result<(), &'stat
         }
         _ => return Err("invalid SMP performance mode"),
     }
+    SCALING.store(scaling, Ordering::Relaxed);
     CPUS.store(cpus as u32, Ordering::Relaxed);
     ENABLED.store(true, Ordering::Release);
     Ok(())
@@ -130,17 +146,16 @@ pub(crate) fn trace_timestamp() -> Option<u64> {
     (TRACE.load(Ordering::Relaxed) && running()).then(timestamp)
 }
 
-fn sample_clock(samples: &mut [Clock; CLOCK_SAMPLES]) -> Result<(), &'static str> {
-    if CPUS.load(Ordering::Relaxed) == 1 {
-        return Ok(());
-    }
+fn sample_clock(cpu: usize, samples: &mut [Clock; CLOCK_SAMPLES]) -> Result<(), &'static str> {
+    let reply = &CLOCK_REPLIES[cpu];
     for sample in samples {
-        let expected = CLOCK_ACK.load(Ordering::Relaxed) + 1;
+        let expected = reply.ack.load(Ordering::Relaxed) + 1;
         let before = timestamp();
-        send_interrupt(1, CLOCK_VECTOR)?;
+        send_interrupt(cpu as u32, CLOCK_VECTOR)?;
         let deadline = interrupts::ticks() + 20;
-        while CLOCK_ACK.load(Ordering::Acquire) != expected {
+        while reply.ack.load(Ordering::Acquire) != expected {
             if interrupts::ticks() >= deadline {
+                writeln!(Serial, "smp-perf: clock timeout cpu={cpu}").ok();
                 return Err("benchmark clock IPI timed out");
             }
             core::hint::spin_loop();
@@ -148,16 +163,25 @@ fn sample_clock(samples: &mut [Clock; CLOCK_SAMPLES]) -> Result<(), &'static str
         let after = timestamp();
         *sample = Clock {
             before,
-            remote: CLOCK_TSC.load(Ordering::Relaxed),
+            remote: reply.tsc.load(Ordering::Relaxed),
             after,
         };
     }
     Ok(())
 }
 
+fn sample_clocks(samples: &mut [[Clock; CLOCK_SAMPLES]; MAX_CPUS - 1]) -> Result<(), &'static str> {
+    let ap_count = CPUS.load(Ordering::Relaxed) as usize - 1;
+    for (index, clock) in samples[..ap_count].iter_mut().enumerate() {
+        sample_clock(index + 1, clock)?;
+    }
+    Ok(())
+}
+
 pub(crate) fn on_clock_ipi() {
-    CLOCK_TSC.store(timestamp(), Ordering::Relaxed);
-    CLOCK_ACK.fetch_add(1, Ordering::Release);
+    let reply = &CLOCK_REPLIES[lapic_id() as usize];
+    reply.tsc.store(timestamp(), Ordering::Relaxed);
+    reply.ack.fetch_add(1, Ordering::Release);
     lapic_eoi();
 }
 
@@ -165,7 +189,7 @@ pub(crate) fn marker(phase: u64, units: u64, checksum: u64) -> Result<(), &'stat
     let mut measurement = MEASUREMENT.lock();
     match phase {
         0 if measurement.start.is_none() => {
-            sample_clock(&mut measurement.clocks[0])?;
+            sample_clocks(&mut measurement.clocks[0])?;
             RUNNING.store(true, Ordering::Release);
             measurement.start = Some(Stamp::read());
         }
@@ -174,7 +198,7 @@ pub(crate) fn marker(phase: u64, units: u64, checksum: u64) -> Result<(), &'stat
             stop_logging_suppression();
             measurement.units = units;
             measurement.checksum = checksum;
-            sample_clock(&mut measurement.clocks[1])?;
+            sample_clocks(&mut measurement.clocks[1])?;
         }
         _ => return Err("invalid benchmark measurement marker"),
     }
@@ -234,6 +258,14 @@ pub(crate) fn ipi(target: u32, vector: u32) {
     }
 }
 
+pub(crate) fn migration(pid: u64, sequence: u64, source: usize, target: usize) {
+    if running() && SCALING.load(Ordering::Relaxed) {
+        debug_assert_eq!(lapic_id() as usize, target);
+        MIGRATIONS.fetch_add(1, Ordering::Relaxed);
+        event("migrate", pid, sequence, source as u64);
+    }
+}
+
 pub(crate) fn swapped(pid: u64, ticket: u64) {
     if running() {
         SWAPS.fetch_add(1, Ordering::Relaxed);
@@ -282,19 +314,35 @@ pub(crate) fn finish() -> Result<(), &'static str> {
         read(&LOCK_WAIT), read(&LOCK_HOLD), read(&ROOT_WAIT), read(&IPIS), read(&RECLAIMS), read(&SWAPS)
     ).ok();
     let cpus = CPUS.load(Ordering::Relaxed) as usize;
-    if cpus == 2 {
-        for (phase, samples) in ["start", "end"].into_iter().zip(&measurement.clocks) {
+    let scaling = SCALING.load(Ordering::Relaxed);
+    if scaling {
+        writeln!(
+            Serial,
+            "smp-scale: metrics migrations={}",
+            read(&MIGRATIONS)
+        )
+        .ok();
+    }
+    for (phase, samples) in ["start", "end"].into_iter().zip(&measurement.clocks) {
+        for (index, clock) in samples[..cpus - 1].iter().enumerate() {
+            let cpu = index + 1;
             for Clock {
                 before,
                 remote,
                 after,
-            } in samples
+            } in clock
             {
-                writeln!(
-                    Serial,
-                    "smp-perf: clock phase={phase} before={before} remote={remote} after={after}"
-                )
-                .ok();
+                if scaling {
+                    writeln!(
+                        Serial,
+                        "smp-perf: clock phase={phase} cpu={cpu} before={before} remote={remote} after={after}"
+                    ).ok();
+                } else {
+                    writeln!(
+                        Serial,
+                        "smp-perf: clock phase={phase} before={before} remote={remote} after={after}"
+                    ).ok();
+                }
             }
         }
     }

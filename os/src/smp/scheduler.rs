@@ -10,8 +10,7 @@ use crate::user::{self, Outcome, RemoteContext, RemoteSlice, Slice, Task};
 use crate::{interrupts, Serial};
 
 use super::{
-    install_trampoline, lapic_eoi, lapic_id, lapic_write, qemu_cpu_count, send_interrupt, start_ap,
-    wait_value, LAPIC, ONLINE,
+    lapic_eoi, lapic_id, lapic_write, qemu_cpu_count, send_interrupt, start_aps, wait_value, LAPIC,
 };
 
 const CONTROL: u64 = 0x6000_0000;
@@ -71,23 +70,23 @@ pub(crate) struct Scheduler {
 }
 
 impl Scheduler {
-    fn start(memory: &mut Memory) -> Result<Self, &'static str> {
+    fn start(
+        memory: &mut Memory,
+        maximum: usize,
+        missing: Option<u32>,
+    ) -> Result<Self, &'static str> {
         if core::arch::x86_64::__cpuid(1).edx & (1 << 9) == 0 {
             return Err("local APIC not available");
         }
         let cpus = usize::from(qemu_cpu_count());
-        if !(1..=2).contains(&cpus) {
-            return Err("scheduler lab supports one or two QEMU CPUs");
+        if !(1..=maximum).contains(&cpus) {
+            return Err("unsupported CPU count for the selected scheduler");
         }
         memory.smp_map_mmio(LAPIC, 0xfee0_0000)?;
         if lapic_id() != 0 {
             return Err("scheduler lab requires BSP APIC ID 0");
         }
-        if cpus == 2 {
-            install_trampoline(memory.root())?;
-            start_ap(1)?;
-            wait_value(&ONLINE, 1, "scheduler AP startup timed out")?;
-        }
+        start_aps(memory.root(), cpus, missing)?;
         interrupts::use_local_timer();
         lapic_write(LAPIC + 0x80, 0);
         lapic_write(LAPIC + 0xf0, 0x1ff);
@@ -165,8 +164,12 @@ pub(super) fn ap_loop() -> ! {
     loop {
         match AP_MODE.load(Ordering::Acquire) {
             1 => super::concurrent::ap_loop(),
-            2 => crate::process::concurrent_ap(),
+            2 => crate::process::concurrent_ap(lapic_id() as usize),
             _ => {}
+        }
+        if lapic_id() != 1 {
+            core::hint::spin_loop();
+            continue;
         }
         if super::shootdown::run_ap_command() {
             continue;
@@ -241,14 +244,41 @@ pub(crate) fn run_scheduler_lab(
     let archive = alloc::boxed::Box::leak(alloc::boxed::Box::new(Archive::parse(initramfs)?));
     let mode = match archive.find("/etc/smp-scheduler-mode") {
         Ok(file) => file.data,
+        Err("initramfs file not found") if cfg!(smp_balanced_default) => b"balanced-process",
         Err("initramfs file not found") if cfg!(smp_concurrent_default) => b"concurrent-process",
         Err("initramfs file not found") => b"process",
         Err(error) => return Err(error),
     };
-    let mut scheduler = Scheduler::start(&mut memory)?;
+    let balanced = mode == b"balanced-process";
+    let missing = if balanced {
+        match archive.find("/etc/smp-test-missing-ap") {
+            Ok(file) if file.data == b"3" => Some(3),
+            Ok(_) => return Err("invalid startup test CPU"),
+            Err("initramfs file not found") => None,
+            Err(error) => return Err(error),
+        }
+    } else {
+        None
+    };
+    let mut scheduler = Scheduler::start(
+        &mut memory,
+        if balanced { super::MAX_CPUS } else { 2 },
+        missing,
+    )?;
+    if balanced {
+        for cpu in 0..scheduler.cpus {
+            let stack = super::checked_boot_stack(cpu)?;
+            let entry = user::checked_entry_stack(cpu)?;
+            writeln!(
+                Serial,
+                "smp-scale: online cpu={cpu} apic={cpu} stack={stack:#x} entry={entry:#x}"
+            )
+            .ok();
+        }
+    }
     #[cfg(smp_performance_lab)]
-    if matches!(mode, b"process" | b"concurrent-process") {
-        super::performance::configure(archive, scheduler.cpus)?;
+    if balanced || matches!(mode, b"process" | b"concurrent-process") {
+        super::performance::configure(archive, scheduler.cpus, balanced)?;
     }
     let before = memory.available_pages();
     let concurrent = mode.starts_with(b"concurrent");
@@ -257,11 +287,16 @@ pub(crate) fn run_scheduler_lab(
             memory = super::concurrent::run_lab(memory, archive, &scheduler, mode)?;
         }
         b"concurrent-shootdown" => super::shootdown::run_lab(&mut memory, archive, &mut scheduler)?,
-        b"concurrent-process" => {
+        b"concurrent-process" | b"balanced-process" => {
+            let policy = if balanced {
+                Some(crate::process::ReadyPolicy::from_archive(archive)?)
+            } else {
+                None
+            };
             let init = load_task(&mut memory, archive, "/bin/init")?;
             AP_MODE.store(2, Ordering::Release);
             let (returned, result) =
-                crate::process::run_concurrent(memory, init, archive, &scheduler);
+                crate::process::run_concurrent(memory, init, archive, &scheduler, policy);
             memory = returned;
             if !matches!(result?, Outcome::Exit { status: 0, .. }) {
                 return Err("concurrent init failed");
@@ -295,6 +330,12 @@ pub(crate) fn run_scheduler_lab(
     }
     #[cfg(smp_performance_lab)]
     super::performance::finish()?;
+    if balanced {
+        let online = super::online_mask();
+        let stopped = crate::process::stopped_cpus();
+        writeln!(Serial, "smp-scale: complete cpus={} online-mask={online:#x} stopped-mask={stopped:#x} pages-before={before} pages-after={after}", scheduler.cpus).ok();
+        return Ok(());
+    }
     writeln!(
         Serial,
         "{}: complete cpus={} pages-before={before} pages-after={after}",

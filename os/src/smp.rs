@@ -1,3 +1,4 @@
+use alloc::alloc::{alloc, Layout};
 use core::arch::{asm, global_asm, x86_64::__cpuid};
 use core::fmt::Write;
 use core::ptr::{copy_nonoverlapping, read_volatile, write_volatile};
@@ -26,7 +27,7 @@ pub(crate) use scheduler::{run_scheduler_lab, Scheduler};
 #[cfg(smp_scheduler_lab)]
 pub(crate) use shootdown::on_range_ipi;
 #[cfg(smp_scheduler_lab)]
-pub(crate) use shootdown::RangeRequest;
+pub(crate) use shootdown::{RangeBatch, RangeRequest};
 
 #[cfg(smp_scheduler_lab)]
 pub(crate) fn lapic_eoi() {
@@ -55,7 +56,10 @@ const ICR_HIGH: u64 = LAPIC + 0x310;
 const APIC_ID: u64 = LAPIC + 0x20;
 const TEST_PAGE: u64 = 0x4000_6000;
 const LITMUS_ROUNDS: u32 = 10_000;
-const STACK_SIZE: usize = 16 * 1024;
+// APs can commit process traps on this stack, including VM and ATA paths.
+const STACK_SIZE: usize = 32 * 1024;
+// kernel.ld keeps the linked image below this BSP stack reservation.
+const BSP_STACK_BASE: u64 = 0x80000;
 const STACK_SENTINEL: u64 = 0x5149_414e_5354_414b;
 const SAMPLE: u64 = 0x544c_425f_5445_5354;
 const PING: u32 = 1;
@@ -68,8 +72,6 @@ const CHECK_STACK: u32 = 7;
 const PING_TIMEOUT: u32 = 8;
 
 static ONLINE: AtomicU32 = AtomicU32::new(0);
-static AP_INFO: AtomicU64 = AtomicU64::new(0);
-static AP_ROOT: AtomicU64 = AtomicU64::new(0);
 static AP_RESULT: AtomicU64 = AtomicU64::new(0);
 static REQUEST: AtomicU32 = AtomicU32::new(0);
 static PENDING: AtomicU32 = AtomicU32::new(0);
@@ -87,13 +89,21 @@ static LITMUS_DONE: AtomicU32 = AtomicU32::new(0);
 static LITMUS_READY: AtomicU32 = AtomicU32::new(0);
 static LITMUS_R1: AtomicU32 = AtomicU32::new(0);
 
-#[repr(align(16))]
-struct Stack {
-    bytes: [u8; STACK_SIZE],
+pub(crate) const MAX_CPUS: usize = 4;
+
+struct ApStartup {
+    stack_base: AtomicU64,
+    stack_pointer: AtomicU64,
+    root: AtomicU64,
 }
-static mut AP_STACK: Stack = Stack {
-    bytes: [0; STACK_SIZE],
-};
+
+static AP_STARTUP: [ApStartup; MAX_CPUS] = [const {
+    ApStartup {
+        stack_base: AtomicU64::new(0),
+        stack_pointer: AtomicU64::new(0),
+        root: AtomicU64::new(0),
+    }
+}; MAX_CPUS];
 
 #[repr(align(64))]
 struct CacheLine(AtomicU32);
@@ -108,7 +118,7 @@ global_asm!(
 .global qian_ap_trampoline_start
 .global qian_ap_trampoline_end
 .global qian_ap_trampoline_cr3
-.global qian_ap_trampoline_stack
+.global qian_ap_trampoline_stacks
 .global qian_ap_trampoline_entry
 qian_ap_trampoline_start:
     cli
@@ -146,11 +156,22 @@ tramp_protected:
 .code64
 tramp_long:
     cld
-    mov rsp, [0x8ff0]
+    mov eax, 1
+    cpuid
+    shr ebx, 24
+    cmp ebx, {max_cpus}
+    jae 1f
+    mov rsp, [rbx * 8 + 0x8f80]
+    test rsp, rsp
+    jz 1f
     mov rax, [0x8ff8]
     call rax
 1:  hlt
     jmp 1b
+
+.org qian_ap_trampoline_start + 0xf80
+qian_ap_trampoline_stacks:
+    .zero {max_cpus} * 8
 
 .org qian_ap_trampoline_start + 0xfc0
 tramp_gdt:
@@ -165,7 +186,7 @@ tramp_gdt_ptr:
 
 qian_ap_trampoline_cr3: .long 0
                         .long 0
-qian_ap_trampoline_stack: .quad 0
+                        .quad 0
 qian_ap_trampoline_entry: .quad 0
 qian_ap_trampoline_end:
 
@@ -180,14 +201,15 @@ qian_smp_probe_fault:
 qian_smp_probe_resume:
     xor eax, eax
     ret
-"#
+"#,
+    max_cpus = const MAX_CPUS,
 );
 
 extern "C" {
     static qian_ap_trampoline_start: u8;
     static qian_ap_trampoline_end: u8;
     static qian_ap_trampoline_cr3: u8;
-    static qian_ap_trampoline_stack: u8;
+    static qian_ap_trampoline_stacks: u8;
     static qian_ap_trampoline_entry: u8;
     fn qian_smp_probe(address: u64) -> u64;
     static qian_smp_probe_fault: u8;
@@ -217,24 +239,12 @@ pub fn run(memory: &mut Memory) -> Result<(), &'static str> {
         return Err("SMP experiment requires QEMU APIC IDs 0 and 1");
     }
 
-    install_trampoline(memory.root())?;
-    start_ap(1)?;
-    wait_value(&ONLINE, 1, "AP startup timed out")?;
-    let ap_stack = AP_INFO.load(Ordering::Acquire);
-    let ap_root = AP_ROOT.load(Ordering::Acquire);
-    if !(ap_stack_base()..ap_stack_top()).contains(&ap_stack) || ap_root != memory.root() {
-        return Err("AP did not select the expected stack and page tables");
-    }
-    writeln!(
-        Serial,
-        "smp: ap online apic=1 stack={ap_stack:#x} cr3={ap_root:#x}"
-    )
-    .ok();
+    start_aps(memory.root(), count as usize, None)?;
 
     let sequence = interrupt_ap(PING)?;
     wait_value(&ACK, sequence, "IPI acknowledgement timed out")?;
     let irq_stack = IRQ_STACK.load(Ordering::Acquire);
-    if !(ap_stack_base()..ap_stack_top()).contains(&irq_stack)
+    if !(ap_stack_base_for(1)..ap_stack_top_for(1)).contains(&irq_stack)
         || AP_RESULT.load(Ordering::Acquire) != u64::from(sequence)
     {
         return Err("invalid IPI response or stack");
@@ -281,13 +291,20 @@ pub fn run(memory: &mut Memory) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn install_trampoline(root: u64) -> Result<(), &'static str> {
+fn install_trampoline(root: u64, count: usize) -> Result<(), &'static str> {
     let start = &raw const qian_ap_trampoline_start;
     let size = (&raw const qian_ap_trampoline_end as usize)
         .checked_sub(start as usize)
         .ok_or("invalid AP trampoline")?;
     if size != 0x1000 || root > u64::from(u32::MAX) {
         return Err("invalid AP trampoline or CR3 address");
+    }
+    // These stacks keep AP call frames live until the guest halts.
+    let layout =
+        Layout::from_size_align((count - 1) * STACK_SIZE, 16).expect("AP boot stack layout");
+    let stacks = unsafe { alloc(layout) };
+    if stacks.is_null() {
+        return Err("unable to allocate AP bootstrap stacks");
     }
     unsafe {
         copy_nonoverlapping(start, TRAMPOLINE as *mut u8, size);
@@ -299,12 +316,18 @@ fn install_trampoline(root: u64) -> Result<(), &'static str> {
                 .write_unaligned(value);
         };
         patch(&raw const qian_ap_trampoline_cr3, root);
-        patch(&raw const qian_ap_trampoline_stack, ap_stack_top());
         patch(
             &raw const qian_ap_trampoline_entry,
             ap_main as *const () as u64,
         );
-        write_volatile(ap_stack_base() as *mut u64, STACK_SENTINEL);
+        let table = TRAMPOLINE + (&raw const qian_ap_trampoline_stacks as usize - start as usize);
+        for (apic, state) in AP_STARTUP.iter().enumerate().take(count).skip(1) {
+            let base = stacks.add((apic - 1) * STACK_SIZE);
+            let top = base.add(STACK_SIZE);
+            write_volatile(base.cast::<u64>(), STACK_SENTINEL);
+            (table as *mut u64).add(apic).write(top as u64);
+            state.stack_base.store(base as u64, Ordering::Relaxed);
+        }
     }
     fence(Ordering::SeqCst);
     Ok(())
@@ -315,10 +338,80 @@ fn start_ap(apic: u32) -> Result<(), &'static str> {
     wait_ticks(1);
     send_interrupt(apic, 0x4608)?;
     wait_ticks(1);
-    if ONLINE.load(Ordering::Acquire) == 0 {
+    if online_mask() & (1 << apic) == 0 {
         send_interrupt(apic, 0x4608)?;
     }
     Ok(())
+}
+
+pub(crate) fn start_aps(root: u64, count: usize, missing: Option<u32>) -> Result<(), &'static str> {
+    if !(1..=MAX_CPUS).contains(&count) {
+        return Err("unsupported QEMU CPU count");
+    }
+    if missing.is_some_and(|apic| !(1..count as u32).contains(&apic)) {
+        return Err("startup test APIC ID is outside the topology");
+    }
+    if lapic_id() != 0 {
+        return Err("SMP startup requires BSP APIC ID 0");
+    }
+    unsafe { write_volatile(BSP_STACK_BASE as *mut u64, STACK_SENTINEL) };
+    AP_STARTUP[0]
+        .stack_base
+        .store(BSP_STACK_BASE, Ordering::Relaxed);
+    ONLINE.store(1, Ordering::Release);
+    if count == 1 {
+        return Ok(());
+    }
+    install_trampoline(root, count)?;
+    for apic in 1..count as u32 {
+        if missing != Some(apic) {
+            start_ap(apic)?;
+        }
+        if !wait_online(apic) {
+            writeln!(
+                Serial,
+                "smp: missing apic={apic} online={:#x}",
+                online_mask()
+            )
+            .ok();
+            return Err("AP startup timed out");
+        }
+        let state = &AP_STARTUP[apic as usize];
+        let stack = state.stack_pointer.load(Ordering::Relaxed);
+        let ap_root = state.root.load(Ordering::Relaxed);
+        if !(ap_stack_base_for(apic)..ap_stack_top_for(apic)).contains(&stack) || ap_root != root {
+            return Err("AP did not select the expected stack and page tables");
+        }
+        writeln!(
+            Serial,
+            "smp: ap online apic={apic} stack={stack:#x} cr3={ap_root:#x}",
+        )
+        .ok();
+    }
+    Ok(())
+}
+
+pub(crate) fn online_mask() -> u32 {
+    ONLINE.load(Ordering::Acquire)
+}
+
+#[cfg(smp_scheduler_lab)]
+pub(crate) fn checked_boot_stack(cpu: usize) -> Result<u64, &'static str> {
+    let state = AP_STARTUP.get(cpu).ok_or("invalid CPU stack index")?;
+    if online_mask() & (1 << cpu) == 0 {
+        return Err("CPU bootstrap stack is unavailable");
+    }
+    let base = state.stack_base.load(Ordering::Relaxed);
+    let sentinel = unsafe { read_volatile(base as *const u64) };
+    if sentinel != STACK_SENTINEL {
+        writeln!(
+            Serial,
+            "smp: boot stack sentinel cpu={cpu} base={base:#x} value={sentinel:#x}"
+        )
+        .ok();
+        return Err("CPU boot stack sentinel changed");
+    }
+    Ok(base)
 }
 
 fn command_ap(request: u32) -> u32 {
@@ -490,7 +583,8 @@ extern "C" fn ap_main() -> ! {
     lapic_write(LAPIC + 0x80, 0);
     lapic_write(LAPIC + 0xf0, 0x1ff);
     let guard = STACK_SENTINEL;
-    if lapic_id() != 1 {
+    let apic = lapic_id();
+    if apic == 0 || apic >= MAX_CPUS as u32 {
         crate::halt();
     }
     #[cfg(smp_scheduler_lab)]
@@ -499,10 +593,15 @@ extern "C" fn ap_main() -> ! {
             crate::halt();
         }
     }
-    AP_INFO.store(&guard as *const u64 as u64, Ordering::Relaxed);
-    AP_ROOT.store(crate::memory::read_cr3(), Ordering::Relaxed);
+    let state = &AP_STARTUP[apic as usize];
+    state
+        .stack_pointer
+        .store(&guard as *const u64 as u64, Ordering::Relaxed);
+    state
+        .root
+        .store(crate::memory::read_cr3(), Ordering::Relaxed);
     interrupts::enable();
-    ONLINE.store(1, Ordering::Release);
+    ONLINE.fetch_or(1 << apic, Ordering::Release);
 
     #[cfg(smp_scheduler_lab)]
     if cfg!(smp_scheduler_lab) {
@@ -529,7 +628,8 @@ extern "C" fn ap_main() -> ! {
                         AP_RESULT.store(result, Ordering::Relaxed);
                     }
                     CHECK_STACK => {
-                        let bottom = unsafe { read_volatile(ap_stack_base() as *const u64) };
+                        let bottom =
+                            unsafe { read_volatile(ap_stack_base_for(apic) as *const u64) };
                         let local = unsafe { read_volatile(&guard) };
                         let checked = if bottom == STACK_SENTINEL && local == STACK_SENTINEL {
                             local
@@ -611,7 +711,7 @@ fn send_interrupt(apic: u32, command: u32) -> Result<(), &'static str> {
     Ok(())
 }
 
-fn lapic_id() -> u32 {
+pub(crate) fn lapic_id() -> u32 {
     unsafe { read_volatile(APIC_ID as *const u32) >> 24 }
 }
 
@@ -645,10 +745,21 @@ fn wait_ticks(count: u64) {
     }
 }
 
-fn ap_stack_base() -> u64 {
-    unsafe { (&raw const AP_STACK.bytes) as u64 }
+fn ap_stack_base_for(apic: u32) -> u64 {
+    AP_STARTUP[apic as usize].stack_base.load(Ordering::Relaxed)
 }
 
-fn ap_stack_top() -> u64 {
-    ap_stack_base() + STACK_SIZE as u64
+fn ap_stack_top_for(apic: u32) -> u64 {
+    ap_stack_base_for(apic).saturating_add(STACK_SIZE as u64)
+}
+
+fn wait_online(apic: u32) -> bool {
+    let deadline = interrupts::ticks() + 100;
+    while online_mask() & (1 << apic) == 0 {
+        if interrupts::ticks() >= deadline {
+            return false;
+        }
+        core::hint::spin_loop();
+    }
+    true
 }

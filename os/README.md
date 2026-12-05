@@ -293,6 +293,20 @@ python os/build.py run --initramfs archive.cpio --smp 2 --smp-concurrent
 
 `concurrent-cow-2cpu.log` 记录两个同根线程在首次提交前对同一私有页触发写缺页。沿两条停帧记录检查一次 `cow: write ... mode=copy`，然后查看两个写入结果、独立 `fork` 子进程的原值校验和页帧归还。这个专用夹具关闭 LAPIC 用户时间片，将两个线程的写入保持在各自已进入的时间片内。
 
+## 四核进程调度
+
+```powershell
+python os/build.py run --initramfs app.cpio --smp 4 --smp-balanced
+python os/build.py smp-scaling-test
+python os/build.py smp-scaling-test --release
+python os/build.py smp-scaling-bench --release
+python os/build.py smp-scaling-bench --release --smoke
+```
+
+`balanced-process` 支持 1 至 4 个 vCPU。归档中的 `/etc/smp-ready-policy` 可设为 `static` 或 `steal`，默认使用 `steal`。`static` 将任务留在分配的核，`steal` 允许空闲核接手其他核的就绪任务。PID 1 固定在 BSP。
+
+正确性摘要保存在 `os/target/smp-scaling/{debug,release}/summary.json`。在 `skew-steal-4cpu.log` 中用 PID 和派发序号配对 `smp-scale: migrate` 与目标核派发，再查找源核上一次停止记录。在 `vmem-release-4cpu.log` 中沿同一个失效代数核对延迟确认、三核确认和四帧归还。完整基准报告、原始数据和时间线保存在 `os/target/smp-scaling-bench/release/`。 [实现与实测](../docs/25-smp-scaling-plan.md#实现与本地结果)
+
 ## 双核性能基准
 
 从仓库根目录运行快速验收或完整 Release 基准。

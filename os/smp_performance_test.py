@@ -22,17 +22,23 @@ RESULT_FIELDS = (
     "units", "checksum", "cycles", "ticks", "waits", "rechecks", "lock-wait",
     "lock-hold", "root-wait", "ipis", "reclaims", "swaps",
 )
-FINISH = re.compile(r"^smp-(?:concurrent|sched): complete cpus=(\d+) pages-before=(\d+) pages-after=(\d+)\n",
-                    re.MULTILINE)
-CLOCK = re.compile(r"^smp-perf: clock phase=(start|end) before=(\d+) remote=(\d+) after=(\d+)$")
+FINISH = re.compile(
+    r"^smp-(concurrent|sched|scale): complete cpus=(\d+) "
+    r"(?:online-mask=(0x[0-9a-f]+) stopped-mask=(0x[0-9a-f]+) )?"
+    r"pages-before=(\d+) pages-after=(\d+)\n",
+    re.MULTILINE,
+)
+CLOCK = re.compile(r"^smp-perf: clock phase=(start|end) (?:cpu=(\d+) )?before=(\d+) remote=(\d+) after=(\d+)$")
+METRICS = re.compile(r"^smp-scale: metrics migrations=(\d+)$")
 EVENT = re.compile(
     r"^smp-perf: event cpu=(\d+) seq=(\d+) tsc=(\d+) tick=(\d+) "
     r"kind=([a-z-]+) pid=(\d+) id=(\d+) value=(\d+)$"
 )
 EVENT_FIELDS = ("cpu", "seq", "tsc", "tick", "kind", "pid", "id", "value")
-EVENT_KINDS = {"enter", "stop", "ready", "resume", "syscall", "batch", "root-wait", "lock", "hold", "ipi", "swap"}
+EVENT_KINDS = {"enter", "stop", "ready", "resume", "syscall", "batch", "root-wait", "lock", "hold", "ipi", "swap",
+               "migrate"}
 FAILURE = re.compile(
-    r"^(?:exception:|kernel panic:|memory: error|smp-(?:sched|concurrent|perf): error)", re.MULTILINE
+    r"^(?:exception:|kernel panic:|memory: error|smp-(?:sched|concurrent|perf|scale): error)", re.MULTILINE
 )
 
 
@@ -42,6 +48,7 @@ class Config:
     mode: str
     cpus: int
     wait: str
+    ready_policy: str | None = None
 
 
 CONFIGS = (
@@ -84,6 +91,8 @@ def lcg(seed, count):
 
 def expected_work(workload):
     count = workload["units"]
+    if workload.get("workers") == 4:
+        return 4 * count, sum(lcg(seed, count) for seed in range(1, 5))
     match workload["name"]:
         case "compute":
             return 2 * count, (lcg(1, count) << 32) | lcg(2, count)
@@ -100,6 +109,16 @@ def expected_work(workload):
 def verify(image, release, target_dir, qemu_monitor, wait_for, *, linker, smoke=False):
     profile = "release" if release else "debug"
     folder = target_dir / "smp-performance" / profile
+    report = run_matrix(image, profile, folder, qemu_monitor, wait_for, linker, smoke,
+                        ((workload, CONFIGS) for workload in workloads(smoke)))
+    report["epoch_adoption"] = compare_wait_modes(report["workloads"], smoke)
+    folder /= "smoke" if smoke else ""
+    (folder / "summary.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    write_report(folder / "report.md", report)
+    print(f"QEMU SMP performance: {folder / 'report.md'}")
+
+
+def run_matrix(image, profile, folder, qemu_monitor, wait_for, linker, smoke, suites):
     if smoke:
         folder /= "smoke"
     folder.mkdir(parents=True, exist_ok=True)
@@ -115,10 +134,11 @@ def verify(image, release, target_dir, qemu_monitor, wait_for, *, linker, smoke=
         "rounds": rounds,
         "workloads": {},
     }
-    for workload in workloads(smoke):
+    for workload, configurations in suites:
         case = folder / workload["name"]
         case.mkdir(exist_ok=True)
-        program = fs_test.link_program(linker, case, "init", FIXTURES / "workload.asm", workload["defines"])
+        fixture = workload.get("fixture", FIXTURES / "workload.asm")
+        program = fs_test.link_program(linker, case, "init", fixture, workload["defines"])
         entry = {
             "init_sha256": sha256(program).hexdigest(),
             "memory_mib": workload["memory_mib"],
@@ -130,8 +150,8 @@ def verify(image, release, target_dir, qemu_monitor, wait_for, *, linker, smoke=
         print(f"QEMU SMP performance: {workload['name']}", flush=True)
         prepared = {}
         timed = {}
-        for config in CONFIGS:
-            key = (config.mode, config.wait)
+        for config in configurations:
+            key = (config.mode, config.wait, config.ready_policy)
             if key not in prepared:
                 prepared[key] = build_boot(image, case, program, config, "timed", workload)
             timed[config.name] = prepared[key]
@@ -139,14 +159,15 @@ def verify(image, release, target_dir, qemu_monitor, wait_for, *, linker, smoke=
                 "cpus": config.cpus,
                 "mode": config.mode,
                 "stop_wait": config.wait,
+                "ready_policy": config.ready_policy,
                 "samples": [],
                 "warmups": [],
             }
         for run in range(warmups + rounds):
-            order = run % len(CONFIGS)
+            order = run % len(configurations)
             phase = "warmup" if run < warmups else "sample"
             sample_index = run + 1 if run < warmups else run - warmups + 1
-            for position, config in enumerate(CONFIGS[order:] + CONFIGS[:order]):
+            for position, config in enumerate(configurations[order:] + configurations[:order]):
                 name = f"{config.name}-{phase}-{sample_index:02}"
                 sample = run_case(timed[config.name], case, name, config, workload, profile,
                                   qemu_monitor, wait_for, trace=False)
@@ -155,25 +176,24 @@ def verify(image, release, target_dir, qemu_monitor, wait_for, *, linker, smoke=
                 entry["configs"][config.name][f"{phase}s"].append(sample)
         validate_runs(workload, entry["configs"])
         trace_workload = {**workload, "defines": workload["trace_defines"], "units": workload["trace_units"]}
-        trace_program = fs_test.link_program(linker, case, "trace-init", FIXTURES / "workload.asm",
-                                             trace_workload["defines"])
+        trace_program = fs_test.link_program(linker, case, "trace-init", fixture, trace_workload["defines"])
         entry["trace_init_sha256"] = sha256(trace_program).hexdigest()
         prepared.clear()
         diagnostics = {}
-        for config in CONFIGS:
-            key = (config.mode, config.wait)
+        for config in configurations:
+            key = (config.mode, config.wait, config.ready_policy)
             if key not in prepared:
                 prepared[key] = build_boot(image, case, trace_program, config, "trace", trace_workload)
             diagnostics[config.name] = prepared[key]
             entry["configs"][config.name]["traces"] = []
         for run in range(rounds):
-            order = run % len(CONFIGS)
-            for config in CONFIGS[order:] + CONFIGS[:order]:
+            order = run % len(configurations)
+            for config in configurations[order:] + configurations[:order]:
                 name = f"{config.name}-trace-{run + 1:02}"
                 diagnostic = run_case(diagnostics[config.name], case, name, config, trace_workload,
                                       profile, qemu_monitor, wait_for, trace=True)
                 entry["configs"][config.name]["traces"].append(diagnostic)
-        for config in CONFIGS:
+        for config in configurations:
             results = entry["configs"][config.name]
             results["summary"] = summarize(results["samples"], results["traces"])
             timeline = case / f"{config.name}-timeline.html"
@@ -181,14 +201,12 @@ def verify(image, release, target_dir, qemu_monitor, wait_for, *, linker, smoke=
             results["timeline"] = timeline.relative_to(folder).as_posix()
         validate_runs(trace_workload, entry["configs"], trace=True)
         report["workloads"][workload["name"]] = entry
-    report["epoch_adoption"] = compare_wait_modes(report["workloads"], smoke)
-    (folder / "summary.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
-    write_report(folder / "report.md", report)
-    print(f"QEMU SMP performance: {folder / 'report.md'}")
+    return report
 
 
 def build_boot(image, folder, program, config, phase, workload):
-    name = f"{config.mode}-{config.wait}-{phase}"
+    settings = (config.mode, config.wait, config.ready_policy, phase)
+    name = "-".join(setting for setting in settings if setting)
     directory = stat.S_IFDIR | 0o755
     regular = stat.S_IFREG | 0o644
     entries = [
@@ -199,6 +217,10 @@ def build_boot(image, folder, program, config, phase, workload):
         ("etc/smp-performance", regular, phase.encode("ascii")),
         ("etc/smp-stop-wait", regular, config.wait.encode("ascii")),
     ]
+    if config.ready_policy is not None:
+        entries.append(("etc/smp-ready-policy", regular, config.ready_policy.encode("ascii")))
+    if workload.get("skewed"):
+        entries.append(("etc/smp-test-placement", regular, b"cpu1"))
     if workload["name"] == "swap":
         entries.extend((
             ("etc/swap-in-mode", regular, b"irq"),
@@ -219,6 +241,8 @@ def run_case(boot, folder, name, config, workload, profile, qemu_monitor, wait_f
             "data_drive": {"driver": "file", "filename": str(disk), "cache": {"no-flush": True}},
             "persistent_data": True,
         }
+    if workload.get("scaling"):
+        options["explicit_topology"] = True
     serial = folder / f"{name}.log"
     with qemu_monitor(
         boot, serial, folder / f"{name}.stderr.log", cpus=config.cpus, threaded_tcg=True,
@@ -244,15 +268,19 @@ def parse_guest(data, config, workload, trace, name):
 
     reports = []
     events = []
-    clocks = defaultdict(list)
+    clocks = defaultdict(lambda: defaultdict(list))
+    migration_totals = []
     for line in data.splitlines():
         if line.startswith("smp-perf: result "):
             fields = re.findall(r"([a-z-]+)=(0x[0-9a-f]+|\d+)", line)
             require(tuple(key for key, _ in fields) == RESULT_FIELDS, "unexpected result fields")
             reports.append({key: int(value, 0) for key, value in fields})
         elif match := CLOCK.fullmatch(line):
-            phase, before, remote, after = match.groups()
-            clocks[phase].append([int(before), int(remote), int(after)])
+            phase, cpu, before, remote, after = match.groups()
+            require((cpu is not None) == (config.mode == "balanced-process"), "unexpected clock record format")
+            clocks[int(cpu or 1)][phase].append([int(before), int(remote), int(after)])
+        elif match := METRICS.fullmatch(line):
+            migration_totals.append(int(match[1]))
         elif match := EVENT.fullmatch(line):
             cpu, seq, tsc, tick, kind, pid, dispatch, value = match.groups()
             event = (int(cpu), int(seq), int(tsc), int(tick), kind, int(pid), int(dispatch), int(value))
@@ -260,27 +288,44 @@ def parse_guest(data, config, workload, trace, name):
             events.append(dict(zip(EVENT_FIELDS, event, strict=True)))
         elif line.startswith(("smp-perf: event ", "smp-perf: clock ")):
             require(False, f"malformed benchmark record {line}")
-    completions = FINISH.findall(data)
+    completions = [match.groups() for match in FINISH.finditer(data)]
     require(len(reports) == len(completions) == data.count("smp-perf: complete\n") == 1,
             "expected one benchmark and one process completion")
-    cpus, before, after = map(int, completions[0])
+    mode, reported_cpus, online, stopped, reported_before, reported_after = completions[0]
+    cpus, before, after = map(int, (reported_cpus, reported_before, reported_after))
     require(cpus == config.cpus and before == after and before > 0, "physical page baseline changed")
     result = reports[0]
+    if config.mode == "balanced-process":
+        expected_mask = (1 << config.cpus) - 1
+        require(mode == "scale" and online and stopped and
+                int(online, 16) == int(stopped, 16) == expected_mask,
+                "incorrect four-core completion or CPU masks")
+        require(len(migration_totals) == 1, "expected one migration counter")
+        result["migrations"] = migration_totals[0]
+        if config.ready_policy == "static":
+            require(result["migrations"] == 0, "a task migrated under static placement")
+        if trace:
+            migrations = [event for event in events if event["kind"] == "migrate"]
+            require(len(migrations) == result["migrations"], "migration counter disagrees with trace")
+            require(all(0 <= event["value"] < cpus and event["value"] != event["cpu"] for event in migrations),
+                    "invalid migration source")
+    else:
+        require(mode == ("sched" if config.mode == "process" else "concurrent")
+                and online is None and stopped is None and not migration_totals,
+                "unexpected completion for the selected scheduler")
     require((result["units"], result["checksum"]) == expected_work(workload), "wrong work count or checksum")
     require(result["cycles"] > 0, "empty measured interval")
     if workload["name"] == "swap":
         require(result["swaps"] >= result["units"] and result["reclaims"] > 0,
                 "swap workload did not exercise swap-in and reclaim")
     result["free_pages"] = after
-    if config.cpus == 1:
-        require(not clocks, "unexpected AP calibration")
-        clock = {"unit": "tsc", "offset": 0, "uncertainty": 0, "brackets": {}}
-    else:
-        require(set(clocks) == {"start", "end"} and all(len(samples) == 32 for samples in clocks.values()),
+    require(set(clocks) == set(range(1, cpus)), "clock calibration did not cover each AP")
+    for phases in clocks.values():
+        require(set(phases) == {"start", "end"} and all(len(samples) == 32 for samples in phases.values()),
                 "expected 32 clock brackets in each phase")
-        require(all(0 < before <= after and remote > 0 for samples in clocks.values()
+        require(all(0 < before <= after and remote > 0 for samples in phases.values()
                     for before, remote, after in samples), "invalid clock bracket")
-        clock = align_clocks(clocks)
+    clock = align_clocks(clocks)
     result["clock"] = clock
     if trace:
         require(events, "empty diagnostic trace")
@@ -290,18 +335,28 @@ def parse_guest(data, config, workload, trace, name):
 
 
 def align_clocks(clocks):
-    lower = max(before - remote for samples in clocks.values() for before, remote, _ in samples)
-    upper = min(after - remote for samples in clocks.values() for _, remote, after in samples)
-    if lower > upper:
-        return {"unit": "pit", "offset": None, "uncertainty": None, "brackets": dict(clocks)}
-    offset = (lower + upper) // 2
-    return {"unit": "tsc", "offset": offset, "uncertainty": upper - offset, "brackets": dict(clocks)}
+    brackets = {"brackets_by_cpu": dict(clocks)}
+    if len(clocks) <= 1:
+        brackets["brackets"] = clocks.get(1, {})
+    offsets = [0]
+    uncertainties = [0]
+    for cpu in sorted(clocks):
+        phases = clocks[cpu]
+        lower = max(before - remote for samples in phases.values() for before, remote, _ in samples)
+        upper = min(after - remote for samples in phases.values() for _, remote, after in samples)
+        if lower > upper:
+            return {"unit": "pit", "offset": None, "uncertainty": None, **brackets}
+        offset = (lower + upper) // 2
+        offsets.append(offset)
+        uncertainties.append(upper - offset)
+    return {"unit": "tsc", "offset": offsets[-1], "uncertainty": uncertainties[-1],
+            "offsets": offsets, "uncertainties": uncertainties, **brackets}
 
 
 def event_time(event, clock):
     if clock["unit"] == "pit":
         return event["tick"]
-    return event["tsc"] + event["cpu"] * clock["offset"]
+    return event["tsc"] + clock["offsets"][event["cpu"]]
 
 
 def analyze_trace(events, clock, config, workload, require):
@@ -352,10 +407,17 @@ def analyze_trace(events, clock, config, workload, require):
         elif workload["name"] == "same-root" and event["kind"] == "syscall" and event["pid"] == 1 and event["value"] == 25:
             calls.append(event)
     require(not active, f"unpaired slices {sorted(active)}")
-    require(len(per_cpu) == config.cpus and intervals, "trace did not cover all CPU lanes")
+    require(intervals and (workload.get("scaling") or len(per_cpu) == config.cpus),
+            "trace did not cover the expected CPU lanes")
     for cpu, lane in per_cpu.items():
         require(all(left["seq"] + 1 == right["seq"] and left["tsc"] <= right["tsc"]
                     for left, right in zip(lane, lane[1:])), f"nonconsecutive events on CPU {cpu}")
+    for event in events:
+        if event["kind"] == "migrate":
+            key = (event["cpu"], event["pid"], event["id"])
+            entry = entry_by_dispatch.get(key)
+            require(entry is not None and event["seq"] < entry["seq"],
+                    f"migration {key} has no following slice entry")
 
     paired = ready.keys() & resumes.keys()
     wakes = []
@@ -430,25 +492,27 @@ def summarize_slice_overlap(intervals, unit, config, require):
             "slices": len(lane),
             "duration": sum(interval["end"] - interval["start"] for interval in lane),
         })
-    overlap = 0
-    if config.cpus == 2:
-        left_cursor, right_cursor = 0, 0
-        while left_cursor < len(lanes[0]) and right_cursor < len(lanes[1]):
-            left, right = lanes[0][left_cursor], lanes[1][right_cursor]
-            start = max(left["start"], right["start"])
-            end = min(left["end"], right["end"])
-            overlap += max(0, end - start)
-            if left["end"] <= right["end"]:
-                left_cursor += 1
-            else:
-                right_cursor += 1
-    return {"unit": unit, "per_cpu": per_cpu, "overlap": overlap}
+    changes = defaultdict(int)
+    for interval in intervals:
+        changes[interval["start"]] += 1
+        changes[interval["end"]] -= 1
+    occupancy = [0] * (config.cpus + 1)
+    previous = min(changes)
+    running = 0
+    for timestamp, delta in sorted(changes.items()):
+        occupancy[running] += timestamp - previous
+        running += delta
+        previous = timestamp
+    return {"unit": unit, "per_cpu": per_cpu, "overlap": sum(occupancy[2:]),
+            "occupancy": occupancy}
 
 
 def latency(start, end, clock, require):
     delta = event_time(end, clock) - event_time(start, clock)
-    uncertainty = clock["uncertainty"] if start["cpu"] != end["cpu"] else 0
-    require(delta >= -(uncertainty or 0), f"{end['kind']} precedes {start['kind']} beyond clock uncertainty")
+    uncertainty = 0
+    if clock["unit"] == "tsc" and start["cpu"] != end["cpu"]:
+        uncertainty = clock["uncertainties"][start["cpu"]] + clock["uncertainties"][end["cpu"]]
+    require(delta >= -uncertainty, f"{end['kind']} precedes {start['kind']} beyond clock uncertainty")
     return max(0, delta)
 
 
@@ -483,10 +547,13 @@ def combine_latencies(traces, field):
 def summarize(samples, traces):
     trace_metrics = ("lock-wait", "lock-hold", "root-wait")
     overlap = {}
+    all_cpu_overlap = {}
     for unit in ("tsc", "pit"):
-        durations = [trace["user_slices"]["overlap"] for trace in traces if trace["user_slices"]["unit"] == unit]
-        if durations:
-            overlap[unit] = {**percentiles(durations), "count": len(durations)}
+        slices = [trace["user_slices"] for trace in traces if trace["user_slices"]["unit"] == unit]
+        if slices:
+            overlap[unit] = {**percentiles([sample["overlap"] for sample in slices]), "count": len(slices)}
+            all_cpu_overlap[unit] = {**percentiles([sample["occupancy"][-1] for sample in slices]),
+                                     "count": len(slices)}
     return {
         "units_per_million_tsc": percentiles([item["units"] * 1_000_000 / item["cycles"] for item in samples]),
         "per_run_rechecks_per_wait": percentiles([item["rechecks"] / item["waits"] for item in samples if item["waits"]]),
@@ -501,6 +568,9 @@ def summarize(samples, traces):
         "swap_blocked_latency": combine_latencies(traces, "swap_blocked_latency"),
         "batch_latency": combine_latencies(traces, "batch_latency"),
         "user_slice_overlap": overlap,
+        "all_cpu_user_slice_overlap": all_cpu_overlap,
+        **({"migrations": percentiles([item["migrations"] for item in samples])}
+           if "migrations" in samples[0] else {}),
         "futex": {field: sum(trace["futex"][field] for trace in traces)
                   for field in traces[0]["futex"]} if traces[0]["futex"] is not None else None,
     }
@@ -676,6 +746,7 @@ h1 {{ font-size: 1.9rem; margin-bottom: .5rem; }}
 .mark {{ position: absolute; bottom: .35rem; height: .55rem; width: .24rem; background: #5c6876; }}
 .ready {{ background: #236349; }} .root-wait {{ background: #a34525; }}
 .lock, .hold {{ background: #79601b; }} .batch {{ background: #783faa; }}
+.migrate {{ background: #111827; }}
 .labels {{ display: flex; justify-content: space-between; font-family: "IBM Plex Mono", monospace; }}
 details {{ margin-top: 2rem; }} table {{ width: 100%; border-collapse: collapse; margin-top: 1rem; }}
 td, th {{ text-align: left; padding: .3rem .5rem; border-bottom: 1px solid #d5dde5; }}
@@ -683,7 +754,7 @@ td {{ font-family: "IBM Plex Mono", monospace; }}
 </style>
 <h1>{title}</h1>
 <p>Blue bars show user execution. Purple bars show R4 batch waits. Green marks show ready tasks,
-orange marks show same-root waits, and gold marks show lock activity.</p>
+orange marks show same-root waits, gold marks show lock activity, and dark marks show migrations.</p>
 {diagram}
 <div class="axis"><span></span><div class="labels"><span>0</span><span>{end - origin:,} {unit}</span></div></div>
 <details><summary>Recorded events ({len(events)})</summary>

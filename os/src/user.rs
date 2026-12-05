@@ -1,10 +1,14 @@
 extern crate alloc;
 
 use crate::spin::SpinLock;
+use alloc::alloc::{alloc_zeroed, handle_alloc_error, Layout};
 use alloc::sync::Arc;
 use core::arch::{asm, global_asm};
 use core::fmt::Write;
 use core::ptr::{addr_of, addr_of_mut, copy_nonoverlapping, null_mut};
+#[cfg(smp_scheduler_lab)]
+use core::sync::atomic::AtomicU64;
+use core::sync::atomic::{AtomicPtr, Ordering};
 
 use crate::ata;
 use crate::elf::{Elf, STACK_SIZE, STACK_TOP};
@@ -43,7 +47,17 @@ struct GdtPointer {
 }
 
 #[repr(C, align(16))]
-struct KernelStack([u8; 16 * 1024]);
+struct KernelStack {
+    #[cfg(smp_scheduler_lab)]
+    canary: AtomicU64,
+    #[cfg(smp_scheduler_lab)]
+    bytes: [u8; 16 * 1024 - 8],
+    #[cfg(not(smp_scheduler_lab))]
+    bytes: [u8; 16 * 1024],
+}
+
+#[cfg(smp_scheduler_lab)]
+const ENTRY_STACK_CANARY: u64 = 0x5149_414e_454e_5452;
 
 const FS_BASE: u32 = 0xc0000100;
 const GS_BASE: u32 = 0xc0000101;
@@ -63,25 +77,10 @@ struct CpuEntry {
     entry_stack: KernelStack,
 }
 
-impl CpuEntry {
-    const EMPTY: Self = Self {
-        self_pointer: null_mut(),
-        return_stack: 0,
-        syscall_stack: 0,
-        syscall_rsp: 0,
-        active_run: null_mut(),
-        #[cfg(smp_scheduler_lab)]
-        remote_run: null_mut(),
-        gdt: [0; 7],
-        tss: [0; TSS_SIZE],
-        entry_stack: KernelStack([0; 16 * 1024]),
-    };
-}
-
 const _: () = assert!(core::mem::offset_of!(CpuEntry, self_pointer) == 0);
 
-const CPU_ENTRY_COUNT: usize = if cfg!(smp_scheduler_lab) { 2 } else { 1 };
-static mut CPU_ENTRIES: [CpuEntry; CPU_ENTRY_COUNT] = [const { CpuEntry::EMPTY }; CPU_ENTRY_COUNT];
+const CPU_ENTRY_COUNT: usize = if cfg!(smp_scheduler_lab) { 4 } else { 1 };
+static CPU_ENTRIES: AtomicPtr<CpuEntry> = AtomicPtr::new(null_mut());
 
 /// User entry and trap handlers access the slot on their own CPU with a kernel GS base.
 unsafe fn current_cpu() -> *mut CpuEntry {
@@ -938,18 +937,48 @@ struct RunState {
 }
 
 pub fn init() {
-    unsafe { init_cpu(0) };
+    // BSP allocates the entry records before any AP starts. The records have
+    // kernel lifetime because GS, GDTR, and TR refer directly into them.
+    let layout = Layout::new::<[CpuEntry; CPU_ENTRY_COUNT]>();
+    // CpuEntry contains only raw pointers and integers, all valid when zeroed.
+    let entries = unsafe { alloc_zeroed(layout) }.cast::<CpuEntry>();
+    if entries.is_null() {
+        handle_alloc_error(layout);
+    }
+    CPU_ENTRIES.store(entries, Ordering::Release);
+    unsafe { init_cpu(entries) };
     interrupts::install_user_gate(qian_user_interrupt as *const () as usize);
 }
 
 /// Initialize on the AP with interrupts disabled, after the BSP installed the user gate.
 #[cfg(smp_scheduler_lab)]
 pub(crate) unsafe fn init_ap() -> Result<(), &'static str> {
-    if core::arch::x86_64::__cpuid(1).ebx >> 24 != 1 {
-        return Err("the AP user entry slot requires APIC ID 1");
+    let apic = (core::arch::x86_64::__cpuid(1).ebx >> 24) as usize;
+    if !(1..CPU_ENTRY_COUNT).contains(&apic) {
+        return Err("the APIC ID has no user entry slot");
     }
-    init_cpu(1);
+    let entries = CPU_ENTRIES.load(Ordering::Acquire);
+    if entries.is_null() {
+        return Err("CPU entry storage was not allocated");
+    }
+    unsafe { init_cpu(entries.add(apic)) };
     Ok(())
+}
+
+/// Check the entry stack after its CPU has acknowledged startup or shutdown.
+#[cfg(smp_scheduler_lab)]
+pub(crate) fn checked_entry_stack(cpu: usize) -> Result<u64, &'static str> {
+    let entries = CPU_ENTRIES.load(Ordering::Acquire);
+    if entries.is_null() || cpu >= CPU_ENTRY_COUNT {
+        return Err("the CPU has no user entry stack");
+    }
+    // Each core owns its slot. Inspect only the atomic canary, never borrow
+    // the stack contents or the neighbouring slots.
+    let stack = unsafe { addr_of!((*entries.add(cpu)).entry_stack) };
+    if unsafe { (*stack).canary.load(Ordering::Relaxed) } != ENTRY_STACK_CANARY {
+        return Err("the CPU entry stack canary changed");
+    }
+    Ok(stack as u64)
 }
 
 unsafe fn write_msr(register: u32, value: u64) {
@@ -975,9 +1004,8 @@ unsafe fn read_msr(register: u32) -> u64 {
     u64::from(high) << 32 | u64::from(low)
 }
 
-unsafe fn init_cpu(index: usize) {
+unsafe fn init_cpu(entry: *mut CpuEntry) {
     // The running kernel selectors keep the same descriptors as the boot GDT.
-    let entry = addr_of_mut!(CPU_ENTRIES).cast::<CpuEntry>().add(index);
     let tss = addr_of_mut!((*entry).tss).cast::<u8>();
     let gdt = addr_of_mut!((*entry).gdt);
     let stack_top =
@@ -1019,6 +1047,11 @@ unsafe fn init_cpu(index: usize) {
             efer |= 1 << 11;
         }
         write_msr(0xc0000080, efer);
+        #[cfg(smp_scheduler_lab)]
+        (*entry)
+            .entry_stack
+            .canary
+            .store(ENTRY_STACK_CANARY, Ordering::Relaxed);
     }
 }
 

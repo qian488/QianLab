@@ -92,9 +92,11 @@ fn main() {
     println!("cargo:rustc-check-cfg=cfg(smp_lab)");
     println!("cargo:rerun-if-env-changed=QIAN_OS_SMP_SCHEDULER");
     println!("cargo:rerun-if-env-changed=QIAN_OS_SMP_CONCURRENT");
+    println!("cargo:rerun-if-env-changed=QIAN_OS_SMP_BALANCED");
     println!("cargo:rerun-if-env-changed=QIAN_OS_SMP_PERFORMANCE");
     println!("cargo:rustc-check-cfg=cfg(smp_scheduler_lab)");
     println!("cargo:rustc-check-cfg=cfg(smp_concurrent_default)");
+    println!("cargo:rustc-check-cfg=cfg(smp_balanced_default)");
     println!("cargo:rustc-check-cfg=cfg(smp_performance_lab)");
     let smp_scheduler = env::var_os("QIAN_OS_SMP_SCHEDULER").is_some();
     if smp_scheduler || env::var_os("QIAN_OS_SMP").is_some() {
@@ -107,6 +109,9 @@ fn main() {
         }
         if env::var_os("QIAN_OS_SMP_CONCURRENT").is_some() {
             println!("cargo:rustc-cfg=smp_concurrent_default");
+        }
+        if env::var_os("QIAN_OS_SMP_BALANCED").is_some() {
+            println!("cargo:rustc-cfg=smp_balanced_default");
         }
     }
 }

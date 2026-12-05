@@ -21,7 +21,7 @@ mod concurrent;
 mod swap;
 mod sync;
 #[cfg(smp_scheduler_lab)]
-pub(crate) use concurrent::{concurrent_ap, run_concurrent};
+pub(crate) use concurrent::{concurrent_ap, run_concurrent, stopped_cpus, ReadyPolicy};
 
 pub(crate) const CAPACITY: usize = 8;
 const INIT_PID: u64 = 1;
@@ -221,12 +221,12 @@ impl Processes {
         }
     }
 
-    fn active_roots(&self) -> [Option<u64>; 2] {
+    fn active_roots(&self) -> [Option<u64>; 4] {
         #[cfg(smp_scheduler_lab)]
         if let Some(cpus) = self.concurrent.as_ref() {
             return cpus.roots;
         }
-        [None; 2]
+        [None; 4]
     }
 
     fn has_waiters(&self) -> bool {

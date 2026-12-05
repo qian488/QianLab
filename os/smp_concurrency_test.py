@@ -462,6 +462,15 @@ def verify_futex_case(image, folder, qemu_monitor, wait_for, linker):
         if not condition:
             raise RuntimeError(f"{name}: {detail}\n" + "\n".join(lines[-60:]))
 
+    return {
+        "boot_sha256": sha256(boot.read_bytes()).hexdigest(),
+        "cpus": 2,
+        "free_pages": complete(2, lines, require),
+        **verify_futex_trace(lines, require),
+    }
+
+
+def verify_futex_trace(lines, require):
     placements = {1: set(), 2: set()}
     for line in lines:
         if match := PROCESS_DISPATCH.fullmatch(line):
@@ -513,8 +522,6 @@ def verify_futex_case(image, folder, qemu_monitor, wait_for, linker):
     require(exits == ["process: exit pid=2 status=71", "process: exit pid=1 status=0"], f"unexpected exits {exits}")
     require(lines.count("process: reap parent=1 pid=2 result=71") == 1, "missing child reap")
     return {
-        "boot_sha256": sha256(boot.read_bytes()).hexdigest(),
-        "cpus": 2,
         "shared_object": int(object_id),
         "roots_by_cpu": [parent_root, child_root],
         "rounds": FUTEX_ROUNDS,
@@ -522,7 +529,6 @@ def verify_futex_case(image, folder, qemu_monitor, wait_for, linker):
         "immediate_timeouts": FUTEX_ROUNDS,
         "blocked_wakes_by_cpu": blocked_by_cpu,
         "early_blocked_wake_attempts": retries,
-        "free_pages": complete(2, lines, require),
     }
 
 

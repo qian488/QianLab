@@ -10,7 +10,7 @@ use crate::user::{Outcome, RemoteSlice, Slice, Task};
 use crate::{interrupts, Serial};
 
 use super::scheduler::Scheduler;
-use super::{lapic_eoi, lapic_id, send_interrupt, wait_value};
+use super::{lapic_eoi, lapic_id, send_interrupt, wait_value, MAX_CPUS};
 
 const VECTOR: u32 = 0xf5;
 const CONTROL: u64 = 0x6000_0000;
@@ -29,6 +29,7 @@ struct RequestSlot {
     acknowledgement: AtomicU32,
     invalidated: AtomicBool,
     defer_ack: AtomicBool,
+    deferred_deliveries: AtomicU32,
 }
 
 impl RequestSlot {
@@ -42,12 +43,30 @@ impl RequestSlot {
             acknowledgement: AtomicU32::new(0),
             invalidated: AtomicBool::new(false),
             defer_ack: AtomicBool::new(false),
+            deferred_deliveries: AtomicU32::new(0),
         }
+    }
+
+    fn publish(&self, root: u64, first: u64, pages: u32, generation: u32, defer_ack: bool) {
+        self.root.store(root, Ordering::Relaxed);
+        self.first.store(first, Ordering::Relaxed);
+        self.pages.store(pages, Ordering::Relaxed);
+        self.defer_ack.store(defer_ack, Ordering::Relaxed);
+        self.deferred_deliveries.store(0, Ordering::Relaxed);
+        self.pending.store(generation, Ordering::Release);
     }
 }
 
-// Each target has a single sender because the runtime supports two CPUs.
-static REQUESTS: [RequestSlot; 2] = [const { RequestSlot::new() }; 2];
+// Ordinary process writers reserve these slots while holding the runtime lock.
+// In the two-core fixture, each target slot has one possible sender.
+static REQUESTS: [RequestSlot; MAX_CPUS] = [const { RequestSlot::new() }; MAX_CPUS];
+
+fn valid_range(root: u64, first: u64, pages: u32) -> bool {
+    root != 0
+        && first.is_multiple_of(PAGE_SIZE)
+        && pages != 0
+        && first.checked_add(u64::from(pages) * PAGE_SIZE).is_some()
+}
 
 pub(crate) struct RangeRequest {
     pub(crate) target: u32,
@@ -65,12 +84,7 @@ impl RangeRequest {
     fn publish(root: u64, first: u64, pages: u32, defer_ack: bool) -> Result<Self, &'static str> {
         let target = lapic_id() ^ 1;
         let slot = &REQUESTS[target as usize];
-        if slot.pending.load(Ordering::Acquire) != 0
-            || root == 0
-            || !first.is_multiple_of(PAGE_SIZE)
-            || pages == 0
-            || first.checked_add(u64::from(pages) * PAGE_SIZE).is_none()
-        {
+        if slot.pending.load(Ordering::Acquire) != 0 || !valid_range(root, first, pages) {
             return Err("invalid or occupied range shootdown");
         }
         let generation = slot
@@ -81,11 +95,7 @@ impl RangeRequest {
         if read_cr3() == root {
             invalidate_range(first, pages);
         }
-        slot.root.store(root, Ordering::Relaxed);
-        slot.first.store(first, Ordering::Relaxed);
-        slot.pages.store(pages, Ordering::Relaxed);
-        slot.defer_ack.store(defer_ack, Ordering::Relaxed);
-        slot.pending.store(generation, Ordering::Release);
+        slot.publish(root, first, pages, generation, defer_ack);
         Ok(Self {
             target,
             generation,
@@ -113,12 +123,162 @@ impl RangeRequest {
     }
 }
 
+/// A single range update acknowledged independently by each selected CPU.
+pub(crate) struct RangeBatch {
+    targets: u8,
+    pub(crate) generation: u32,
+}
+
+impl RangeBatch {
+    /// Call under the writer lock. The caller retains the root, the changed
+    /// page tables, and retired frames until all selected CPUs acknowledge.
+    pub(crate) fn publish(
+        root: u64,
+        first: u64,
+        pages: u32,
+        targets: u8,
+        deferred: u8,
+    ) -> Result<Self, &'static str> {
+        let source = lapic_id();
+        let supported = (1u8 << MAX_CPUS) - 1;
+        if source as usize >= MAX_CPUS
+            || targets == 0
+            || targets & !supported != 0
+            || targets & (1 << source) != 0
+            || deferred & !targets != 0
+            || !valid_range(root, first, pages)
+        {
+            return Err("invalid range shootdown batch");
+        }
+        if target_slots(targets).any(|(_, slot)| slot.pending.load(Ordering::Acquire) != 0) {
+            return Err("range shootdown target is occupied");
+        }
+        let generation = REQUESTS
+            .iter()
+            .map(|slot| slot.acknowledgement.load(Ordering::Relaxed))
+            .max()
+            .unwrap_or_default()
+            .checked_add(1)
+            .ok_or("range shootdown generation exhausted")?;
+        if read_cr3() == root {
+            invalidate_range(first, pages);
+        }
+        for (cpu, slot) in target_slots(targets) {
+            slot.publish(root, first, pages, generation, deferred & (1 << cpu) != 0);
+        }
+        Ok(Self {
+            targets,
+            generation,
+        })
+    }
+
+    pub(crate) fn send(&self) -> Result<(), &'static str> {
+        for (target, _) in target_slots(self.targets) {
+            if let Err(error) = send_interrupt(target as u32, VECTOR) {
+                writeln!(
+                    Serial,
+                    "smp-range: delivery failed generation={} targets={:#x} target={target}",
+                    self.generation, self.targets,
+                )
+                .ok();
+                return Err(error);
+            }
+        }
+        Ok(())
+    }
+
+    pub(crate) fn test_deferred(&self, target: usize) -> Result<u32, &'static str> {
+        let slot = &REQUESTS[target];
+        wait_value(
+            &slot.deferred_deliveries,
+            1,
+            "deferred range IPI did not arrive",
+        )?;
+        let previous = slot.acknowledgement.load(Ordering::Acquire);
+        send_interrupt(target as u32, VECTOR)?;
+        wait_value(
+            &slot.deferred_deliveries,
+            2,
+            "duplicate range IPI did not arrive",
+        )?;
+        for (cpu, peer) in target_slots(self.targets & !(1 << target)) {
+            if let Err(error) = wait_value(
+                &peer.acknowledgement,
+                self.generation,
+                "other range target did not acknowledge",
+            ) {
+                writeln!(
+                    Serial,
+                    "smp-range: waiting generation={} target={cpu}",
+                    self.generation
+                )
+                .ok();
+                return Err(error);
+            }
+        }
+        if previous >= self.generation || slot.acknowledgement.load(Ordering::Acquire) != previous {
+            return Err("deferred range acknowledged prematurely");
+        }
+        Ok(previous)
+    }
+
+    pub(crate) fn release_deferred(&self, target: usize) -> Result<(), &'static str> {
+        REQUESTS[target].defer_ack.store(false, Ordering::Release);
+        send_interrupt(target as u32, VECTOR)
+    }
+
+    /// Returns the mask of CPUs that executed INVLPG. All remaining targets
+    /// acknowledged that they had already switched away from this root.
+    pub(crate) fn finish(self) -> Result<u8, &'static str> {
+        let deadline = interrupts::ticks() + 100;
+        let mut missing = self.targets;
+        let mut invalidated = 0;
+        loop {
+            let deadline_elapsed = interrupts::ticks() >= deadline;
+            for (target, slot) in target_slots(missing) {
+                if slot.acknowledgement.load(Ordering::Acquire) == self.generation {
+                    let bit = 1 << target;
+                    missing &= !bit;
+                    if slot.invalidated.load(Ordering::Relaxed) {
+                        invalidated |= bit;
+                    }
+                }
+            }
+            if missing == 0 {
+                for (_, slot) in target_slots(self.targets) {
+                    slot.pending.store(0, Ordering::Release);
+                }
+                return Ok(invalidated);
+            }
+            if deadline_elapsed {
+                writeln!(
+                    Serial,
+                    "smp-range: timeout generation={} targets={:#x} missing={missing:#x}",
+                    self.generation, self.targets,
+                )
+                .ok();
+                return Err("range shootdown acknowledgement timed out");
+            }
+            core::hint::spin_loop();
+        }
+    }
+}
+
+fn target_slots(targets: u8) -> impl Iterator<Item = (usize, &'static RequestSlot)> {
+    REQUESTS
+        .iter()
+        .enumerate()
+        .filter(move |(cpu, _)| targets & (1 << cpu) != 0)
+}
+
 pub(crate) fn on_range_ipi() {
     let slot = &REQUESTS[lapic_id() as usize];
     let generation = slot.pending.load(Ordering::Acquire);
     if generation != 0 && generation != slot.acknowledgement.load(Ordering::Relaxed) {
         slot.arrived.store(generation, Ordering::Release);
-        if !slot.defer_ack.load(Ordering::Acquire) {
+        if slot.defer_ack.load(Ordering::Acquire) {
+            slot.deferred_deliveries.fetch_add(1, Ordering::Release);
+        } else {
             let invalidated = read_cr3() == slot.root.load(Ordering::Relaxed);
             if invalidated {
                 invalidate_range(
