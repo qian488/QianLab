@@ -249,6 +249,11 @@ extern "C" fn qian_interrupt_dispatch(
             crate::smp::on_range_ipi();
             return false;
         }
+        #[cfg(smp_performance_lab)]
+        vector if vector == u64::from(crate::smp::performance::CLOCK_VECTOR) => {
+            crate::smp::performance::on_clock_ipi();
+            return false;
+        }
         #[cfg(smp_lab)]
         0xf1 => {
             crate::smp::on_ipi();

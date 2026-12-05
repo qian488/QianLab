@@ -1,10 +1,13 @@
 use alloc::boxed::Box;
 use core::fmt::Write;
-use core::sync::atomic::{AtomicBool, Ordering};
+use core::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use crate::initramfs::Archive;
 use crate::memory::Memory;
+#[cfg(smp_performance_lab)]
+use crate::smp::performance;
 use crate::smp::{self, RangeRequest, Scheduler, SpinLock};
+use crate::spin::Guard;
 use crate::user::{Outcome, RemoteContext, RemoteSlice, Slice, Task};
 use crate::vmem::{LiveRange, RangeChange};
 use crate::{ata, interrupts, Serial};
@@ -14,6 +17,43 @@ use super::{Processes, State, CAPACITY, EBUSY, INIT_PID, QUANTUM};
 static RUNTIME: SpinLock<Option<Box<Runtime>>> = SpinLock::new(None);
 static PUBLISHED: AtomicBool = AtomicBool::new(false);
 static AP_STOPPED: AtomicBool = AtomicBool::new(false);
+static STOP_EPOCH: [AtomicU64; 2] = [const { AtomicU64::new(0) }; 2];
+
+struct MeasuredGuard {
+    guard: Guard<'static, Option<Box<Runtime>>>,
+    #[cfg(smp_performance_lab)]
+    acquired: Option<u64>,
+    #[cfg(smp_performance_lab)]
+    record: bool,
+}
+
+impl MeasuredGuard {
+    fn lock(record: bool) -> Self {
+        #[cfg(not(smp_performance_lab))]
+        let _ = record;
+        #[cfg(smp_performance_lab)]
+        let start = performance::trace_timestamp();
+        let guard = RUNTIME.lock();
+        #[cfg(smp_performance_lab)]
+        let acquired = performance::trace_timestamp();
+        #[cfg(smp_performance_lab)]
+        performance::lock_duration("lock", start, record);
+        Self {
+            guard,
+            #[cfg(smp_performance_lab)]
+            acquired,
+            #[cfg(smp_performance_lab)]
+            record,
+        }
+    }
+}
+
+#[cfg(smp_performance_lab)]
+impl Drop for MeasuredGuard {
+    fn drop(&mut self) {
+        performance::lock_duration("hold", self.acquired, self.record);
+    }
+}
 
 pub(super) struct ProcessCpus {
     count: usize,
@@ -22,11 +62,12 @@ pub(super) struct ProcessCpus {
     pub(super) roots: [Option<u64>; 2],
     live_change: Option<u64>,
     quantum: u8,
+    epoch_wait: bool,
     next_sequence: u64,
 }
 
 impl ProcessCpus {
-    fn new(count: usize, quantum: u8) -> Self {
+    fn new(count: usize, quantum: u8, epoch_wait: bool) -> Self {
         Self {
             count,
             cursor: [0; 2],
@@ -34,12 +75,18 @@ impl ProcessCpus {
             roots: [None; 2],
             live_change: None,
             quantum,
+            epoch_wait,
             next_sequence: 0,
         }
     }
 
     fn target(&self, pid: u64) -> usize {
         usize::from(self.count == 2 && pid != INIT_PID)
+    }
+
+    fn release_root(&mut self, cpu: usize) {
+        self.roots[cpu] = None;
+        STOP_EPOCH[cpu].fetch_add(1, Ordering::Release);
     }
 }
 
@@ -95,7 +142,7 @@ impl PendingRange {
             .as_mut()
             .expect("mapping caller")
             .reply(0);
-        runtime.cpus_mut().roots[cpu] = None;
+        runtime.cpus_mut().release_root(cpu);
         runtime.cpus_mut().live_change = None;
     }
 }
@@ -112,12 +159,17 @@ pub(crate) fn run_concurrent(
     };
     // Give the live-range fixture time to probe a warmed translation within
     // one slice. Ordinary archives still use the normal local quantum.
-    let quantum = if archive.find("/etc/live-vmem-test").is_ok() {
+    let quantum = if archive.find("/etc/cow-rendezvous-test").is_ok() {
+        0
+    } else if archive.find("/etc/live-vmem-test").is_ok() {
         64
     } else {
         QUANTUM
     };
-    processes.concurrent = Some(ProcessCpus::new(scheduler.cpu_count(), quantum));
+    let epoch_wait = archive
+        .find("/etc/smp-stop-wait")
+        .is_ok_and(|file| file.data == b"epoch");
+    processes.concurrent = Some(ProcessCpus::new(scheduler.cpu_count(), quantum, epoch_wait));
     *RUNTIME.lock() = Some(Box::new(Runtime {
         memory,
         processes,
@@ -158,8 +210,8 @@ pub(crate) fn concurrent_ap() -> ! {
 fn run_cpu(cpu: usize) {
     loop {
         let (work, peer, polls_disk, waits_key, tick) = {
-            let mut runtime = RUNTIME.lock();
-            let runtime = runtime.as_mut().expect("active process scheduler");
+            let mut guard = MeasuredGuard::lock(true);
+            let runtime = guard.guard.as_mut().expect("active process scheduler");
             let tick = interrupts::ticks();
             runtime.service(cpu, tick);
             if runtime.outcome.is_some() {
@@ -204,18 +256,23 @@ fn run_cpu(cpu: usize) {
         let result =
             smp::run_slice(context, kernel_root, quantum).unwrap_or_else(|error| fatal(error));
         let mut result = Some(result);
-        RUNTIME
-            .lock()
+        MeasuredGuard::lock(true)
+            .guard
             .as_mut()
             .expect("active process scheduler")
             .record_stop(cpu, index, pid, sequence, result.as_ref().unwrap());
         let deadline = interrupts::ticks() + 100;
+        let mut rechecks = 0;
+        #[cfg(smp_performance_lab)]
+        let mut waiting_since = None;
         let peer = loop {
-            let mut guard = RUNTIME.lock();
-            let runtime = guard.as_mut().expect("active process scheduler");
+            let mut guard = MeasuredGuard::lock(rechecks == 0);
+            let runtime = guard.guard.as_mut().expect("active process scheduler");
             // A pending trap prevents fresh dispatches for this root. Both
             // CPUs publish their CR3 switch before either waits for its peer.
             if !runtime.processes.has_address_space_owner(root) {
+                #[cfg(smp_performance_lab)]
+                performance::root_wait(pid, rechecks, waiting_since);
                 runtime.complete(cpu, index, pid, sequence, result.take().unwrap());
                 break runtime.should_notify(cpu);
             }
@@ -224,6 +281,8 @@ fn run_cpu(cpu: usize) {
                 && runtime.cpus().roots[cpu ^ 1] == Some(root)
             {
                 if let Some(change) = result.as_ref().and_then(RemoteSlice::range_change) {
+                    #[cfg(smp_performance_lab)]
+                    performance::root_wait(pid, rechecks, waiting_since);
                     let pending =
                         runtime.start_range(cpu, index, pid, root, result.take().unwrap(), change);
                     drop(guard);
@@ -240,8 +299,25 @@ fn run_cpu(cpu: usize) {
             if interrupts::ticks() >= deadline {
                 fatal("address space did not quiesce for trap completion");
             }
+            #[cfg(smp_performance_lab)]
+            if rechecks == 0 {
+                waiting_since = performance::trace_timestamp();
+            }
+            rechecks += 1;
+            let epoch = runtime
+                .cpus()
+                .epoch_wait
+                .then(|| STOP_EPOCH[cpu ^ 1].load(Ordering::Relaxed));
             drop(guard);
-            core::hint::spin_loop();
+            if let Some(epoch) = epoch {
+                while STOP_EPOCH[cpu ^ 1].load(Ordering::Acquire) == epoch
+                    && interrupts::ticks() < deadline
+                {
+                    core::hint::spin_loop();
+                }
+            } else {
+                core::hint::spin_loop();
+            }
         };
         notify_peer(cpu, peer);
     }
@@ -261,6 +337,8 @@ fn notify_peer(cpu: usize, notify: bool) {
 }
 
 fn fatal(error: &'static str) -> ! {
+    #[cfg(smp_performance_lab)]
+    performance::stop_logging_suppression();
     writeln!(Serial, "smp-concurrent: error {error}").ok();
     crate::halt()
 }
@@ -301,8 +379,7 @@ impl Runtime {
         self.cpus_mut().idle[cpu] = index.is_none();
         let index = index?;
         self.processes.advance_virtual_clock(index);
-        let context = self.processes.ready_task(index).concurrent_context();
-        let root = context.root();
+        let root = self.processes.ready_task(index).root();
         let cpus = self.cpus_mut();
         assert!(cpus.roots[cpu].is_none());
         cpus.roots[cpu] = Some(root);
@@ -310,6 +387,7 @@ impl Runtime {
         cpus.next_sequence += 1;
         let sequence = cpus.next_sequence;
         let quantum = cpus.quantum;
+        let context = self.processes.measured_context(index, sequence, true);
         let process = self.processes.slots[index]
             .as_mut()
             .expect("dispatched process");
@@ -355,7 +433,7 @@ impl Runtime {
             writeln!(Serial, "smp-concurrent: process page-fault cpu={cpu} pid={pid} address={address:#x} error={error:#x}").ok();
         }
         process.state = State::TrapPending { cpu, sequence };
-        self.cpus_mut().roots[cpu] = None;
+        self.cpus_mut().release_root(cpu);
     }
 
     fn start_range(

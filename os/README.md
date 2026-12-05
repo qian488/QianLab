@@ -290,3 +290,18 @@ python os/build.py run --initramfs archive.cpio --smp 2 --smp-concurrent
 运行结果位于 `os/target/smp-concurrency/{debug,release}/`。在 `concurrent-gate-2cpu.log` 中追踪 CPU 0 等待期间 CPU 1 的抢占和系统调用。在 `concurrent-shootdown-2cpu.log` 中查看两页失效、旧帧保留和归还。在 `concurrent-process-2cpu.log` 中沿票号查找 AP 阻塞、BSP 处理 ATA IRQ、页安装和 AP 恢复。`concurrent-futex-2cpu.log` 记录两核交替阻塞与唤醒。`process-comparison.json` 汇总同一负载在批次调度与独立调度下的输出、退出状态、扇区序列和资源计数。
 
 普通进程的范围失效记录在 `concurrent-vmem-{tighten,unmap,relax}-2cpu.log`。每组摘要的 `serial` 字段指向通过验收的那次启动。沿同一地址空间和代数检查 `vmem shootdown`、`vmem ack` 与 `vmem complete`。撤销映射时，`vmem: unmap` 在匹配确认后记录帧数变化。接着核对目标线程的缺页错误码或写入结果。
+
+`concurrent-cow-2cpu.log` 记录两个同根线程在首次提交前对同一私有页触发写缺页。沿两条停帧记录检查一次 `cow: write ... mode=copy`，然后查看两个写入结果、独立 `fork` 子进程的原值校验和页帧归还。这个专用夹具关闭 LAPIC 用户时间片，将两个线程的写入保持在各自已进入的时间片内。
+
+## 双核性能基准
+
+从仓库根目录运行快速验收或完整 Release 基准。
+
+```sh
+python os/build.py smp-performance-test --release --smoke
+python os/build.py smp-performance-test --release
+```
+
+每项负载分别使用 R5 单核、R4 双核批次、R5 双核轮询和 R5 双核原子序号等待。四项负载覆盖整数计算、跨核 futex、内存压力下的异步匿名页换入，以及同地址空间的系统调用等待。完整运行每个配置预热两次，采集九轮计时与九轮较短的诊断记录，各轮轮换配置顺序。快速验收缩短负载，每个配置运行一轮计时和一轮诊断。R5 自备归档可在 `/etc/smp-stop-wait` 写入 `epoch` 启用序号等待。 [负载和测量方法](../docs/24-smp-concurrent-kernel-plan.md#r6-双核性能基准)
+
+结果位于 `os/target/smp-performance/{debug,release}/`，快速验收写入其中的 `smoke/`。打开 `report.md` 查看吞吐 p50、延迟 p50/p95、锁等待和同根重查，并跟随配置链接打开每核事件时间线。用 `summary.json` 查看采样、校验和、时钟偏移和原始事件。同名 `.run.json` 保留启动命令与镜像校验和，可配合串口日志复核单次运行。

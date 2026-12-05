@@ -9,6 +9,8 @@ use crate::Serial;
 
 #[cfg(smp_scheduler_lab)]
 mod concurrent;
+#[cfg(smp_performance_lab)]
+pub(crate) mod performance;
 #[cfg(smp_scheduler_lab)]
 mod scheduler;
 #[cfg(smp_scheduler_lab)]
@@ -595,6 +597,8 @@ pub(crate) fn recover_probe(error: u64, instruction: u64, address: u64) -> Optio
 }
 
 fn send_interrupt(apic: u32, command: u32) -> Result<(), &'static str> {
+    #[cfg(smp_performance_lab)]
+    performance::ipi(apic, command);
     lapic_write(ICR_HIGH, apic << 24);
     lapic_write(ICR_LOW, command);
     let deadline = interrupts::ticks() + 20;

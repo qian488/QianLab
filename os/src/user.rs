@@ -180,12 +180,20 @@ pub(crate) struct RemoteContext {
     root: u64,
     tls: u64,
     runtime_before_slice: Option<u64>,
+    #[cfg(smp_performance_lab)]
+    measurement: (u64, u64, u64),
 }
 
 #[cfg(smp_scheduler_lab)]
 impl RemoteContext {
     pub(crate) fn root(&self) -> u64 {
         self.root
+    }
+
+    #[cfg(smp_performance_lab)]
+    pub(crate) fn measured(mut self, pid: u64, sequence: u64, ready: u64) -> Self {
+        self.measurement = (pid, sequence, ready);
+        self
     }
 }
 
@@ -366,6 +374,12 @@ pub(crate) enum Slice {
     ReleaseDiskGate,
     #[cfg(smp_scheduler_lab)]
     ObserveDiskGate,
+    #[cfg(smp_performance_lab)]
+    PerformanceMarker {
+        phase: u64,
+        units: u64,
+        checksum: u64,
+    },
     Stopped(Outcome),
 }
 
@@ -793,6 +807,8 @@ impl Task {
             root: self.root(),
             tls: self.image.tls,
             runtime_before_slice: None,
+            #[cfg(smp_performance_lab)]
+            measurement: (0, 0, 0),
         }
     }
 
@@ -1056,6 +1072,8 @@ pub(crate) fn run(memory: &Memory, root: &UserRoot) -> Result<Outcome, &'static 
         | Slice::ReleaseDiskGate => Err("a synchronous user program requested process work"),
         #[cfg(smp_scheduler_lab)]
         Slice::ObserveDiskGate => Err("a synchronous user program requested process work"),
+        #[cfg(smp_performance_lab)]
+        Slice::PerformanceMarker { .. } => Err("a synchronous user program requested process work"),
     }
 }
 
@@ -1124,7 +1142,26 @@ pub(crate) unsafe fn run_remote(
     };
     (*entry).remote_run = &raw mut run;
     write_msr(FS_BASE, context.tls);
+    #[cfg(smp_performance_lab)]
+    let (pid, sequence, ready) = context.measurement;
+    #[cfg(smp_performance_lab)]
+    crate::smp::performance::event("enter", pid, sequence, context.root);
+    #[cfg(smp_performance_lab)]
+    if ready != 0 {
+        crate::smp::performance::event("resume", pid, sequence, ready);
+    }
     qian_enter_task(run.frame, context.root, kernel_root);
+    #[cfg(smp_performance_lab)]
+    crate::smp::performance::event("stop", pid, sequence, context.root);
+    #[cfg(smp_performance_lab)]
+    if matches!(&run.event, Some(RemoteEvent::Syscall)) {
+        crate::smp::performance::event(
+            "syscall",
+            pid,
+            sequence,
+            context.frame.registers[SAVED_RAX],
+        );
+    }
     write_msr(FS_BASE, 0);
     (*entry).remote_run = null_mut();
     if crate::memory::read_cr3() != kernel_root {
@@ -1706,6 +1743,17 @@ fn dispatch_syscall(frame: &mut Context, state: &mut RunState) -> bool {
             );
         }
         39 => interrupts::ticks() as i64,
+        #[cfg(smp_performance_lab)]
+        63 if state.process_calls && crate::smp::performance::enabled() => {
+            return state.stop_at_syscall(
+                frame,
+                Slice::PerformanceMarker {
+                    phase: argument,
+                    units: frame.registers[SAVED_RSI],
+                    checksum: frame.registers[SAVED_RDX],
+                },
+            );
+        }
         _ => -38,
     };
     frame.registers[SAVED_RAX] = result as u64;

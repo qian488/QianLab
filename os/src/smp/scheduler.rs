@@ -246,6 +246,10 @@ pub(crate) fn run_scheduler_lab(
         Err(error) => return Err(error),
     };
     let mut scheduler = Scheduler::start(&mut memory)?;
+    #[cfg(smp_performance_lab)]
+    if matches!(mode, b"process" | b"concurrent-process") {
+        super::performance::configure(archive, scheduler.cpus)?;
+    }
     let before = memory.available_pages();
     let concurrent = mode.starts_with(b"concurrent");
     match mode {
@@ -289,6 +293,8 @@ pub(crate) fn run_scheduler_lab(
     if before != after {
         return Err("SMP scheduler leaked physical pages");
     }
+    #[cfg(smp_performance_lab)]
+    super::performance::finish()?;
     writeln!(
         Serial,
         "{}: complete cpus={} pages-before={before} pages-after={after}",

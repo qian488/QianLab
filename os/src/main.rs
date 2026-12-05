@@ -67,6 +67,10 @@ impl Serial {
 
 impl Write for Serial {
     fn write_str(&mut self, text: &str) -> fmt::Result {
+        #[cfg(smp_performance_lab)]
+        if smp::performance::running() {
+            return Ok(());
+        }
         for byte in text.bytes() {
             while inb(Self::DATA + 5) & 0x20 == 0 {
                 core::hint::spin_loop();
@@ -182,6 +186,8 @@ fn lab_result<T>(result: Result<T, &'static str>) -> T {
     match result {
         Ok(value) => value,
         Err(error) => {
+            #[cfg(smp_performance_lab)]
+            smp::performance::stop_logging_suppression();
             writeln!(Serial, "memory: error {error}").ok();
             halt();
         }
@@ -349,6 +355,8 @@ fn halt() -> ! {
 
 #[panic_handler]
 fn panic(info: &PanicInfo) -> ! {
+    #[cfg(smp_performance_lab)]
+    smp::performance::stop_logging_suppression();
     writeln!(Serial, "kernel panic: {info}").ok();
     halt();
 }

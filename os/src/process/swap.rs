@@ -135,6 +135,11 @@ impl Processes {
             match result {
                 Ok(()) => {
                     process.state = State::Ready;
+                    #[cfg(smp_performance_lab)]
+                    {
+                        super::performance::swapped(pid, ticket);
+                        process.perf_ready = super::performance::ready(pid, ticket);
+                    }
                     writeln!(
                         Serial,
                         "swap-in: complete ticket={ticket} pid={pid} address={address:#x} slot={slot} writable={writable}"
@@ -179,6 +184,8 @@ impl Processes {
             if !self.pressure_reclaim(memory, index, address) {
                 return Err(ENOMEM);
             }
+            #[cfg(smp_performance_lab)]
+            super::performance::reclaimed();
             writeln!(
                 Serial,
                 "swap-in: reclaim retry ticket={ticket} pid={pid} address={address:#x} pages={}",

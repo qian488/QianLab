@@ -1,0 +1,693 @@
+"""Compare QianOS schedulers with fixed workloads and validate their guest traces."""
+
+from collections import defaultdict
+from dataclasses import dataclass
+from hashlib import sha256
+from html import escape
+import json
+from math import ceil
+from pathlib import Path
+import platform
+import re
+import shutil
+import stat
+from statistics import median
+import subprocess
+
+import fs_test
+
+
+FIXTURES = Path(__file__).resolve().parent / "tests" / "smp_performance"
+RESULT_FIELDS = (
+    "units", "checksum", "cycles", "ticks", "waits", "rechecks", "lock-wait",
+    "lock-hold", "root-wait", "ipis", "reclaims", "swaps",
+)
+FINISH = re.compile(r"^smp-(?:concurrent|sched): complete cpus=(\d+) pages-before=(\d+) pages-after=(\d+)\n",
+                    re.MULTILINE)
+CLOCK = re.compile(r"^smp-perf: clock phase=(start|end) before=(\d+) remote=(\d+) after=(\d+)$")
+EVENT = re.compile(
+    r"^smp-perf: event cpu=(\d+) seq=(\d+) tsc=(\d+) tick=(\d+) "
+    r"kind=([a-z-]+) pid=(\d+) id=(\d+) value=(\d+)$"
+)
+EVENT_FIELDS = ("cpu", "seq", "tsc", "tick", "kind", "pid", "id", "value")
+EVENT_KINDS = {"enter", "stop", "ready", "resume", "syscall", "batch", "root-wait", "lock", "hold", "ipi", "swap"}
+FAILURE = re.compile(
+    r"^(?:exception:|kernel panic:|memory: error|smp-(?:sched|concurrent|perf): error)", re.MULTILINE
+)
+
+
+@dataclass(frozen=True)
+class Config:
+    name: str
+    mode: str
+    cpus: int
+    wait: str
+
+
+CONFIGS = (
+    Config("r5-single", "concurrent-process", 1, "poll"),
+    Config("r4-batch", "process", 2, "poll"),
+    Config("r5-poll", "concurrent-process", 2, "poll"),
+    Config("r5-epoch", "concurrent-process", 2, "epoch"),
+)
+
+
+def workloads(smoke):
+    cases = (
+        ("compute", "operations", 32, 65_536, 16_000_000, 524_288),
+        ("futex", "wakeups", 32, 8, 1_000, 12),
+        ("swap", "pages", 4, 2, 32, 4),
+        ("same-root", "syscalls", 32, 3, 32, 8),
+    )
+    for identifier, (name, unit, memory, short, full, diagnostic) in enumerate(cases):
+        timed = short if smoke else full
+        trace = min(timed, diagnostic)
+        yield {
+            "name": name, "unit": unit, "memory_mib": memory, "units": timed, "trace_units": trace,
+            "defines": (f"WORKLOAD={identifier}", f"UNITS={timed}"),
+            "trace_defines": (f"WORKLOAD={identifier}", f"UNITS={trace}"),
+        }
+
+
+def lcg(seed, count):
+    """Advance the fixture LCG by exponentiating its affine transformation."""
+    multiplier, increment = 1_664_525, 1_013_904_223
+    mask = (1 << 32) - 1
+    while count:
+        if count & 1:
+            seed = (multiplier * seed + increment) & mask
+        increment = (increment * (multiplier + 1)) & mask
+        multiplier = (multiplier * multiplier) & mask
+        count >>= 1
+    return seed
+
+
+def expected_work(workload):
+    count = workload["units"]
+    match workload["name"]:
+        case "compute":
+            return 2 * count, (lcg(1, count) << 32) | lcg(2, count)
+        case "futex":
+            return count, count * (count + 1) // 2
+        case "swap":
+            return count, ((522_240 * count) << 32) | lcg(2, 262_144 * count)
+        case "same-root":
+            return count, (count << 32) | lcg(2, 32_768 * count)
+        case _:
+            raise AssertionError("unknown benchmark workload")
+
+
+def verify(image, release, target_dir, qemu_monitor, wait_for, *, linker, smoke=False):
+    profile = "release" if release else "debug"
+    folder = target_dir / "smp-performance" / profile
+    if smoke:
+        folder /= "smoke"
+    folder.mkdir(parents=True, exist_ok=True)
+    warmups, rounds = (0, 1) if smoke else (2, 9)
+    qemu_version = subprocess.check_output(["qemu-system-x86_64", "--version"], text=True).splitlines()[0]
+    report = {
+        "schema": 1,
+        "profile": profile,
+        "qemu": qemu_version,
+        "host": platform.platform(),
+        "accelerator": "tcg,thread=multi",
+        "warmups": warmups,
+        "rounds": rounds,
+        "workloads": {},
+    }
+    for workload in workloads(smoke):
+        case = folder / workload["name"]
+        case.mkdir(exist_ok=True)
+        program = fs_test.link_program(linker, case, "init", FIXTURES / "workload.asm", workload["defines"])
+        entry = {
+            "init_sha256": sha256(program).hexdigest(),
+            "memory_mib": workload["memory_mib"],
+            "unit": workload["unit"],
+            "units": expected_work(workload)[0],
+            "trace_units": expected_work({**workload, "units": workload["trace_units"]})[0],
+            "configs": {},
+        }
+        print(f"QEMU SMP performance: {workload['name']}", flush=True)
+        prepared = {}
+        timed = {}
+        for config in CONFIGS:
+            key = (config.mode, config.wait)
+            if key not in prepared:
+                prepared[key] = build_boot(image, case, program, config, "timed", workload)
+            timed[config.name] = prepared[key]
+            entry["configs"][config.name] = {
+                "cpus": config.cpus,
+                "mode": config.mode,
+                "stop_wait": config.wait,
+                "samples": [],
+                "warmups": [],
+            }
+        for run in range(warmups + rounds):
+            order = run % len(CONFIGS)
+            phase = "warmup" if run < warmups else "sample"
+            sample_index = run + 1 if run < warmups else run - warmups + 1
+            for position, config in enumerate(CONFIGS[order:] + CONFIGS[:order]):
+                name = f"{config.name}-{phase}-{sample_index:02}"
+                sample = run_case(timed[config.name], case, name, config, workload, profile,
+                                  qemu_monitor, wait_for, trace=False)
+                sample["round"] = sample_index
+                sample["position"] = position + 1
+                entry["configs"][config.name][f"{phase}s"].append(sample)
+        validate_runs(workload, entry["configs"])
+        trace_workload = {**workload, "defines": workload["trace_defines"], "units": workload["trace_units"]}
+        trace_program = fs_test.link_program(linker, case, "trace-init", FIXTURES / "workload.asm",
+                                             trace_workload["defines"])
+        entry["trace_init_sha256"] = sha256(trace_program).hexdigest()
+        prepared.clear()
+        diagnostics = {}
+        for config in CONFIGS:
+            key = (config.mode, config.wait)
+            if key not in prepared:
+                prepared[key] = build_boot(image, case, trace_program, config, "trace", trace_workload)
+            diagnostics[config.name] = prepared[key]
+            entry["configs"][config.name]["traces"] = []
+        for run in range(rounds):
+            order = run % len(CONFIGS)
+            for config in CONFIGS[order:] + CONFIGS[:order]:
+                name = f"{config.name}-trace-{run + 1:02}"
+                diagnostic = run_case(diagnostics[config.name], case, name, config, trace_workload,
+                                      profile, qemu_monitor, wait_for, trace=True)
+                entry["configs"][config.name]["traces"].append(diagnostic)
+        for config in CONFIGS:
+            results = entry["configs"][config.name]
+            results["summary"] = summarize(results["samples"], results["traces"])
+            timeline = case / f"{config.name}-timeline.html"
+            write_timeline(timeline, workload["name"], config, results["traces"][0])
+            results["timeline"] = timeline.relative_to(folder).as_posix()
+        validate_runs(trace_workload, entry["configs"], trace=True)
+        report["workloads"][workload["name"]] = entry
+    report["epoch_adoption"] = compare_wait_modes(report["workloads"], smoke)
+    (folder / "summary.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
+    write_report(folder / "report.md", report)
+    print(f"QEMU SMP performance: {folder / 'report.md'}")
+
+
+def build_boot(image, folder, program, config, phase, workload):
+    name = f"{config.mode}-{config.wait}-{phase}"
+    directory = stat.S_IFDIR | 0o755
+    regular = stat.S_IFREG | 0o644
+    entries = [
+        ("bin", directory, b""),
+        ("bin/init", regular | 0o111, program),
+        ("etc", directory, b""),
+        ("etc/smp-scheduler-mode", regular, config.mode.encode("ascii")),
+        ("etc/smp-performance", regular, phase.encode("ascii")),
+        ("etc/smp-stop-wait", regular, config.wait.encode("ascii")),
+    ]
+    if workload["name"] == "swap":
+        entries.extend((
+            ("etc/swap-in-mode", regular, b"irq"),
+            ("etc/clean-page", regular, b"\x79"),
+        ))
+    archive = fs_test.write_entries(folder / f"{name}.cpio", entries)
+    boot = folder / f"{name}.img"
+    shutil.copyfile(image(archive), boot)
+    return boot
+
+
+def run_case(boot, folder, name, config, workload, profile, qemu_monitor, wait_for, *, trace):
+    options = {}
+    if workload["name"] == "swap":
+        disk = folder / f"{name}-data.img"
+        disk.write_bytes(bytes(64 * 512))
+        options = {
+            "data_drive": {"driver": "file", "filename": str(disk), "cache": {"no-flush": True}},
+            "persistent_data": True,
+        }
+    serial = folder / f"{name}.log"
+    with qemu_monitor(
+        boot, serial, folder / f"{name}.stderr.log", cpus=config.cpus, threaded_tcg=True,
+        memory_mib=workload["memory_mib"], record_profile=profile, **options
+    ) as (_, process, logs):
+        def completed():
+            data = logs()
+            if FAILURE.search(data):
+                raise RuntimeError(f"{name}: guest failed\n{data[-5000:]}")
+            return data if FINISH.search(data) and "smp-perf: complete\n" in data else None
+
+        data = wait_for(completed, process, f"running {name}", timeout=60)
+    result = parse_guest(data, config, workload, trace, name)
+    result["log"] = f"{folder.name}/{serial.name}"
+    result["run"] = f"{folder.name}/{serial.with_suffix('.run.json').name}"
+    return result
+
+
+def parse_guest(data, config, workload, trace, name):
+    def require(condition, detail):
+        if not condition:
+            raise RuntimeError(f"{name}: {detail}\n{data[-5000:]}")
+
+    reports = []
+    events = []
+    clocks = defaultdict(list)
+    for line in data.splitlines():
+        if line.startswith("smp-perf: result "):
+            fields = re.findall(r"([a-z-]+)=(0x[0-9a-f]+|\d+)", line)
+            require(tuple(key for key, _ in fields) == RESULT_FIELDS, "unexpected result fields")
+            reports.append({key: int(value, 0) for key, value in fields})
+        elif match := CLOCK.fullmatch(line):
+            phase, before, remote, after = match.groups()
+            clocks[phase].append([int(before), int(remote), int(after)])
+        elif match := EVENT.fullmatch(line):
+            cpu, seq, tsc, tick, kind, pid, dispatch, value = match.groups()
+            event = (int(cpu), int(seq), int(tsc), int(tick), kind, int(pid), int(dispatch), int(value))
+            require(trace and int(cpu) < config.cpus and kind in EVENT_KINDS, f"unexpected event {line}")
+            events.append(dict(zip(EVENT_FIELDS, event, strict=True)))
+        elif line.startswith(("smp-perf: event ", "smp-perf: clock ")):
+            require(False, f"malformed benchmark record {line}")
+    completions = FINISH.findall(data)
+    require(len(reports) == len(completions) == data.count("smp-perf: complete\n") == 1,
+            "expected one benchmark and one process completion")
+    cpus, before, after = map(int, completions[0])
+    require(cpus == config.cpus and before == after and before > 0, "physical page baseline changed")
+    result = reports[0]
+    require((result["units"], result["checksum"]) == expected_work(workload), "wrong work count or checksum")
+    require(result["cycles"] > 0, "empty measured interval")
+    if workload["name"] == "swap":
+        require(result["swaps"] >= result["units"] and result["reclaims"] > 0,
+                "swap workload did not exercise swap-in and reclaim")
+    result["free_pages"] = after
+    if config.cpus == 1:
+        require(not clocks, "unexpected AP calibration")
+        clock = {"unit": "tsc", "offset": 0, "uncertainty": 0, "brackets": {}}
+    else:
+        require(set(clocks) == {"start", "end"} and all(len(samples) == 32 for samples in clocks.values()),
+                "expected 32 clock brackets in each phase")
+        require(all(0 < before <= after and remote > 0 for samples in clocks.values()
+                    for before, remote, after in samples), "invalid clock bracket")
+        clock = align_clocks(clocks)
+    result["clock"] = clock
+    if trace:
+        require(events, "empty diagnostic trace")
+        result["events"] = events
+        result.update(analyze_trace(events, clock, config, workload, require))
+    return result
+
+
+def align_clocks(clocks):
+    lower = max(before - remote for samples in clocks.values() for before, remote, _ in samples)
+    upper = min(after - remote for samples in clocks.values() for _, remote, after in samples)
+    if lower > upper:
+        return {"unit": "pit", "offset": None, "uncertainty": None, "brackets": dict(clocks)}
+    offset = (lower + upper) // 2
+    return {"unit": "tsc", "offset": offset, "uncertainty": upper - offset, "brackets": dict(clocks)}
+
+
+def event_time(event, clock):
+    if clock["unit"] == "pit":
+        return event["tick"]
+    return event["tsc"] + event["cpu"] * clock["offset"]
+
+
+def analyze_trace(events, clock, config, workload, require):
+    active = {}
+    intervals = []
+    per_cpu = defaultdict(list)
+    entries = defaultdict(list)
+    entry_by_dispatch = {}
+    batch_stops = defaultdict(list)
+    ready = {}
+    resumes = {}
+    calls = []
+    lane_started = set()
+    stops_by_pid = defaultdict(list)
+    swaps = []
+    for event in events:
+        per_cpu[event["cpu"]].append(event)
+        key = (event["cpu"], event["pid"], event["id"])
+        if event["kind"] == "enter":
+            require(key not in active, f"duplicate slice entry {key}")
+            lane_started.add(event["cpu"])
+            active[key] = event
+            entry_by_dispatch[key] = event
+            entries[event["pid"]].append(event)
+        elif event["kind"] == "stop":
+            first = active.pop(key, None)
+            if first is None:
+                # The measurement begins at a trap boundary. Its preceding
+                # entry can lie outside the marker window.
+                require(event["cpu"] not in lane_started, f"stop without entry {key}")
+                lane_started.add(event["cpu"])
+                continue
+            require(first["tsc"] <= event["tsc"], f"slice stopped before entry {key}")
+            stops_by_pid[event["pid"]].append(event)
+            intervals.append({
+                "cpu": event["cpu"], "pid": event["pid"], "dispatch": event["id"],
+                "start": event_time(first, clock), "end": event_time(event, clock),
+            })
+            if config.mode == "process":
+                batch_stops[event["id"]].append(event)
+        elif event["kind"] in {"ready", "resume"}:
+            collection = ready if event["kind"] == "ready" else resumes
+            wake = (event["pid"], event["value"])
+            require(wake not in collection, f"duplicate {event['kind']} for {wake}")
+            collection[wake] = event
+        elif event["kind"] == "swap":
+            swaps.append(event)
+        elif workload["name"] == "same-root" and event["kind"] == "syscall" and event["pid"] == 1 and event["value"] == 25:
+            calls.append(event)
+    require(not active, f"unpaired slices {sorted(active)}")
+    require(len(per_cpu) == config.cpus and intervals, "trace did not cover all CPU lanes")
+    for cpu, lane in per_cpu.items():
+        require(all(left["seq"] + 1 == right["seq"] and left["tsc"] <= right["tsc"]
+                    for left, right in zip(lane, lane[1:])), f"nonconsecutive events on CPU {cpu}")
+
+    paired = ready.keys() & resumes.keys()
+    wakes = []
+    swap_wait = []
+    swap_ready = set()
+    for swap in swaps:
+        matching = [key for key in paired if key[0] == swap["pid"]
+                    and ready[key]["id"] == swap["id"] and ready[key]["cpu"] == swap["cpu"]
+                    and ready[key]["seq"] > swap["seq"]]
+        require(matching, f"no Ready and resume for swap ticket {swap['id']}")
+        key = min(matching, key=lambda match: ready[match]["seq"])
+        swap_ready.add(key)
+        stopped = [stop for stop in stops_by_pid[swap["pid"]] if stop["id"] < resumes[key]["id"]]
+        require(stopped, f"no measured stop for swap ticket {swap['id']}")
+        stop = max(stopped, key=lambda event: event["id"])
+        swap_wait.append(latency(stop, ready[key], clock, require))
+    for key in sorted(paired):
+        resume = resumes[key]
+        entry = entry_by_dispatch.get((resume["cpu"], resume["pid"], resume["id"]))
+        require(entry is not None and entry["seq"] < resume["seq"], f"wake {key} has no preceding slice entry")
+        if workload["name"] != "swap" or key in swap_ready:
+            wakes.append(latency(ready[key], entry, clock, require))
+    call_return = []
+    if calls:
+        by_dispatch = sorted(entries[1], key=lambda event: event["id"])
+        for call in calls:
+            first = next((entry for entry in by_dispatch if entry["id"] > call["id"]), None)
+            require(first is not None, f"syscall dispatch {call['id']} did not return to user")
+            call_return.append(latency(call, first, clock, require))
+    if workload["name"] == "futex":
+        require(len(wakes) >= workload["units"], "missing completed futex wake samples")
+    futex = None
+    if workload["name"] == "futex":
+        wake_calls = sum(event["kind"] == "syscall" and event["value"] == 18 for event in events)
+        require(wake_calls >= len(wakes), "futex wake count exceeds measured wake calls")
+        futex = {"wake_calls": wake_calls, "blocked_and_resumed": len(wakes),
+                 "wake_calls_without_waiter": wake_calls - len(wakes)}
+    if workload["name"] == "swap":
+        require(len(wakes) == len(swap_wait) >= workload["units"], "missing completed swap samples")
+    if workload["name"] == "same-root":
+        require(len(call_return) == workload["units"], "missing same-root syscall return samples")
+    batch_waits = []
+    for stops in batch_stops.values():
+        if len(stops) == 2:
+            require(stops[0]["cpu"] != stops[1]["cpu"], "batch reused a CPU lane")
+            first, last = sorted(stops, key=lambda event: event_time(event, clock))
+            batch_waits.append({
+                "cpu": first["cpu"], "dispatch": first["id"], "start": event_time(first, clock),
+                "end": event_time(last, clock),
+            })
+    return {
+        "slice_intervals": intervals,
+        "batch_wait_intervals": batch_waits,
+        "batch_latency": distribution([wait["end"] - wait["start"] for wait in batch_waits], clock["unit"]),
+        "wake_latency": distribution(wakes, clock["unit"]),
+        "syscall_latency": distribution(call_return, clock["unit"]),
+        "swap_blocked_latency": distribution(swap_wait, clock["unit"]),
+        "user_slices": summarize_slice_overlap(intervals, clock["unit"], config, require),
+        "futex": futex,
+        "unpaired_wake_events": len(ready.keys() ^ resumes.keys()),
+    }
+
+
+def summarize_slice_overlap(intervals, unit, config, require):
+    lanes = [sorted((event for event in intervals if event["cpu"] == cpu), key=lambda event: event["start"])
+             for cpu in range(config.cpus)]
+    per_cpu = []
+    for lane in lanes:
+        require(all(left["end"] <= right["start"] for left, right in zip(lane, lane[1:])),
+                "overlapping task slices on one CPU")
+        per_cpu.append({
+            "slices": len(lane),
+            "duration": sum(interval["end"] - interval["start"] for interval in lane),
+        })
+    overlap = 0
+    if config.cpus == 2:
+        left_cursor, right_cursor = 0, 0
+        while left_cursor < len(lanes[0]) and right_cursor < len(lanes[1]):
+            left, right = lanes[0][left_cursor], lanes[1][right_cursor]
+            start = max(left["start"], right["start"])
+            end = min(left["end"], right["end"])
+            overlap += max(0, end - start)
+            if left["end"] <= right["end"]:
+                left_cursor += 1
+            else:
+                right_cursor += 1
+    return {"unit": unit, "per_cpu": per_cpu, "overlap": overlap}
+
+
+def latency(start, end, clock, require):
+    delta = event_time(end, clock) - event_time(start, clock)
+    uncertainty = clock["uncertainty"] if start["cpu"] != end["cpu"] else 0
+    require(delta >= -(uncertainty or 0), f"{end['kind']} precedes {start['kind']} beyond clock uncertainty")
+    return max(0, delta)
+
+
+def distribution(samples, unit):
+    return {**percentiles(samples), "unit": unit, "samples": samples} if samples else None
+
+
+def percentiles(samples):
+    if not samples:
+        return None
+    ordered = sorted(samples)
+    return {"p50": median(ordered), "p95": ordered[ceil(0.95 * len(ordered)) - 1]}
+
+
+def validate_runs(workload, configs, *, trace=False):
+    expected = expected_work(workload)
+    for key, config in configs.items():
+        results = config["traces"] if trace else [*config["warmups"], *config["samples"]]
+        if any((result["units"], result["checksum"]) != expected for result in results):
+            raise RuntimeError(f"{workload['name']}: {key} disagreed with the shared workload outcome")
+
+def combine_latencies(traces, field):
+    distributions = {}
+    for unit in ("tsc", "pit"):
+        timings = [value for trace in traces if (result := trace[field]) is not None
+                   and result["unit"] == unit for value in result["samples"]]
+        if timings:
+            distributions[unit] = {**percentiles(timings), "count": len(timings)}
+    return distributions
+
+
+def summarize(samples, traces):
+    trace_metrics = ("lock-wait", "lock-hold", "root-wait")
+    overlap = {}
+    for unit in ("tsc", "pit"):
+        durations = [trace["user_slices"]["overlap"] for trace in traces if trace["user_slices"]["unit"] == unit]
+        if durations:
+            overlap[unit] = {**percentiles(durations), "count": len(durations)}
+    return {
+        "units_per_million_tsc": percentiles([item["units"] * 1_000_000 / item["cycles"] for item in samples]),
+        "per_run_rechecks_per_wait": percentiles([item["rechecks"] / item["waits"] for item in samples if item["waits"]]),
+        "per_episode_rechecks": percentiles([event["id"] for trace in traces for event in trace["events"]
+                                            if event["kind"] == "root-wait"]),
+        **{field: percentiles([item[field] for item in traces if item[field]])
+           for field in trace_metrics},
+        **{field: percentiles([item[field] for item in samples]) for field in RESULT_FIELDS[2:]
+           if field not in trace_metrics},
+        "wake_latency": combine_latencies(traces, "wake_latency"),
+        "syscall_latency": combine_latencies(traces, "syscall_latency"),
+        "swap_blocked_latency": combine_latencies(traces, "swap_blocked_latency"),
+        "batch_latency": combine_latencies(traces, "batch_latency"),
+        "user_slice_overlap": overlap,
+        "futex": {field: sum(trace["futex"][field] for trace in traces)
+                  for field in traces[0]["futex"]} if traces[0]["futex"] is not None else None,
+    }
+
+
+def relative_change(baseline, candidate):
+    if baseline is None or candidate is None or baseline == 0:
+        return None
+    return candidate / baseline - 1
+
+
+def compare_wait_modes(workloads, smoke):
+    comparisons = {}
+    for name, workload in workloads.items():
+        polling = workload["configs"]["r5-poll"]["summary"]
+        epoch = workload["configs"]["r5-epoch"]["summary"]
+        change = {}
+        for field in ("units_per_million_tsc", "per_episode_rechecks"):
+            left = polling[field]["p50"] if polling[field] is not None else None
+            right = epoch[field]["p50"] if epoch[field] is not None else None
+            change[field] = relative_change(left, right)
+        latency = "syscall_latency" if name == "same-root" else "wake_latency"
+        left = polling[latency].get("tsc")
+        right = epoch[latency].get("tsc")
+        change["latency_p95"] = relative_change(left["p95"], right["p95"]) if left and right else None
+        comparisons[name] = change
+    contention = comparisons["same-root"]
+    changes = [case["units_per_million_tsc"] for case in comparisons.values()]
+    latency_changes = [comparisons[name]["latency_p95"] for name in ("futex", "swap", "same-root")]
+    rechecks = contention["per_episode_rechecks"]
+    improves = contention["units_per_million_tsc"] >= 0.05 or (
+        contention["latency_p95"] is not None and contention["latency_p95"] <= -0.05
+    )
+    enough_data = not smoke and all(change is not None for change in [rechecks, *latency_changes])
+    adopted = None
+    if enough_data:
+        adopted = rechecks <= -0.90 and improves and min(changes) >= -0.05 and max(latency_changes) <= 0.05
+    return {"meets_thresholds": adopted, "measured_changes": comparisons}
+
+
+def write_report(path, report):
+    lines = [
+        "# QianOS SMP performance",
+        "",
+        f"{report['qemu']} · {report['host']} · {report['accelerator']} · {report['profile']}",
+        "",
+        f"Each configuration has {report['rounds']} timed and diagnostic runs. "
+        f"The {report['warmups']} recorded warmups are excluded from the percentiles.",
+        "",
+        "Throughput uses the timed guest interval. Latency, lock wait, same-root wait, and per-episode rechecks "
+        "come from diagnostic runs. Futex and swap latency measures from Ready to user entry. "
+        "Same-root latency measures PID 1's return after set_tls. TSC values are guest counter units. "
+        "PIT samples use 10 ms ticks and are reported separately where clock calibration requires them. "
+        "Both R5 variants publish stop epochs, so the comparison holds publication cost constant. "
+        "Diagnostic locking and waiting intervals can overlap and include tracing overhead.",
+    ]
+    for name, workload in report["workloads"].items():
+        lines.extend((
+            "",
+            f"## {name}",
+            "",
+            f"Each timed run completes {workload['units']:,} {workload['unit']}.",
+            "",
+            "| Configuration | Units per million TSC p50 | Latency p50 / p95 | Lock wait p50 | Root wait p50 "
+            "| Root rechecks p50 | IPIs p50 |",
+            "| --- | ---: | ---: | ---: | ---: | ---: | ---: |",
+        ))
+        for config, data in workload["configs"].items():
+            summary = data["summary"]
+            latency = "syscall_latency" if name == "same-root" else "wake_latency"
+            latency_display = ", ".join(
+                f"{metrics['p50']:g} / {metrics['p95']:g} {unit} ({metrics['count']})"
+                for unit, metrics in summary[latency].items()
+            ) or "—"
+            wait_display = [str(summary[field]["p50"]) if summary[field] is not None else "—"
+                            for field in ("lock-wait", "root-wait", "per_episode_rechecks")]
+            lines.append(f"| [{config}]({data['timeline']}) | {summary['units_per_million_tsc']['p50']:.5g} "
+                         f"| {latency_display} | {' | '.join(wait_display)} | {summary['ipis']['p50']:g} |")
+        polling = workload["configs"]["r5-poll"]["summary"]["units_per_million_tsc"]["p50"]
+        epoch = workload["configs"]["r5-epoch"]["summary"]["units_per_million_tsc"]["p50"]
+        lines.extend(("", f"Epoch wait median throughput change relative to polling is {(epoch / polling - 1):+.1%}."))
+        change = report["epoch_adoption"]["measured_changes"][name]
+        batch = workload["configs"]["r4-batch"]["summary"]["batch_latency"]
+        if batch:
+            details = ", ".join(f"{item['p50']:g} / {item['p95']:g} {unit} ({item['count']})"
+                                for unit, item in batch.items())
+            lines.append(f"R4 early-stop wait p50 / p95 is {details}.")
+        if change["per_episode_rechecks"] is not None:
+            lines.append(f"Median rechecks per same-root wait changed {change['per_episode_rechecks']:+.1%}.")
+        if change["latency_p95"] is not None:
+            lines.append(f"Guest TSC p95 latency changed {change['latency_p95']:+.1%}.")
+        lines.extend(("", "| Configuration | User-slice overlap p50 | Swap blocked p50 / p95 |",
+                      "| --- | ---: | ---: |"))
+        for config, data in workload["configs"].items():
+            summary = data["summary"]
+            overlap = ", ".join(f"{item['p50']:g} {unit} ({item['count']})"
+                                for unit, item in summary["user_slice_overlap"].items())
+            blocked = ", ".join(f"{item['p50']:g} / {item['p95']:g} {unit} ({item['count']})"
+                                for unit, item in summary["swap_blocked_latency"].items()) or "—"
+            lines.append(f"| {config} | {overlap} | {blocked} |")
+        if name == "swap":
+            lines.extend(("", "Swap blocked latency spans the task's fault stop through publication of Ready."))
+        if name == "futex":
+            lines.extend(("", "| Configuration | Diagnostic wake calls | Blocked and resumed | Wakes without waiter |",
+                          "| --- | ---: | ---: | ---: |"))
+            for config, data in workload["configs"].items():
+                counts = data["summary"]["futex"]
+                lines.append(f"| {config} | {counts['wake_calls']} | {counts['blocked_and_resumed']} "
+                             f"| {counts['wake_calls_without_waiter']} |")
+    decision = report["epoch_adoption"]["meets_thresholds"]
+    if decision is None:
+        decision = "Adoption thresholds require the full matrix and comparable TSC latency samples."
+    elif decision:
+        decision = "Epoch waiting met the adoption thresholds in this run."
+    else:
+        decision = "Epoch waiting fell short of the adoption thresholds in this run."
+    lines.extend(("", "## Epoch wait decision", "", decision))
+    lines.extend(("", "[Raw samples and event streams](summary.json)", ""))
+    path.write_text("\n".join(lines), encoding="utf-8")
+
+
+def write_timeline(path, workload, config, sample):
+    clock = sample["clock"]
+    events = sample["events"]
+    origin = min(event_time(event, clock) for event in events)
+    end = max(event_time(event, clock) for event in events)
+    span = max(1, end - origin)
+    unit = "PIT ticks" if clock["unit"] == "pit" else "guest TSC units"
+    title = escape(f"{workload} · {config.name}")
+    rows = []
+    for cpu in range(config.cpus):
+        bars = []
+        for interval in sample["slice_intervals"]:
+            if interval["cpu"] != cpu:
+                continue
+            left = (interval["start"] - origin) * 100 / span
+            width = (interval["end"] - interval["start"]) * 100 / span
+            detail = f"PID {interval['pid']}, dispatch {interval['dispatch']}, {interval['end'] - interval['start']:,} {unit}"
+            bars.append(f'<span class="slice" style="left:{left:.6f}%;width:{width:.6f}%" title="{detail}"></span>')
+        for interval in sample["batch_wait_intervals"]:
+            if interval["cpu"] != cpu:
+                continue
+            left = (interval["start"] - origin) * 100 / span
+            width = (interval["end"] - interval["start"]) * 100 / span
+            detail = f"Batch {interval['dispatch']} early-stop wait, {interval['end'] - interval['start']:,} {unit}"
+            bars.append(f'<span class="slice batch" style="left:{left:.6f}%;width:{width:.6f}%" title="{detail}"></span>')
+        for event in events:
+            if event["cpu"] != cpu or event["kind"] in {"enter", "stop"}:
+                continue
+            left = (event_time(event, clock) - origin) * 100 / span
+            detail = f"{event['kind']}, PID {event['pid']}, ID {event['id']}, value {event['value']}"
+            bars.append(f'<span class="mark {event["kind"]}" style="left:{left:.6f}%" title="{detail}"></span>')
+        lane = "".join(bars)
+        rows.append(f'<div class="row"><strong>CPU {cpu}</strong><div class="lane">{lane}</div></div>')
+    data = []
+    for event in sorted(events, key=lambda item: (event_time(item, clock), item["cpu"], item["seq"])):
+        cells = (event_time(event, clock) - origin, event["cpu"], event["seq"], event["kind"],
+                 event["pid"], event["id"], event["value"])
+        data.append("<tr>" + "".join(f"<td>{value}</td>" for value in cells) + "</tr>")
+    diagram = "\n".join(rows)
+    table = "\n".join(data)
+    path.write_text(f"""<!doctype html>
+<html lang="en">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1">
+<title>{title}</title>
+<style>
+body {{ font: 16px Inter, system-ui, sans-serif; color: #182333; margin: 3rem auto; max-width: 75rem; padding: 0 1rem; }}
+h1 {{ font-size: 1.9rem; margin-bottom: .5rem; }}
+.row, .axis {{ display: grid; grid-template-columns: 5rem 1fr; align-items: center; gap: 1rem; margin: .6rem 0; }}
+.lane {{ position: relative; background: #edf1f5; height: 2.6rem; overflow: hidden; }}
+.slice {{ position: absolute; top: .35rem; height: 1.1rem; background: #2462a5; min-width: 1px; }}
+.mark {{ position: absolute; bottom: .35rem; height: .55rem; width: .24rem; background: #5c6876; }}
+.ready {{ background: #236349; }} .root-wait {{ background: #a34525; }}
+.lock, .hold {{ background: #79601b; }} .batch {{ background: #783faa; }}
+.labels {{ display: flex; justify-content: space-between; font-family: "IBM Plex Mono", monospace; }}
+details {{ margin-top: 2rem; }} table {{ width: 100%; border-collapse: collapse; margin-top: 1rem; }}
+td, th {{ text-align: left; padding: .3rem .5rem; border-bottom: 1px solid #d5dde5; }}
+td {{ font-family: "IBM Plex Mono", monospace; }}
+</style>
+<h1>{title}</h1>
+<p>Blue bars show user execution. Purple bars show R4 batch waits. Green marks show ready tasks,
+orange marks show same-root waits, and gold marks show lock activity.</p>
+{diagram}
+<div class="axis"><span></span><div class="labels"><span>0</span><span>{end - origin:,} {unit}</span></div></div>
+<details><summary>Recorded events ({len(events)})</summary>
+<table><thead><tr><th>Time</th><th>CPU</th><th>Sequence</th><th>Event</th><th>PID</th><th>ID</th><th>Value</th></tr></thead>
+<tbody>{table}</tbody></table></details>
+</html>
+""", encoding="utf-8")

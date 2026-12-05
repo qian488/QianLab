@@ -6,6 +6,8 @@ use crate::files::{Descriptor, OpenFiles, EBADF, EMFILE, MAX_OPEN};
 use crate::initramfs::Archive;
 use crate::memory::{BackingId, Memory, ReclaimPolicy, UserRoot, OUT_OF_FRAMES, PAGE_SIZE};
 use crate::pipe::{Call, End, Pipes, Request, POLLERR, POLLHUP, POLLIN, POLLNVAL};
+#[cfg(smp_performance_lab)]
+use crate::smp::performance;
 #[cfg(smp_scheduler_lab)]
 use crate::smp::Scheduler;
 #[cfg(smp_scheduler_lab)]
@@ -89,6 +91,8 @@ struct Process {
     task: Option<Task>,
     file_page_retries: u8,
     scheduling: sync::Scheduling,
+    #[cfg(smp_performance_lab)]
+    perf_ready: u64,
 }
 
 struct Processes {
@@ -114,6 +118,8 @@ struct Processes {
     disk_completion: Option<(u64, Result<usize, i64>)>,
     #[cfg(smp_scheduler_lab)]
     observe_disk_gate: bool,
+    #[cfg(smp_performance_lab)]
+    perf_frames: alloc::vec::Vec<u64>,
 }
 
 pub(crate) fn run(
@@ -192,6 +198,8 @@ impl Processes {
             disk_completion: None,
             #[cfg(smp_scheduler_lab)]
             observe_disk_gate: archive.find("/etc/observe-disk-gate").is_ok(),
+            #[cfg(smp_performance_lab)]
+            perf_frames: alloc::vec::Vec::new(),
         };
         processes.slots[0] = Some(Process::new(INIT_PID, 0, init));
         Ok(processes)
@@ -199,6 +207,10 @@ impl Processes {
 
     fn cleanup(mut self, memory: &mut Memory) {
         self.disk.abort_read();
+        #[cfg(smp_performance_lab)]
+        for frame in self.perf_frames.drain(..) {
+            memory.smp_release_frame(frame);
+        }
         for process in self.slots.into_iter().flatten() {
             if let Some(task) = process.task {
                 release_task(&mut self.pipes, &mut self.files, memory, task, process.pid);
@@ -287,10 +299,16 @@ impl Process {
             task: Some(task),
             file_page_retries: 0,
             scheduling: sync::Scheduling::default(),
+            #[cfg(smp_performance_lab)]
+            perf_ready: 0,
         }
     }
 
     fn reply(&mut self, value: i64) {
+        #[cfg(smp_performance_lab)]
+        if let State::WaitingFutex { ticket, .. } = self.state {
+            self.perf_ready = performance::ready(self.pid, ticket);
+        }
         self.task.as_mut().expect("live task").return_syscall(value);
         self.state = State::Ready;
     }
@@ -363,6 +381,37 @@ impl Processes {
         let task = current.task.as_mut().expect("ready task");
         match event {
             Slice::Preempted { .. } => {}
+            #[cfg(smp_performance_lab)]
+            Slice::PerformanceMarker {
+                phase,
+                units,
+                checksum,
+            } => {
+                let result = match (current.pid, phase) {
+                    (INIT_PID, 0 | 1) => performance::marker(phase, units, checksum).map_or_else(
+                        |error| {
+                            performance::stop_logging_suppression();
+                            writeln!(Serial, "smp-perf: error {error}").ok();
+                            EINVAL
+                        },
+                        |()| 0,
+                    ),
+                    (INIT_PID, 2) if !performance::running() && units <= 8 => {
+                        if memory.available_pages() > 512 {
+                            EINVAL
+                        } else {
+                            while memory.available_pages() as u64 > units {
+                                self.perf_frames.push(
+                                    memory.smp_allocate_page().expect("available test frame"),
+                                );
+                            }
+                            0
+                        }
+                    }
+                    _ => EINVAL,
+                };
+                current.reply(result);
+            }
             Slice::Blocked { .. } => {
                 current.state = State::WaitingKey(self.next_reader);
                 self.next_reader += 1;
@@ -567,9 +616,9 @@ impl Processes {
         } else {
             (Some(first), second)
         };
-        let local_context = local.map(|index| self.ready_task(index).remote_context());
+        let local_context = local.map(|index| self.measured_context(index, seq, false));
         if let Some(index) = remote {
-            scheduler.dispatch_ap(self.ready_task(index).remote_context(), QUANTUM)?;
+            scheduler.dispatch_ap(self.measured_context(index, seq, false), QUANTUM)?;
             self.log_batch_dispatch(1, index, seq);
         }
         let local_result = local.zip(local_context).map(|(index, context)| {
@@ -616,6 +665,31 @@ impl Processes {
         Ok(second
             .zip(second_result)
             .and_then(|(index, result)| self.complete_batch_slice(memory, index, result)))
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    fn measured_context(
+        &mut self,
+        index: usize,
+        sequence: u64,
+        concurrent: bool,
+    ) -> crate::user::RemoteContext {
+        let process = self.slots[index].as_mut().expect("ready process");
+        let task = process.task.as_ref().expect("ready task");
+        let context = if concurrent {
+            task.concurrent_context()
+        } else {
+            task.remote_context()
+        };
+        #[cfg(smp_performance_lab)]
+        let context = context.measured(
+            process.pid,
+            sequence,
+            core::mem::take(&mut process.perf_ready),
+        );
+        #[cfg(not(smp_performance_lab))]
+        let _ = sequence;
+        context
     }
 
     #[cfg(smp_scheduler_lab)]

@@ -132,6 +132,7 @@ jobs:
             python os/build.py "${lab}-test"
             python os/build.py "${lab}-test" --release
           done
+      - run: python os/build.py smp-performance-test --release --smoke
       - run: python os/build.py smoke --count 5
       - run: python os/build.py smoke --count 5 --release
       - run: cargo build -p qian-cli --locked
@@ -188,6 +189,7 @@ jobs:
             os/target/smp/
             os/target/smp-scheduler/
             os/target/smp-concurrency/
+            os/target/smp-performance/
             os/target/replay/
             target/lantern.qbc
           if-no-files-found: ignore

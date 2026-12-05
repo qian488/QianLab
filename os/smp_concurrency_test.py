@@ -131,8 +131,16 @@ def verify(image, release, target_dir, qemu_monitor, wait_for, *, linker):
     results.update(verify_adverse_io(image, folder, qemu_monitor, wait_for, linker))
     results["concurrent-futex-2cpu"] = verify_futex_case(image, folder, qemu_monitor, wait_for, linker)
     results.update(verify_live_vmem(image, folder, qemu_monitor, wait_for, linker))
+    results.update(verify_live_vmem(image, folder, qemu_monitor, wait_for, linker, epoch=True))
+    results["concurrent-cow-2cpu"] = verify_cow_rendezvous(image, folder, qemu_monitor, wait_for, linker)
+    results["concurrent-cow-epoch-2cpu"] = verify_cow_rendezvous(
+        image, folder, qemu_monitor, wait_for, linker, epoch=True
+    )
+    results["concurrent-stop-wait-timeout-2cpu"] = verify_stop_wait_timeout(
+        image, folder, qemu_monitor, wait_for, linker
+    )
     (folder / "summary.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
-    print("QEMU SMP concurrency: verified independent progress, TLB shootdown, futex and process I/O")
+    print("QEMU SMP concurrency: verified independent progress, TLB shootdown, COW, futex and process I/O")
 
 
 def run_case(boot, folder, name, cpus, qemu_monitor, wait_for, **options):
@@ -518,12 +526,12 @@ def verify_futex_case(image, folder, qemu_monitor, wait_for, linker):
     }
 
 
-def verify_live_vmem(image, folder, qemu_monitor, wait_for, linker):
+def verify_live_vmem(image, folder, qemu_monitor, wait_for, linker, *, epoch=False):
     results = {}
     directory = stat.S_IFDIR | 0o755
     regular = stat.S_IFREG | 0o644
     for change, case in enumerate(("tighten", "unmap", "relax")):
-        name = f"concurrent-vmem-{case}-2cpu"
+        name = f"concurrent-vmem-{case}{'-epoch' if epoch else ''}-2cpu"
         program = fs_test.link_program(linker, folder, name, FIXTURES / "vmem.asm", (f"CHANGE={change}",))
         archive = fs_test.write_entries(folder / f"{name}.cpio", [
             ("bin", directory, b""),
@@ -531,6 +539,7 @@ def verify_live_vmem(image, folder, qemu_monitor, wait_for, linker):
             ("etc", directory, b""),
             ("etc/smp-scheduler-mode", regular, b"concurrent-process"),
             ("etc/live-vmem-test", regular, b""),
+            ("etc/smp-stop-wait", regular, b"epoch" if epoch else b"poll"),
         ])
         boot = folder / f"{name}.img"
         shutil.copyfile(image(archive), boot)
@@ -642,6 +651,128 @@ def verify_live_vmem_trace(lines, case, name):
         "reports": expected_reports,
         "free_pages": free_pages,
     }
+
+
+def verify_cow_rendezvous(image, folder, qemu_monitor, wait_for, linker, *, epoch=False):
+    name = f"concurrent-cow{'-epoch' if epoch else ''}-2cpu"
+    directory = stat.S_IFDIR | 0o755
+    regular = stat.S_IFREG | 0o644
+    program = fs_test.link_program(linker, folder, name, FIXTURES / "cow.asm")
+    archive = fs_test.write_entries(folder / f"{name}.cpio", [
+        ("bin", directory, b""),
+        ("bin/init", regular | 0o111, program),
+        ("etc", directory, b""),
+        ("etc/smp-scheduler-mode", regular, b"concurrent-process"),
+        ("etc/cow-rendezvous-test", regular, b""),
+        ("etc/smp-stop-wait", regular, b"epoch" if epoch else b"poll"),
+    ])
+    boot = folder / f"{name}.img"
+    shutil.copyfile(image(archive), boot)
+    lines = run_case(boot, folder, name, 2, qemu_monitor, wait_for)
+
+    def require(condition, detail):
+        if not condition:
+            raise RuntimeError(f"{name}: {detail}\n" + "\n".join(lines[-100:]))
+
+    def events(pattern):
+        return [(index, match) for index, line in enumerate(lines) if (match := pattern.fullmatch(line))]
+
+    dispatches = {(match["cpu"], match["pid"], match["sequence"]): match["root"]
+                  for _, match in events(PROCESS_DISPATCH)}
+    writers = {(cpu, pid, root) for (cpu, pid, _), root in dispatches.items() if pid != "2"}
+    require(len(writers) == 2 and {(cpu, pid) for cpu, pid, _ in writers} == {("0", "1"), ("1", "3")}
+            and len({root for _, _, root in writers}) == 1, "unexpected writer placement or address space")
+    root = next(iter(writers))[2]
+    observers = {(cpu, observer_root) for (cpu, pid, _), observer_root in dispatches.items() if pid == "2"}
+    require(len(observers) == 1, "unexpected observer placement")
+    observer_cpu, observer_root = next(iter(observers))
+    require(observer_cpu == "1" and observer_root != root, "observer did not use an independent address space")
+    require(all(match["vector"] != "0xf2" for _, match in events(PROCESS_STOP)),
+            "a local timer preempted the rendezvous")
+
+    faults = [(index, match) for index, match in events(PROCESS_PAGE_FAULT)
+              if int(match[3], 16) // 4096 == 0x60001]
+    require(len(faults) == 3 and faults[0][1].groups() == ("0", "1", "0x60001000", "0x6"),
+            "expected one demand-zero fault and two COW faults on the target page")
+    require({fault.groups() for _, fault in faults[1:]} ==
+            {("0", "1", "0x60001000", "0x7"), ("1", "3", "0x60001001", "0x7")},
+            "both writers must fault at their own store")
+    fault_dispatches = set()
+    for index, fault in faults[1:]:
+        stop = PROCESS_STOP.fullmatch(lines[index - 1])
+        require(stop and stop["vector"] == "0xe" and (stop["cpu"], stop["pid"]) == (fault[1], fault[2]),
+                "COW fault did not match the stopped slice")
+        owner = (stop["cpu"], stop["pid"], stop["sequence"])
+        require(dispatches.get(owner) == root, "COW fault was outside the shared address space")
+        fault_dispatches.add((*owner, root))
+    commits = [(index, match) for index, match in events(PROCESS_COMMIT) if match.groups() in fault_dispatches]
+    copies = events(re.compile(r"cow: write pid=(\d+) address=0x60001000 mode=(\w+) "
+                               r"pages-before=(\d+) pages-after=(\d+)"))
+    require(len(copies) == 1 and len(commits) == 2, "expected one COW copy and one commit per fault")
+    copy_index, copy = copies[0]
+    require(faults[-1][0] < commits[0][0] < copy_index < commits[1][0],
+            "both COW faults must be pending before the first commit and copy")
+    require(copy[1] == commits[0][1][2] and copy[2] == "copy" and int(copy[3]) - int(copy[4]) == 1,
+            "the first writer did not install exactly one new frame")
+    reports = events(re.compile(r"user: write_byte=0x([0-9a-f]+)"))
+    exits = events(re.compile(r"process: exit pid=(\d+) status=(-?\d+)"))
+    require([int(match[1], 16) for _, match in reports] == [ord("O"), ord("C")] and
+            [match.groups() for _, match in exits] == [("3", "42"), ("2", "41"), ("1", "0")],
+            "guest did not verify both writes and the observer's original bytes")
+    return {
+        "boot_sha256": sha256(boot.read_bytes()).hexdigest(),
+        "serial": str(folder / f"{name}.log"),
+        "cpus": 2,
+        "writer_root": root,
+        "observer_root": observer_root,
+        "fault_order": [{"cpu": int(fault[1]), "pid": int(fault[2]), "address": fault[3], "error": fault[4]}
+                        for _, fault in faults[1:]],
+        "first_commit_pid": int(copy[1]),
+        "copies": len(copies),
+        "reports": "OC",
+        "free_pages": complete(2, lines, require),
+    }
+
+
+def verify_stop_wait_timeout(image, folder, qemu_monitor, wait_for, linker):
+    name = "concurrent-stop-wait-timeout-2cpu"
+    directory = stat.S_IFDIR | 0o755
+    regular = stat.S_IFREG | 0o644
+    program = fs_test.link_program(linker, folder, name, FIXTURES / "stop_wait.asm")
+    archive = fs_test.write_entries(folder / f"{name}.cpio", [
+        ("bin", directory, b""),
+        ("bin/init", regular | 0o111, program),
+        ("etc", directory, b""),
+        ("etc/smp-scheduler-mode", regular, b"concurrent-process"),
+        ("etc/cow-rendezvous-test", regular, b""),
+        ("etc/smp-stop-wait", regular, b"epoch"),
+    ])
+    boot = folder / f"{name}.img"
+    shutil.copyfile(image(archive), boot)
+    serial = folder / f"{name}.log"
+    error = "smp-concurrent: error address space did not quiesce for trap completion"
+    with qemu_monitor(boot, serial, folder / f"{name}.stderr.log", cpus=2, threaded_tcg=True) as (_, process, logs):
+        def completed():
+            lines = logs().splitlines()
+            if any(line.startswith(("memory: error", "kernel panic:", "smp-concurrent: complete")) for line in lines):
+                raise RuntimeError(f"{name}: unexpected guest outcome\n" + "\n".join(lines[-40:]))
+            return lines if error in lines else None
+
+        lines = wait_for(completed, process, f"running {name}")
+
+    stops = {(match["cpu"], match["pid"], match["sequence"]): match["vector"]
+             for line in lines if (match := PROCESS_STOP.fullmatch(line))}
+    dispatches = [(match["cpu"], match["pid"], match["sequence"], match["root"])
+                  for line in lines if (match := PROCESS_DISPATCH.fullmatch(line))]
+    bsp = [item for item in dispatches if item[:2] == ("0", "1")][-1]
+    workers = [item for item in dispatches if item[:2] == ("1", "2")]
+    commits = {match.groups() for line in lines if (match := PROCESS_COMMIT.fullmatch(line))}
+    if (len(workers) != 1 or workers[0][3] != bsp[3] or workers[0][:3] in stops
+            or stops.get(bsp[:3]) != "0x81" or bsp in commits
+            or any(line.startswith(("process: exit", "vmem: unmap")) for line in lines)):
+        raise RuntimeError(f"{name}: timeout did not preserve the active root and pending trap\n" + "\n".join(lines))
+    return {"boot_sha256": sha256(boot.read_bytes()).hexdigest(), "serial": str(serial),
+            "cpus": 2, "root": bsp[3], "outcome": "expected-stop-timeout"}
 
 
 def verify_adverse_io(image, folder, qemu_monitor, wait_for, linker):
