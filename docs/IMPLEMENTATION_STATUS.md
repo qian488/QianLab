@@ -189,3 +189,5 @@ R10 已实现有界帧批量分配、每核 SMP 辅助帧缓存和大范围 CR3 
 R9 与 R10 的当前实现通过了 Debug、Release 的 `smp-test`、`smp-scheduler-test`、`smp-concurrency-test` 和 R8 locality 的 17 项验收。Release locality 短基准完成 72 次启动，包含计算、偏斜计算、futex、换入和混合负载。完整 R9 尾延迟矩阵和 R10 低内存性能矩阵仍按各自计划单独采样。
 
 下一项大需求已设计为 R11 多核地址空间事务与全局锁拆分，目标是让不同页表根并行推进，同时保证同根版本顺序、TLB 确认和旧帧回收安全。 [R11 设计](29-address-space-transactions-plan.md)
+
+R12 已完成设计，目标是把缺页、COW 和异步换入变成带根版本与请求票号的三阶段事务，覆盖迟到设备完成、同址重映射、低内存取消和同页缺页合并。 [R12 设计](30-page-fault-transaction-plan.md)

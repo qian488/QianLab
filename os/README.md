@@ -330,6 +330,8 @@ R10 的 SMP 辅助分配路径使用有界每核帧缓存，并在延迟确认�
 
 下一项大需求是 R11 多核地址空间事务与全局锁拆分。它把 COW、`mprotect`、`munmap`、异步换入、`fork` 和 `exec` 纳入按页表根提交的事务，使用版本号、根事件邮箱和批量 TLB 确认降低跨地址空间阻塞。 [R11 设计](../docs/29-address-space-transactions-plan.md)
 
+R12 将继续处理缺页和异步换入事务化。请求记录会保存 PID、任务代数、页表根版本、换页槽和设备票号，设备等待期间释放 `RUNTIME`，提交前重新验证根版本与映射身份。 [R12 设计](../docs/30-page-fault-transaction-plan.md)
+
 ## 双核性能基准
 
 从仓库根目录运行快速验收或完整 Release 基准。
