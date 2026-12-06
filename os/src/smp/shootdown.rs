@@ -22,14 +22,17 @@ const REPLACED: u64 = 2;
 // A full CR3 reload costs one serializing operation. Once a range is large
 // enough, it is cheaper and less error-prone than issuing one INVLPG per page.
 const FULL_FLUSH_THRESHOLD: u32 = 16;
+static NEXT_TRANSACTION: AtomicU64 = AtomicU64::new(1);
 
 struct RequestSlot {
     root: AtomicU64,
     first: AtomicU64,
     pages: AtomicU32,
     pending: AtomicU32,
+    transaction: AtomicU64,
     arrived: AtomicU32,
     acknowledgement: AtomicU32,
+    acknowledged_transaction: AtomicU64,
     invalidated: AtomicBool,
     defer_ack: AtomicBool,
     deferred_deliveries: AtomicU32,
@@ -42,18 +45,29 @@ impl RequestSlot {
             first: AtomicU64::new(0),
             pages: AtomicU32::new(0),
             pending: AtomicU32::new(0),
+            transaction: AtomicU64::new(0),
             arrived: AtomicU32::new(0),
             acknowledgement: AtomicU32::new(0),
+            acknowledged_transaction: AtomicU64::new(0),
             invalidated: AtomicBool::new(false),
             defer_ack: AtomicBool::new(false),
             deferred_deliveries: AtomicU32::new(0),
         }
     }
 
-    fn publish(&self, root: u64, first: u64, pages: u32, generation: u32, defer_ack: bool) {
+    fn publish(
+        &self,
+        root: u64,
+        first: u64,
+        pages: u32,
+        generation: u32,
+        transaction: u64,
+        defer_ack: bool,
+    ) {
         self.root.store(root, Ordering::Relaxed);
         self.first.store(first, Ordering::Relaxed);
         self.pages.store(pages, Ordering::Relaxed);
+        self.transaction.store(transaction, Ordering::Relaxed);
         self.defer_ack.store(defer_ack, Ordering::Relaxed);
         self.deferred_deliveries.store(0, Ordering::Relaxed);
         self.pending.store(generation, Ordering::Release);
@@ -74,6 +88,7 @@ fn valid_range(root: u64, first: u64, pages: u32) -> bool {
 pub(crate) struct RangeRequest {
     pub(crate) target: u32,
     pub(crate) generation: u32,
+    pub(crate) transaction: u64,
     slot: &'static RequestSlot,
 }
 
@@ -95,25 +110,34 @@ impl RangeRequest {
             .load(Ordering::Relaxed)
             .checked_add(1)
             .ok_or("range shootdown generation exhausted")?;
+        let transaction = next_transaction()?;
         if read_cr3() == root {
             invalidate_range(first, pages);
         }
-        slot.publish(root, first, pages, generation, defer_ack);
+        slot.publish(root, first, pages, generation, transaction, defer_ack);
         Ok(Self {
             target,
             generation,
+            transaction,
             slot,
         })
     }
 
     pub(crate) fn send(&self) -> Result<(), &'static str> {
+        writeln!(
+            Serial,
+            "smp-range: transaction target={} generation={} version={}",
+            self.target, self.generation, self.transaction
+        )
+        .ok();
         send_interrupt(self.target, VECTOR)
     }
 
     fn wait(&self) -> Result<(), &'static str> {
-        wait_value(
-            &self.slot.acknowledgement,
+        wait_ack(
+            self.slot,
             self.generation,
+            self.transaction,
             "range shootdown acknowledgement timed out",
         )
     }
@@ -130,6 +154,7 @@ impl RangeRequest {
 pub(crate) struct RangeBatch {
     targets: u8,
     pub(crate) generation: u32,
+    pub(crate) transaction: u64,
 }
 
 impl RangeBatch {
@@ -163,19 +188,34 @@ impl RangeBatch {
             .unwrap_or_default()
             .checked_add(1)
             .ok_or("range shootdown generation exhausted")?;
+        let transaction = next_transaction()?;
         if read_cr3() == root {
             invalidate_range(first, pages);
         }
         for (cpu, slot) in target_slots(targets) {
-            slot.publish(root, first, pages, generation, deferred & (1 << cpu) != 0);
+            slot.publish(
+                root,
+                first,
+                pages,
+                generation,
+                transaction,
+                deferred & (1 << cpu) != 0,
+            );
         }
         Ok(Self {
             targets,
             generation,
+            transaction,
         })
     }
 
     pub(crate) fn send(&self) -> Result<(), &'static str> {
+        writeln!(
+            Serial,
+            "smp-range: batch generation={} version={} targets={:#x}",
+            self.generation, self.transaction, self.targets
+        )
+        .ok();
         for (target, _) in target_slots(self.targets) {
             if let Err(error) = send_interrupt(target as u32, VECTOR) {
                 writeln!(
@@ -198,6 +238,7 @@ impl RangeBatch {
             "deferred range IPI did not arrive",
         )?;
         let previous = slot.acknowledgement.load(Ordering::Acquire);
+        let previous_transaction = slot.acknowledged_transaction.load(Ordering::Acquire);
         send_interrupt(target as u32, VECTOR)?;
         wait_value(
             &slot.deferred_deliveries,
@@ -205,9 +246,10 @@ impl RangeBatch {
             "duplicate range IPI did not arrive",
         )?;
         for (cpu, peer) in target_slots(self.targets & !(1 << target)) {
-            if let Err(error) = wait_value(
-                &peer.acknowledgement,
+            if let Err(error) = wait_ack(
+                peer,
                 self.generation,
+                self.transaction,
                 "other range target did not acknowledge",
             ) {
                 writeln!(
@@ -219,7 +261,10 @@ impl RangeBatch {
                 return Err(error);
             }
         }
-        if previous >= self.generation || slot.acknowledgement.load(Ordering::Acquire) != previous {
+        if previous >= self.generation
+            || slot.acknowledgement.load(Ordering::Acquire) != previous
+            || slot.acknowledged_transaction.load(Ordering::Acquire) != previous_transaction
+        {
             return Err("deferred range acknowledged prematurely");
         }
         Ok(previous)
@@ -239,7 +284,9 @@ impl RangeBatch {
         loop {
             let deadline_elapsed = interrupts::ticks() >= deadline;
             for (target, slot) in target_slots(missing) {
-                if slot.acknowledgement.load(Ordering::Acquire) == self.generation {
+                if slot.acknowledgement.load(Ordering::Acquire) == self.generation
+                    && slot.acknowledged_transaction.load(Ordering::Acquire) == self.transaction
+                {
                     let bit = 1 << target;
                     missing &= !bit;
                     if slot.invalidated.load(Ordering::Relaxed) {
@@ -274,10 +321,43 @@ fn target_slots(targets: u8) -> impl Iterator<Item = (usize, &'static RequestSlo
         .filter(move |(cpu, _)| targets & (1 << cpu) != 0)
 }
 
+fn next_transaction() -> Result<u64, &'static str> {
+    let transaction = NEXT_TRANSACTION.fetch_add(1, Ordering::Relaxed);
+    if transaction == 0 || transaction == u64::MAX {
+        return Err("range shootdown transaction exhausted");
+    }
+    Ok(transaction)
+}
+
+fn wait_ack(
+    slot: &RequestSlot,
+    generation: u32,
+    transaction: u64,
+    error: &'static str,
+) -> Result<(), &'static str> {
+    let deadline = interrupts::ticks() + 100;
+    loop {
+        if slot.acknowledgement.load(Ordering::Acquire) == generation
+            && slot.acknowledged_transaction.load(Ordering::Acquire) == transaction
+        {
+            return Ok(());
+        }
+        if interrupts::ticks() >= deadline {
+            return Err(error);
+        }
+        core::hint::spin_loop();
+    }
+}
+
 pub(crate) fn on_range_ipi() {
     let slot = &REQUESTS[lapic_id() as usize];
     let generation = slot.pending.load(Ordering::Acquire);
-    if generation != 0 && generation != slot.acknowledgement.load(Ordering::Relaxed) {
+    let transaction = slot.transaction.load(Ordering::Acquire);
+    if generation != 0
+        && transaction != 0
+        && (generation != slot.acknowledgement.load(Ordering::Relaxed)
+            || transaction != slot.acknowledged_transaction.load(Ordering::Relaxed))
+    {
         slot.arrived.store(generation, Ordering::Release);
         if slot.defer_ack.load(Ordering::Acquire) {
             slot.deferred_deliveries.fetch_add(1, Ordering::Release);
@@ -292,7 +372,9 @@ pub(crate) fn on_range_ipi() {
             // QianOS uses no PCID and no global user translations. A different
             // CR3 proves the CPU either flushed this root or never loaded it.
             slot.invalidated.store(invalidated, Ordering::Relaxed);
-            slot.acknowledgement.store(generation, Ordering::Release);
+            slot.acknowledgement.store(generation, Ordering::Relaxed);
+            slot.acknowledged_transaction
+                .store(transaction, Ordering::Release);
         }
     }
     lapic_eoi();

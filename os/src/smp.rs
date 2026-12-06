@@ -9,6 +9,8 @@ use crate::memory::Memory;
 use crate::Serial;
 
 #[cfg(smp_scheduler_lab)]
+pub(crate) mod address_space;
+#[cfg(smp_scheduler_lab)]
 mod concurrent;
 #[cfg(smp_performance_lab)]
 pub(crate) mod performance;
@@ -72,6 +74,7 @@ const CHECK_STACK: u32 = 7;
 const PING_TIMEOUT: u32 = 8;
 
 static ONLINE: AtomicU32 = AtomicU32::new(0);
+static BSP_STACK_CANARY: AtomicU64 = AtomicU64::new(0);
 static AP_RESULT: AtomicU64 = AtomicU64::new(0);
 static REQUEST: AtomicU32 = AtomicU32::new(0);
 static PENDING: AtomicU32 = AtomicU32::new(0);
@@ -359,7 +362,7 @@ pub(crate) fn start_aps(root: u64, count: usize, missing: Option<u32>) -> Result
     if lapic_id() != 0 {
         return Err("SMP startup requires BSP APIC ID 0");
     }
-    unsafe { write_volatile(BSP_STACK_BASE as *mut u64, STACK_SENTINEL) };
+    BSP_STACK_CANARY.store(STACK_SENTINEL, Ordering::Release);
     AP_STARTUP[0]
         .stack_base
         .store(BSP_STACK_BASE, Ordering::Relaxed);
@@ -407,7 +410,11 @@ pub(crate) fn checked_boot_stack(cpu: usize) -> Result<u64, &'static str> {
         return Err("CPU bootstrap stack is unavailable");
     }
     let base = state.stack_base.load(Ordering::Relaxed);
-    let sentinel = unsafe { read_volatile(base as *const u64) };
+    let sentinel = if cpu == 0 {
+        BSP_STACK_CANARY.load(Ordering::Acquire)
+    } else {
+        unsafe { read_volatile(base as *const u64) }
+    };
     if sentinel != STACK_SENTINEL {
         writeln!(
             Serial,

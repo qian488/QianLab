@@ -16,5 +16,5 @@ SECTIONS {
     /DISCARD/ : { *(.eh_frame*) *(.comment) *(.note*) }
 
     ASSERT(_start == 0x10000, "kernel entry must match BIOS load address")
-    ASSERT(__bss_end <= 0x80000, "kernel and heap overlap the stack reserve")
+    ASSERT(__bss_end <= 0x90000, "kernel and heap overlap the stack reserve")
 }

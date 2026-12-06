@@ -260,6 +260,9 @@ impl ProcessCpus {
     }
 
     fn release_root(&mut self, cpu: usize) {
+        if let Some(root) = self.roots[cpu] {
+            smp::address_space::leave(root, cpu);
+        }
         self.roots[cpu] = None;
         STOP_EPOCH.fetch_add(1, Ordering::Release);
     }
@@ -284,6 +287,7 @@ struct Work {
 
 struct PendingRange {
     root: u64,
+    transaction: smp::address_space::Transaction,
     range: LiveRange,
     request: PendingRequest,
     operation: &'static str,
@@ -303,6 +307,7 @@ impl PendingRange {
     fn finish(self, cpu: usize, index: usize, pid: u64) {
         let Self {
             root,
+            transaction,
             range,
             request,
             operation,
@@ -414,6 +419,7 @@ impl PendingRange {
             }
         }
         unsafe { range.finish(&mut runtime.memory, pid) };
+        smp::address_space::complete(transaction, targets);
         if legacy {
             let target = targets.trailing_zeros();
             writeln!(Serial, "smp-concurrent: vmem complete cpu={cpu} target={target} pid={pid} root={root:#x} address={address:#x} pages={pages} generation={generation} op={operation} retired={retired}").ok();
@@ -436,10 +442,16 @@ pub(crate) fn run_concurrent(
     scheduler: &Scheduler,
     policy: Option<ReadyPolicy>,
 ) -> (Memory, Result<Outcome, &'static str>) {
+    smp::address_space::reset();
     let mut processes = match Processes::new(&mut memory, init, archive) {
         Ok(processes) => processes,
         Err(error) => return (memory, Err(error)),
     };
+    for process in processes.slots.iter().flatten() {
+        if let Some(task) = process.task.as_ref() {
+            smp::address_space::register(task.root()).unwrap_or_else(|error| fatal(error));
+        }
+    }
     let count = scheduler.cpu_count();
     let stale_test = count >= 3
         && matches!(policy, Some(ReadyPolicy::Affinity { per_cpu: true, .. }))
@@ -819,6 +831,7 @@ impl Runtime {
 
     fn ready_root(&self, index: usize) -> bool {
         let root = self.processes.ready_task(index).root();
+        smp::address_space::register(root).unwrap_or_else(|error| fatal(error));
         !self.processes.slots.iter().flatten().any(|other| {
             matches!(other.state, State::TrapPending { .. })
                 && other.task.as_ref().is_some_and(|task| task.root() == root)
@@ -905,6 +918,7 @@ impl Runtime {
         }
         assert!(cpus.roots[cpu].is_none());
         cpus.roots[cpu] = Some(root);
+        smp::address_space::enter(root, cpu);
         cpus.cursor[cpu] = (index + 1) % CAPACITY;
         cpus.next_sequence += 1;
         let sequence = cpus.next_sequence;
@@ -1020,10 +1034,13 @@ impl Runtime {
         };
         let address = range.first();
         let pages = range.pages();
+        let transaction = smp::address_space::begin(root, cpu, operation, address, pages)
+            .unwrap_or_else(|error| fatal(error));
         let request = if self.cpus().policy.is_none() {
             let request =
                 RangeRequest::for_peer(root, address, pages).unwrap_or_else(|error| fatal(error));
             writeln!(Serial, "smp-concurrent: vmem shootdown cpu={cpu} target={} pid={pid} root={root:#x} address={address:#x} pages={pages} generation={} op={operation}", request.target, request.generation).ok();
+            smp::address_space::publish(transaction, 1 << request.target, request.generation);
             PendingRequest::Peer(request)
         } else {
             let targets = self
@@ -1054,6 +1071,7 @@ impl Runtime {
             let request = RangeBatch::publish(root, address, pages, targets, deferred)
                 .unwrap_or_else(|error| fatal(error));
             writeln!(Serial, "smp-scale: vmem shootdown cpu={cpu} targets={targets:#x} pid={pid} root={root:#x} address={address:#x} pages={pages} generation={} op={operation}", request.generation).ok();
+            smp::address_space::publish(transaction, targets, request.generation);
             PendingRequest::Targets(request, targets, test)
         };
         self.cpus_mut().live_change = Some(root);
@@ -1062,6 +1080,7 @@ impl Runtime {
         self.cpus_mut().roots[cpu] = Some(root);
         Some(PendingRange {
             root,
+            transaction,
             range,
             request,
             operation,

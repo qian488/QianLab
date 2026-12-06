@@ -397,6 +397,11 @@ impl Memory {
 
     #[cfg(smp_lab)]
     pub(crate) fn smp_allocate_page(&mut self) -> Result<u64, &'static str> {
+        Ok(self.frames.allocate()?.0)
+    }
+
+    #[cfg(smp_lab)]
+    fn smp_allocate_page_cached(&mut self) -> Result<u64, &'static str> {
         if !FRAME_CACHE_ENABLED.load(Ordering::Acquire) {
             return Ok(self.frames.allocate()?.0);
         }
@@ -436,6 +441,11 @@ impl Memory {
 
     #[cfg(smp_lab)]
     pub(crate) fn smp_release_frame(&mut self, physical: u64) {
+        self.frames.release(Frame(physical));
+    }
+
+    #[cfg(smp_lab)]
+    fn smp_release_frame_cached(&mut self, physical: u64) {
         if !FRAME_CACHE_ENABLED.load(Ordering::Acquire) {
             self.frames.release(Frame(physical));
             return;
@@ -466,9 +476,9 @@ impl Memory {
         }
         let mut batch = FrameBatch::empty();
         while batch.len < count {
-            match self.frames.allocate() {
-                Ok(frame) => {
-                    batch.frames[batch.len] = Some(frame);
+            match self.smp_allocate_page_cached() {
+                Ok(physical) => {
+                    batch.frames[batch.len] = Some(Frame(physical));
                     batch.len += 1;
                 }
                 Err(error) => {
@@ -483,7 +493,7 @@ impl Memory {
     #[cfg(smp_lab)]
     pub(crate) fn smp_release_batch(&mut self, batch: FrameBatch) {
         for frame in batch.frames.into_iter().flatten() {
-            self.smp_release_frame(frame.0);
+            self.smp_release_frame_cached(frame.0);
         }
     }
 

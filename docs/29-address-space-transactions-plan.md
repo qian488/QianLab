@@ -109,3 +109,9 @@ python os/build.py smp-locality-bench --release --smoke
 ```
 
 完整矩阵增加独立根并发、根冻结、批量撤销映射和异常退出四组负载，所有样本保存在 `os/target/smp-r11/`。
+
+## 当前实现状态
+
+R11-A 已落地。每个页表根有固定目录项、活动 CPU 位图、单调版本和事务 ID。普通调度在派发和释放根时更新活动位图，`mprotect` 与 `munmap` 在发布范围失效前记录 prepare/publish，在所有确认和旧帧回收后记录 complete。范围失效槽位同时校验 generation 与独立事务 ID，旧确认不能完成新请求。
+
+Release 的 `smp-scheduler-test`、`smp-concurrency-test` 和 locality 17 项验收已通过。独立根用例记录了 `root=0x202000` 的事务 `id=1`、版本 `1`、目标掩码 `0x6`，并在确认完成后回收四个旧帧。全局运行时锁拆分、缺页主路径事务化和相邻失效合并仍属于 R11-B 至 R11-F。
