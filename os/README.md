@@ -320,6 +320,14 @@ python os/build.py smp-locality-bench --release
 
 `os/target/smp-locality/{debug,release}/correctness.json` 保存验收结果。沿 `park-window-2cpu.log` 中的 PID 与就绪代数可以看到任务入队、预约、跨核 IPI 和派发。`independent-root-4cpu.log` 记录延迟一条 TLB 失效确认期间，独立地址空间的缺页和分配结果。Release 的 `report.md` 链接每种负载的时间线和原始采样。快速基准单独写入 `release/smoke/`。 [R8 设计与实测](../docs/26-smp-scheduler-locality-plan.md)
 
+## R9 调度器扩展与 R10 内存/TLB 扩展
+
+R9 已把跨核唤醒和迁移通知送入固定容量的每核事件邮箱。R10 已加入每核空闲帧缓存、有界帧批量分配和大范围 CR3 刷新。两项实现都保留 R8 的代数复核、页表根保护和回退路径。
+
+设计与验收指标见 [R9 调度器扩展计划](../docs/27-scheduler-scalability-plan.md) 和 [R10 每核内存与 TLB 计划](../docs/28-percpu-memory-tlb-plan.md)。
+
+R10 的 SMP 辅助分配路径使用有界每核帧缓存，并在延迟确认夹具中使用四帧批量探针。日志中的 `smp: memory: frame-cache` 给出缓存命中、补充、溢出归还和缓存页数量。大范围失效会使用当前 `CR3` 刷新，小范围继续使用逐页 `invlpg`。性能矩阵暂时保持原有分配语义，避免改变历史吞吐基线。
+
 ## 双核性能基准
 
 从仓库根目录运行快速验收或完整 Release 基准。

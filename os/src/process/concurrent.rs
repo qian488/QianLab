@@ -18,10 +18,114 @@ mod locality;
 mod park_test;
 pub(crate) use park_test::on_ipi as park_test_on_ipi;
 
+// A target CPU owns a bounded MPSC notification ring. The ready state remains
+// authoritative under RUNTIME. The ring carries only diagnostics and the
+// wakeup edge, so a full ring can safely fall back to an ordinary IPI.
+const MAILBOX_CAPACITY: u64 = 8;
+
+struct NotifyEntry {
+    sequence: AtomicU64,
+    pid: AtomicU64,
+    generation: AtomicU64,
+    source: AtomicU32,
+}
+
+impl NotifyEntry {
+    const fn new(sequence: u64) -> Self {
+        Self {
+            sequence: AtomicU64::new(sequence),
+            pid: AtomicU64::new(0),
+            generation: AtomicU64::new(0),
+            source: AtomicU32::new(0),
+        }
+    }
+}
+
+struct NotifyMailbox {
+    head: AtomicU64,
+    tail: AtomicU64,
+    entries: [NotifyEntry; MAILBOX_CAPACITY as usize],
+}
+
+impl NotifyMailbox {
+    const fn new() -> Self {
+        Self {
+            head: AtomicU64::new(0),
+            tail: AtomicU64::new(0),
+            entries: [const { NotifyEntry::new(0) }; MAILBOX_CAPACITY as usize],
+        }
+    }
+
+    fn reset(&self) {
+        self.head.store(0, Ordering::Release);
+        self.tail.store(0, Ordering::Release);
+        for (index, entry) in self.entries.iter().enumerate() {
+            entry.sequence.store(index as u64, Ordering::Release);
+        }
+    }
+
+    fn post(&self, source: usize, entry: Option<locality::Ready>) -> MailboxPost {
+        let position = loop {
+            let head = self.head.load(Ordering::Relaxed);
+            let tail = self.tail.load(Ordering::Acquire);
+            if head.saturating_sub(tail) >= MAILBOX_CAPACITY {
+                return MailboxPost::Full;
+            }
+            if self
+                .head
+                .compare_exchange_weak(head, head + 1, Ordering::AcqRel, Ordering::Relaxed)
+                .is_ok()
+            {
+                break (head, head == tail);
+            }
+        };
+        let (position, was_empty) = position;
+        let slot = &self.entries[(position as usize) % self.entries.len()];
+        slot.pid
+            .store(entry.map_or(0, |item| item.pid), Ordering::Relaxed);
+        slot.generation
+            .store(entry.map_or(0, |item| item.generation), Ordering::Relaxed);
+        slot.source.store(source as u32, Ordering::Relaxed);
+        slot.sequence.store(position + 1, Ordering::Release);
+        if was_empty {
+            MailboxPost::Wake
+        } else {
+            MailboxPost::Coalesced
+        }
+    }
+
+    fn consume(&self) {
+        loop {
+            let tail = self.tail.load(Ordering::Relaxed);
+            let slot = &self.entries[(tail as usize) % self.entries.len()];
+            if slot.sequence.load(Ordering::Acquire) != tail + 1 {
+                return;
+            }
+            slot.sequence
+                .store(tail + MAILBOX_CAPACITY, Ordering::Release);
+            self.tail.store(tail + 1, Ordering::Release);
+        }
+    }
+}
+
+enum MailboxPost {
+    Wake,
+    Coalesced,
+    Full,
+}
+
+pub(crate) fn notify_ipi(cpu: usize) {
+    if cpu < MAX_CPUS {
+        NOTIFY_MAILBOX[cpu].consume();
+    }
+}
+
 static RUNTIME: SpinLock<Option<Box<Runtime>>> = SpinLock::new(None);
 static PUBLISHED: AtomicBool = AtomicBool::new(false);
 static STOPPED: AtomicU32 = AtomicU32::new(0);
 static STOP_EPOCH: AtomicU64 = AtomicU64::new(0);
+static NOTIFY_MAILBOX: [NotifyMailbox; MAX_CPUS] = [const { NotifyMailbox::new() }; MAX_CPUS];
+static NOTIFY_MAILBOX_ENABLED: AtomicBool = AtomicBool::new(false);
 static RANGE_OBSERVER_FRAME: AtomicU64 = AtomicU64::new(0);
 const RANGE_TEST_GATE: u64 = 0x60400000;
 const RANGE_OBSERVER_PAGE: u64 = 0x60010000;
@@ -378,12 +482,16 @@ pub(crate) fn run_concurrent(
             });
     }
     processes.concurrent = Some(cpus);
+    NOTIFY_MAILBOX_ENABLED.store(policy.is_some(), Ordering::Release);
     *RUNTIME.lock() = Some(Box::new(Runtime {
         memory,
         processes,
         kernel_root: scheduler.kernel_root(),
         outcome: None,
     }));
+    for mailbox in &NOTIFY_MAILBOX[..scheduler.cpu_count()] {
+        mailbox.reset();
+    }
     PUBLISHED.store(true, Ordering::Release);
     park_test::await_ap_window();
     run_cpu(0);
@@ -408,6 +516,7 @@ pub(crate) fn run_concurrent(
         outcome,
         ..
     } = *RUNTIME.lock().take().expect("published process scheduler");
+    NOTIFY_MAILBOX_ENABLED.store(false, Ordering::Release);
     if policy.is_some() {
         for cpu in 0..scheduler.cpu_count() {
             smp::checked_boot_stack(cpu).unwrap_or_else(|error| fatal(error));
@@ -418,7 +527,11 @@ pub(crate) fn run_concurrent(
     if matches!(policy, Some(ReadyPolicy::Affinity { .. })) {
         locality::report();
     }
-    (memory, outcome.expect("init outcome"))
+    let result = outcome.expect("init outcome");
+    if !matches!(&result, Ok(Outcome::Exit { status: 0, .. })) {
+        writeln!(Serial, "smp-concurrent: outcome={result:?}").ok();
+    }
+    (memory, result)
 }
 
 pub(crate) fn stopped_cpus() -> u32 {
@@ -573,6 +686,35 @@ struct Notifications {
 fn notify_peers(source: usize, targets: Notifications) {
     for (target, entry) in targets.entries.into_iter().enumerate() {
         if targets.mask & (1 << target) != 0 {
+            if !NOTIFY_MAILBOX_ENABLED.load(Ordering::Acquire) {
+                smp::notify(target).unwrap_or_else(|error| fatal(error));
+                if let Some(entry) = entry {
+                    park_test::after_notify(source, target, entry.pid, entry.generation);
+                }
+                continue;
+            }
+            match NOTIFY_MAILBOX[target].post(source, entry) {
+                MailboxPost::Coalesced => {
+                    #[cfg(smp_performance_lab)]
+                    performance::event(
+                        "mailbox",
+                        entry.map_or(0, |item| item.pid),
+                        entry.map_or(0, |item| item.generation),
+                        target as u64,
+                    );
+                    continue;
+                }
+                MailboxPost::Full => {
+                    #[cfg(smp_performance_lab)]
+                    performance::event(
+                        "mailbox-full",
+                        entry.map_or(0, |item| item.pid),
+                        entry.map_or(0, |item| item.generation),
+                        target as u64,
+                    );
+                }
+                MailboxPost::Wake => {}
+            }
             #[cfg(smp_performance_lab)]
             if let Some(entry) = entry {
                 performance::event("notify", entry.pid, entry.generation, target as u64);

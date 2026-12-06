@@ -22,7 +22,7 @@ mod swap;
 mod sync;
 #[cfg(smp_scheduler_lab)]
 pub(crate) use concurrent::{
-    concurrent_ap, park_test_on_ipi, run_concurrent, stopped_cpus, ReadyPolicy,
+    concurrent_ap, notify_ipi, park_test_on_ipi, run_concurrent, stopped_cpus, ReadyPolicy,
 };
 
 pub(crate) const CAPACITY: usize = 8;

@@ -1,6 +1,8 @@
 use core::arch::{asm, x86_64::__cpuid};
 use core::fmt::Write;
 use core::ptr::{read_volatile, write_volatile};
+#[cfg(smp_lab)]
+use core::sync::atomic::AtomicBool;
 #[cfg(smp_scheduler_lab)]
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::{AtomicU64, Ordering};
@@ -55,6 +57,85 @@ struct Table([u64; 512]);
 static mut BOOTSTRAP_TABLES: [Table; TABLE_COUNT] = [Table([0; 512]); TABLE_COUNT];
 
 struct Frame(u64);
+
+#[cfg(smp_lab)]
+const FRAME_BATCH_CAPACITY: usize = 16;
+#[cfg(smp_lab)]
+const FRAME_CACHE_CAPACITY: usize = 8;
+#[cfg(smp_lab)]
+const FRAME_CACHE_REFILL: usize = 4;
+#[cfg(smp_lab)]
+const FRAME_CACHE_COUNT: usize = 4;
+#[cfg(smp_lab)]
+static FRAME_CACHE_HITS: AtomicU64 = AtomicU64::new(0);
+#[cfg(smp_lab)]
+static FRAME_CACHE_REFILLS: AtomicU64 = AtomicU64::new(0);
+#[cfg(smp_lab)]
+static FRAME_CACHE_DRAINS: AtomicU64 = AtomicU64::new(0);
+#[cfg(smp_lab)]
+static FRAME_CACHE_ENABLED: AtomicBool = AtomicBool::new(true);
+
+#[cfg(smp_lab)]
+struct FrameCache {
+    frames: [Option<Frame>; FRAME_CACHE_CAPACITY],
+    len: usize,
+}
+
+#[cfg(smp_lab)]
+impl FrameCache {
+    const fn empty() -> Self {
+        Self {
+            frames: [const { None }; FRAME_CACHE_CAPACITY],
+            len: 0,
+        }
+    }
+
+    fn take(&mut self) -> Option<Frame> {
+        let index = self.len.checked_sub(1)?;
+        self.len = index;
+        self.frames[index].take()
+    }
+
+    fn put(&mut self, frame: Frame) -> Option<Frame> {
+        if self.len == FRAME_CACHE_CAPACITY {
+            return Some(frame);
+        }
+        self.frames[self.len] = Some(frame);
+        self.len += 1;
+        None
+    }
+}
+
+/// A bounded group of physical frames reserved by one allocator operation.
+///
+/// The batch owns every frame stored in it. Callers must either pass it to
+/// `smp_release_batch` or consume all entries through a mapping operation.
+#[cfg(smp_lab)]
+pub(crate) struct FrameBatch {
+    frames: [Option<Frame>; FRAME_BATCH_CAPACITY],
+    len: usize,
+}
+
+#[cfg(smp_lab)]
+impl FrameBatch {
+    fn empty() -> Self {
+        Self {
+            frames: [const { None }; FRAME_BATCH_CAPACITY],
+            len: 0,
+        }
+    }
+
+    pub(crate) fn len(&self) -> usize {
+        self.len
+    }
+
+    pub(crate) fn addresses(&self) -> impl Iterator<Item = u64> + '_ {
+        self.frames[..self.len]
+            .iter()
+            .flatten()
+            .map(|frame| frame.0)
+    }
+}
 
 const SWAP_SLOTS: usize = 4;
 
@@ -127,6 +208,8 @@ impl Frames {
 
 pub struct Memory {
     frames: Frames,
+    #[cfg(smp_lab)]
+    frame_caches: [FrameCache; FRAME_CACHE_COUNT],
     shared_frames: SharedFrames,
     backings: Backings,
     root: u64,
@@ -231,6 +314,8 @@ pub fn init() -> Result<Memory, &'static str> {
     let regions = Regions::parse(handoff, physical_limit)?;
     let mut memory = Memory {
         frames: Frames::new(regions),
+        #[cfg(smp_lab)]
+        frame_caches: [const { FrameCache::empty() }; FRAME_CACHE_COUNT],
         shared_frames: SharedFrames::default(),
         backings: Backings::default(),
         root: 0,
@@ -312,12 +397,118 @@ impl Memory {
 
     #[cfg(smp_lab)]
     pub(crate) fn smp_allocate_page(&mut self) -> Result<u64, &'static str> {
-        Ok(self.frames.allocate()?.0)
+        if !FRAME_CACHE_ENABLED.load(Ordering::Acquire) {
+            return Ok(self.frames.allocate()?.0);
+        }
+        let cache = &mut self.frame_caches[local_cache_index()];
+        if let Some(frame) = cache.take() {
+            FRAME_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
+            return Ok(frame.0);
+        }
+        FRAME_CACHE_REFILLS.fetch_add(1, Ordering::Relaxed);
+        // Keep a short local reserve so a burst of faults does not repeatedly
+        // traverse the global free-list metadata.
+        let mut refill = [const { None }; FRAME_CACHE_REFILL];
+        let mut count = 0;
+        while count < FRAME_CACHE_REFILL {
+            match self.frames.allocate() {
+                Ok(frame) => {
+                    refill[count] = Some(frame);
+                    count += 1;
+                }
+                Err(error) => {
+                    for frame in refill.into_iter().flatten() {
+                        self.frames.release(frame);
+                    }
+                    return Err(error);
+                }
+            }
+        }
+        let first = refill[0].take().expect("frame cache refill");
+        for frame in refill.into_iter().flatten() {
+            if let Some(spill) = cache.put(frame) {
+                self.frames.release(spill);
+                FRAME_CACHE_DRAINS.fetch_add(1, Ordering::Relaxed);
+            }
+        }
+        Ok(first.0)
     }
 
     #[cfg(smp_lab)]
     pub(crate) fn smp_release_frame(&mut self, physical: u64) {
-        self.frames.release(Frame(physical));
+        if !FRAME_CACHE_ENABLED.load(Ordering::Acquire) {
+            self.frames.release(Frame(physical));
+            return;
+        }
+        let cache = &mut self.frame_caches[local_cache_index()];
+        if let Some(frame) = cache.put(Frame(physical)) {
+            // Keep half the cache hot and return the excess to the global
+            // allocator so other CPUs can acquire it.
+            self.frames.release(frame);
+            FRAME_CACHE_DRAINS.fetch_add(1, Ordering::Relaxed);
+        }
+    }
+
+    #[cfg(smp_performance_lab)]
+    pub(crate) fn smp_set_frame_cache_enabled(&self, enabled: bool) {
+        FRAME_CACHE_ENABLED.store(enabled, Ordering::Release);
+    }
+
+    /// Reserve several frames while holding the allocator metadata once.
+    ///
+    /// The operation is all-or-nothing. If the allocator cannot provide the
+    /// requested count, every frame already taken for this batch is returned
+    /// before the error is reported.
+    #[cfg(smp_lab)]
+    pub(crate) fn smp_allocate_batch(&mut self, count: usize) -> Result<FrameBatch, &'static str> {
+        if count > FRAME_BATCH_CAPACITY {
+            return Err("physical frame batch is too large");
+        }
+        let mut batch = FrameBatch::empty();
+        while batch.len < count {
+            match self.frames.allocate() {
+                Ok(frame) => {
+                    batch.frames[batch.len] = Some(frame);
+                    batch.len += 1;
+                }
+                Err(error) => {
+                    self.smp_release_batch(batch);
+                    return Err(error);
+                }
+            }
+        }
+        Ok(batch)
+    }
+
+    #[cfg(smp_lab)]
+    pub(crate) fn smp_release_batch(&mut self, batch: FrameBatch) {
+        for frame in batch.frames.into_iter().flatten() {
+            self.smp_release_frame(frame.0);
+        }
+    }
+
+    #[cfg(smp_lab)]
+    pub(crate) fn smp_release_batch_global(&mut self, batch: FrameBatch) {
+        for frame in batch.frames.into_iter().flatten() {
+            self.frames.release(frame);
+        }
+    }
+
+    #[cfg(smp_lab)]
+    pub(crate) fn smp_frame_cache_report(&self) {
+        writeln!(
+            Serial,
+            "smp: memory: frame-cache hits={} refills={} drains={} cached={} global={}",
+            FRAME_CACHE_HITS.load(Ordering::Relaxed),
+            FRAME_CACHE_REFILLS.load(Ordering::Relaxed),
+            FRAME_CACHE_DRAINS.load(Ordering::Relaxed),
+            self.frame_caches
+                .iter()
+                .map(|cache| cache.len)
+                .sum::<usize>(),
+            self.frames.available,
+        )
+        .ok();
     }
 
     /// Clear one user leaf without freeing its data frame or any page tables.
@@ -368,7 +559,7 @@ impl Memory {
     /// root. No kernel alias may still access the frame after this call.
     #[cfg(smp_scheduler_lab)]
     pub(crate) unsafe fn smp_release_detached_page(&mut self, page: DetachedUserPage) {
-        self.frames.release(page.frame);
+        self.smp_release_frame(page.frame.0);
     }
 
     /// Reserve a new data frame for one existing private page and fill its
@@ -484,7 +675,19 @@ impl Memory {
     }
 
     pub fn available_pages(&self) -> usize {
-        self.frames.available
+        #[cfg(smp_lab)]
+        {
+            self.frames.available
+                + self
+                    .frame_caches
+                    .iter()
+                    .map(|cache| cache.len)
+                    .sum::<usize>()
+        }
+        #[cfg(not(smp_lab))]
+        {
+            self.frames.available
+        }
     }
 
     pub fn root(&self) -> u64 {
@@ -1741,6 +1944,18 @@ fn direct_pointer(physical: u64) -> *mut u8 {
     (DIRECT_BASE + physical) as *mut u8
 }
 
+#[cfg(smp_lab)]
+fn local_cache_index() -> usize {
+    #[cfg(smp_scheduler_lab)]
+    {
+        (crate::smp::lapic_id() as usize) % FRAME_CACHE_COUNT
+    }
+    #[cfg(not(smp_scheduler_lab))]
+    {
+        0
+    }
+}
+
 fn cpu_memory_features() -> Result<(u64, bool), &'static str> {
     let extended = __cpuid(0x8000_0000).eax;
     if extended < 0x8000_0008 {
@@ -1758,6 +1973,14 @@ pub(crate) fn read_cr3() -> u64 {
     let root;
     unsafe { asm!("mov {}, cr3", out(reg) root, options(nostack, preserves_flags)) };
     root
+}
+
+/// Reload the current address-space root, flushing all non-global TLB entries.
+/// QianOS does not enable PCID or global user mappings.
+#[cfg(smp_scheduler_lab)]
+pub(crate) fn reload_cr3() {
+    let root = read_cr3();
+    unsafe { write_cr3(root) };
 }
 
 unsafe fn write_cr3(root: u64) {

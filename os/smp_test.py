@@ -103,7 +103,13 @@ def verify_trace(lines, cpus):
             take(r"tlb revoke mode=" + mode + " frame=" + frame)
             seq = take(r"ipi send apic=1 seq=(\d+) kind=" + ("2" if mode == "normal" else "6"))[1]
             if mode == "delayed":
-                candidate = take(r"tlb held seq=" + seq + " frame=" + frame + r" allocated=(0x[0-9a-f]+)")[1]
+                held = take(
+                    r"tlb held seq=" + seq + r" frame=" + frame
+                    + r" allocated=(0x[0-9a-f]+) batch=(\d+)"
+                )
+                candidate, batch = held.groups()
+                if batch != "4":
+                    raise RuntimeError(f"Expected four-frame TLB probe batch, got {batch}")
                 if candidate == frame:
                     raise RuntimeError("The pending frame was allocatable before remote acknowledgement")
                 take(r"tlb gate seq=" + seq + " key=0x1e")
@@ -113,6 +119,11 @@ def verify_trace(lines, cpus):
             before, after = take(r"tlb pages mode=" + mode + r" before=([1-9]\d*) after=([1-9]\d*)").groups()
             if before != after:
                 raise RuntimeError("The frame allocator did not recover its initial page count")
+        cache = take(
+            r"memory: frame-cache hits=(\d+) refills=(\d+) drains=(\d+) cached=(\d+) global=(\d+)"
+        )
+        if int(cache[1]) == 0 or int(cache[2]) == 0 or int(cache[5]) == 0:
+            raise RuntimeError("The SMP frame cache did not report cache use and refill")
         take(r"stack sentinels bsp=0x5149414e5354414b ap=0x5149414e5354414b")
     take(r"complete cpus=" + str(cpus))
     if next(events, None) is not None:

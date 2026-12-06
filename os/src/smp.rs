@@ -273,8 +273,13 @@ pub fn run(memory: &mut Memory) -> Result<(), &'static str> {
     .ok();
 
     litmus_lab()?;
+    // Exercise the per-CPU cache refill path before the TLB fixtures populate
+    // the cache with frames returned from a shootdown.
+    let cache_probe = memory.smp_allocate_page()?;
+    memory.smp_release_frame(cache_probe);
     tlb_lab(memory, false)?;
     tlb_lab(memory, true)?;
+    memory.smp_frame_cache_report();
     let sequence = command_ap(CHECK_STACK);
     wait_value(&ACK, sequence, "AP stack check timed out")?;
     if unsafe { read_volatile(&bsp_guard) } != STACK_SENTINEL
@@ -527,16 +532,20 @@ fn tlb_lab(memory: &mut Memory, delay: bool) -> Result<(), &'static str> {
     let sequence = interrupt_ap(if delay { DELAY_INVALIDATE } else { INVALIDATE })?;
     if delay {
         wait_value(&ARRIVED, sequence, "AP invalidate IPI did not arrive")?;
-        let candidate = memory.smp_allocate_page()?;
-        if candidate == frame || ACK.load(Ordering::Acquire) == sequence {
+        let candidates = memory.smp_allocate_batch(4)?;
+        if candidates.addresses().any(|candidate| candidate == frame)
+            || ACK.load(Ordering::Acquire) == sequence
+        {
             return Err("frame available before remote acknowledgement");
         }
         writeln!(
             Serial,
-            "smp: tlb held seq={sequence} frame={frame:#x} allocated={candidate:#x}"
+            "smp: tlb held seq={sequence} frame={frame:#x} allocated={:#x} batch={}",
+            candidates.addresses().next().expect("nonempty frame batch"),
+            candidates.len()
         )
         .ok();
-        memory.smp_release_frame(candidate);
+        memory.smp_release_batch_global(candidates);
         while interrupts::key() != Some(0x1e) {
             core::hint::spin_loop();
         }

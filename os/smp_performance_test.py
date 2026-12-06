@@ -40,7 +40,7 @@ EVENT = re.compile(
 )
 EVENT_FIELDS = ("cpu", "seq", "tsc", "tick", "kind", "pid", "id", "value")
 EVENT_KINDS = {"enter", "stop", "ready", "resume", "syscall", "batch", "root-wait", "lock", "hold", "ipi", "swap",
-               "migrate", "enqueue", "reserve", "schedule", "queue-lock", "parked", "notify"}
+               "migrate", "enqueue", "reserve", "schedule", "queue-lock", "parked", "notify", "mailbox", "mailbox-full"}
 FAILURE = re.compile(
     r"^(?:exception:|kernel panic:|memory: error|smp-(?:sched|concurrent|perf|scale|locality): error)", re.MULTILINE
 )

@@ -279,6 +279,9 @@ pub(crate) fn run_scheduler_lab(
     #[cfg(smp_performance_lab)]
     if balanced || matches!(mode, b"process" | b"concurrent-process") {
         super::performance::configure(archive, scheduler.cpus, balanced)?;
+        // Keep the benchmark's historical allocator semantics while the
+        // per-CPU cache is measured by the dedicated SMP lab.
+        memory.smp_set_frame_cache_enabled(false);
     }
     let before = memory.available_pages();
     let concurrent = mode.starts_with(b"concurrent");

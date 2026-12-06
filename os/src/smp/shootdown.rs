@@ -5,7 +5,7 @@ use core::mem::MaybeUninit;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::initramfs::Archive;
-use crate::memory::{read_cr3, Memory, UserPageReplacement, PAGE_SIZE};
+use crate::memory::{read_cr3, reload_cr3, Memory, UserPageReplacement, PAGE_SIZE};
 use crate::user::{Outcome, RemoteSlice, Slice, Task};
 use crate::{interrupts, Serial};
 
@@ -19,6 +19,9 @@ const SECOND_PAGE: u64 = FIRST_PAGE + PAGE_SIZE;
 const PAGES: u32 = 2;
 const WARM: u64 = 1;
 const REPLACED: u64 = 2;
+// A full CR3 reload costs one serializing operation. Once a range is large
+// enough, it is cheaper and less error-prone than issuing one INVLPG per page.
+const FULL_FLUSH_THRESHOLD: u32 = 16;
 
 struct RequestSlot {
     root: AtomicU64,
@@ -296,6 +299,10 @@ pub(crate) fn on_range_ipi() {
 }
 
 fn invalidate_range(first: u64, pages: u32) {
+    if pages >= FULL_FLUSH_THRESHOLD {
+        reload_cr3();
+        return;
+    }
     for index in 0..u64::from(pages) {
         let address = first + index * PAGE_SIZE;
         unsafe { asm!("invlpg [{}]", in(reg) address, options(nostack, preserves_flags)) };
