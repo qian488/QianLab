@@ -786,7 +786,13 @@ fn finish_disk_service(
             Some(CopiedDiskPage::File(page)) => runtime.processes.staged_file = Some(page),
             None => {}
         }
-        runtime.publish_device_read(swap, (ticket, result));
+        if matches!(runtime.swap_replay_test, SwapReplayTest::Disabled) {
+            runtime
+                .processes
+                .publish_disk_read(&mut runtime.memory, ticket, result);
+        } else {
+            runtime.publish_device_read(swap, (ticket, result));
+        }
     }
     if runtime.processes.pressure_swap {
         if let Some(ticket) = service_ticket {

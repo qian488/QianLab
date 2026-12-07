@@ -481,7 +481,12 @@ impl Process {
 
     // Share one implementation between submission and completion.
     #[inline(never)]
-    fn swap_in_waiter_permissions(&self, memory: &Memory, wait: &swap::Wait) -> Option<bool> {
+    fn swap_in_waiter_permissions(
+        &self,
+        memory: &Memory,
+        wait: &swap::Wait,
+        submitting: bool,
+    ) -> Option<bool> {
         #[cfg(smp_performance_lab)]
         let start = performance::trace_timestamp();
         let permissions = (|| {
@@ -492,6 +497,12 @@ impl Process {
             // The root version covers region changes under RUNTIME. Roots
             // without a registered incarnation must look up permissions again.
             let cached = (wait.root_incarnation != 0).then_some(wait.writable);
+            if submitting && cached.is_some() {
+                // Pinning a live swap slot is sufficient to read its sectors.
+                // Check the target PTE when the root is quiescent at publication.
+                return (task.root() == wait.key.root && memory.swap_key_is_live(wait.key))
+                    .then_some(wait.writable);
+            }
             task.swap_in_permissions(memory, wait.key, cached)
         })();
         #[cfg(smp_performance_lab)]
@@ -1478,7 +1489,9 @@ impl Processes {
                     },
                 ),
                 State::WaitingSwapIn(wait) => {
-                    let first_waiter = if process.swap_in_waiter_permissions(memory, wait).is_some()
+                    let first_waiter = if process
+                        .swap_in_waiter_permissions(memory, wait, true)
+                        .is_some()
                     {
                         index
                     } else if let Some((index, _)) = self.swap_in_waiter(memory, *wait) {
@@ -1612,7 +1625,7 @@ impl Processes {
                         .flatten()
                         .any(|process| process.state.waits_for_swap(&wait))
                 })
-                .and_then(|process| process.swap_in_waiter_permissions(memory, &wait))
+                .and_then(|process| process.swap_in_waiter_permissions(memory, &wait, false))
                 .map(|writable| (first_waiter, writable));
             #[cfg(smp_scheduler_lab)]
             let staged = self.staged_swap.take();

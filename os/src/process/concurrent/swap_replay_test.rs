@@ -28,6 +28,7 @@ impl SwapReplayTest {
 }
 
 impl Runtime {
+    #[cold]
     pub(super) fn publish_device_read(&mut self, swap: Option<Wait>, completion: DiskCompletion) {
         let (ticket, result) = completion;
         if let SwapReplayTest::Captured(old_wait, old_completion) = self.swap_replay_test {

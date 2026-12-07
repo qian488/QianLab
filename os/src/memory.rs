@@ -1604,7 +1604,7 @@ impl Memory {
     }
 
     /// Try the sole Fixed-policy candidate after validating the live swap
-    /// key and quiescing the swap-in task's address space in this lock hold.
+    /// key and absent target PTE in this lock hold with the root quiescent.
     /// The returned frame has no user or cache owner.
     #[cfg(smp_scheduler_lab)]
     pub(crate) fn take_fixed_swap_reclaim(&mut self, task: &Task, key: SwapKey) -> Option<Frame> {
@@ -1615,11 +1615,7 @@ impl Memory {
         {
             return None;
         }
-        // Reject conflicts before removing the donor mapping. Ordinary
-        // installs check the target leaf when they publish the new PTE.
-        if self.user_page_present(root, key.address) {
-            return None;
-        }
+        debug_assert!(!self.user_page_present(root, key.address));
         let address = page.mapped_address;
         let detached = self.detach_user_page(root, address, Some(page.frame))?;
         self.release_unmapped_user_page(root, address, detached);

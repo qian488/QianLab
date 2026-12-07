@@ -245,6 +245,8 @@ R7 混合负载对照从 `66de4ed` 构建历史 `static` 和 `steal`，并与当
 
 提交 `2c04dd5` 的内核在同一四页九轮对照中，合计持锁下降 34.6%，关闭跟踪后下降 40.1%。首个完成从分派到 PTE 发布的中位数约为 600 万 TSC，后续约为 7.5 万 TSC。结果见 `os/target/smp-r12-baseline/release/validated-kernel/`。
 
+已登记的换入请求提交 ATA 读取时核对根、版本和换页槽。设备完成后，在根停止且持有 `RUNTIME` 时检查目标 PTE，随后的供体回收复用这次检查。四页九轮对照中，首个 ATA 请求选择的中位数从 189 万降至 153 万 TSC，合计持锁降幅达到 38.3%，关闭跟踪后为 44.4%。按同批 R11 基线计算，每次四页运行还需分别减少约 297 万和 142 万 TSC。Debug 和 Release 的 R12 短矩阵、换入调度和页面回收策略均通过。结果见 `os/target/smp-r12-baseline/release/single-waiter-validation/`。
+
 ## ATA 直接读入目标物理帧的实验
 
 R12 的首个换入先把八个扇区读入内核 `ReadBuffer`，完成后再复制到回收得到的目标帧。独立工作树中的 `split-command-frame` 原型在 BSP 选择换入并确认唯一干净供体后，将该帧交给命令。PIO 和 deferred 模式把每个 ATA 扇区直接写入该帧，成功完成后把帧所有权交给现有换入发布路径。

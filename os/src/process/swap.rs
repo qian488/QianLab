@@ -152,7 +152,7 @@ impl Processes {
                 return None;
             }
             process
-                .swap_in_waiter_permissions(memory, &wait)
+                .swap_in_waiter_permissions(memory, &wait, false)
                 .map(|writable| (index, writable))
         })
     }
@@ -316,8 +316,9 @@ impl Processes {
                 #[cfg(smp_scheduler_lab)]
                 let direct_reclaim = self.concurrent.is_some()
                     && !self.pressure_swap
-                    && matches!(self.reclaim_policy, ReclaimPolicy::Fixed)
-                    && !self.has_address_space_owner(task.root());
+                    && matches!(self.reclaim_policy, ReclaimPolicy::Fixed);
+                #[cfg(smp_scheduler_lab)]
+                debug_assert!(!direct_reclaim || !self.has_address_space_owner(task.root()));
                 memory.install_swap_page(
                     task,
                     key,
