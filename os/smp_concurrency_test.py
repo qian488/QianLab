@@ -91,13 +91,23 @@ BATCH_STOP = re.compile(
 
 
 def verify_cleanup_inventory(lines, name="SMP cleanup"):
-    matches = [(index, CLEANUP_INVENTORY.fullmatch(line)) for index, line in enumerate(lines)]
-    matches = [(index, match) for index, match in matches if match]
-    if len(matches) != 1:
+    cleanup = None
+    complete_index = None
+    for index, line in enumerate(lines):
+        if line.startswith("smp-cleanup: inventory "):
+            match = CLEANUP_INVENTORY.fullmatch(line.rstrip("\r\n"))
+            if cleanup is not None or match is None:
+                raise RuntimeError(f"{name}: expected one cleanup inventory line")
+            cleanup = (index, match)
+        elif line.startswith(("smp-concurrent: complete ", "smp-sched: complete ")):
+            if COMPLETE.fullmatch(line.rstrip("\r\n")):
+                if complete_index is not None:
+                    raise RuntimeError(f"{name}: expected one scheduler completion line")
+                complete_index = index
+    if cleanup is None:
         raise RuntimeError(f"{name}: expected one cleanup inventory line")
-    cleanup_index, match = matches[0]
-    complete_indices = [index for index, line in enumerate(lines) if COMPLETE.fullmatch(line)]
-    if len(complete_indices) != 1 or cleanup_index >= complete_indices[0]:
+    cleanup_index, match = cleanup
+    if complete_index is None or cleanup_index >= complete_index:
         raise RuntimeError(f"{name}: cleanup inventory did not precede completion")
     fields = (
         "task_slots_before", "task_slots_after", "wait_records_before", "wait_records_after",

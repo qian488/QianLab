@@ -32,7 +32,8 @@ def verify(image, folder, qemu_monitor, wait_for, linker, *, run_case):
     lines = run_case(boot, folder, name, 2, qemu_monitor, wait_for, memory_mib=4,
                      data_drive=drive, persistent_data=True)
     trace = swap_test.Trace(name, "\n".join(lines))
-    return {"boot_sha256": sha256(boot.read_bytes()).hexdigest(), **verify_trace(trace)}
+    return {"boot_sha256": sha256(boot.read_bytes()).hexdigest(), "serial": str(folder / f"{name}.log"),
+            **verify_trace(trace)}
 
 
 def verify_trace(trace):

@@ -8,6 +8,18 @@ from pathlib import Path
 COMMAND_CASES = ("fault-handoff", "swap-cleanup", "disk-file", "held-disk", "swap-replay")
 
 
+def read_cleanup_inventory(serial):
+    from smp_concurrency_test import verify_cleanup_inventory
+
+    with Path(serial).open(encoding="utf-8") as lines:
+        return verify_cleanup_inventory(lines, f"R12 {serial}")
+
+
+def read_cleanup_inventories(folder, runs):
+    logs = sorted(Path(run["serial"]) for run in runs)
+    return {str(log.relative_to(folder)): read_cleanup_inventory(log) for log in logs}
+
+
 def verify(image, release, target_dir, qemu_monitor, wait_for, *, linker, smoke=False):
     import smp_archive_file_test
     import smp_cow_stress_test
@@ -15,7 +27,7 @@ def verify(image, release, target_dir, qemu_monitor, wait_for, *, linker, smoke=
     import smp_fault_exec_test
     import smp_fault_handoff_test
     import smp_shmem_fault_test
-    from smp_concurrency_test import run_case, verify_cleanup_inventory
+    from smp_concurrency_test import run_case
 
     folder = target_dir / "smp-r12" / ("release" if release else "debug")
     if smoke:
@@ -50,16 +62,13 @@ def verify(image, release, target_dir, qemu_monitor, wait_for, *, linker, smoke=
         case_folder = folder / name
         case_folder.mkdir(exist_ok=True)
         results[name] = case.verify(image, case_folder, qemu_monitor, wait_for, linker, smoke=smoke)
-    inventories = {}
-    for log in sorted(folder.rglob("*.log")):
-        if log.name.endswith(".stderr.log"):
-            continue
-        inventories[str(log.relative_to(folder))] = verify_cleanup_inventory(
-            log.read_text(encoding="utf-8").splitlines(),
-            f"R12 {log.name}",
-        )
-    if inventories:
-        results["cleanup_inventory"] = inventories
+    runs = [result for name, result in results.items() if name != "disk-file"]
+    runs.extend(results["disk-file"].values())
+    inventories = read_cleanup_inventories(folder, runs)
+    archive_log = Path(results["archive-file"]["serial"])
+    if inventories[str(archive_log.relative_to(folder))]["resident_cache_before"] != 2:
+        raise RuntimeError("R12 archive-file: expected two resident cache pages at cleanup")
+    results["cleanup_inventory"] = inventories
     if smoke:
         results["split-command"] = verify_split_command(image, folder / "split-command", qemu_monitor,
                                                         wait_for, linker=linker)
@@ -74,7 +83,7 @@ def verify_split_command(image, folder, qemu_monitor, wait_for, *, linker, cases
     import smp_fault_handoff_test
     import smp_held_disk_test
     import smp_swap_replay_test
-    from smp_concurrency_test import run_case, verify_cleanup_inventory
+    from smp_concurrency_test import run_case
 
     fixtures = {
         "fault-handoff": partial(smp_fault_handoff_test.verify, smoke=not full),
@@ -88,25 +97,18 @@ def verify_split_command(image, folder, qemu_monitor, wait_for, *, linker, cases
         print(f"QEMU R12 split-command: {case}", flush=True)
         case_folder = folder / case
         case_folder.mkdir(parents=True, exist_ok=True)
-        results[case] = fixtures[case](image, case_folder, qemu_monitor, wait_for, linker,
-                                       disk_service="split-command")
-        serial = results[case].get("serial")
-        if serial:
-            results[case]["cleanup_inventory"] = verify_cleanup_inventory(
-                Path(serial).read_text(encoding="utf-8").splitlines(),
-                f"R12 split-command {case}",
-            )
+        result = fixtures[case](image, case_folder, qemu_monitor, wait_for, linker, disk_service="split-command")
+        if case == "disk-file":
+            result["cleanup_inventory"] = read_cleanup_inventories(case_folder, result.values())
         else:
-            inventories = {}
-            for log in sorted(case_folder.rglob("*.log")):
-                if log.name.endswith(".stderr.log"):
-                    continue
-                inventories[str(log.relative_to(case_folder))] = verify_cleanup_inventory(
-                    log.read_text(encoding="utf-8").splitlines(),
-                    f"R12 split-command {case} {log.name}",
-                )
-            if inventories:
-                results[case]["cleanup_inventory"] = inventories
+            result["cleanup_inventory"] = read_cleanup_inventory(result["serial"])
+        if case == "swap-cleanup":
+            inventory = result["cleanup_inventory"]
+            if any(inventory[field] != 1 for field in (
+                "wait_records_before", "swap_slots_before", "swap_pins_before",
+            )):
+                raise RuntimeError("R12 swap-cleanup: expected one waiting request with a pinned swap slot")
+        results[case] = result
     (folder / "summary.json").write_text(json.dumps(results, indent=2) + "\n", encoding="utf-8")
     return results
 

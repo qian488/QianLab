@@ -28,7 +28,7 @@ def verify(image, folder, qemu_monitor, wait_for, linker, *, run_case, disk_serv
     disk.write_bytes(bytes(SECTOR) + b"\xa5" * SECTOR + b"\x79" * SECTOR + bytes(61 * SECTOR))
     lines = run_case(boot, folder, name, 2, qemu_monitor, wait_for, data_drive=disk)
     result = verify_trace(Trace(name, "\n".join(lines)))
-    return {"boot_sha256": sha256(boot.read_bytes()).hexdigest(), **result}
+    return {"boot_sha256": sha256(boot.read_bytes()).hexdigest(), "serial": str(folder / f"{name}.log"), **result}
 
 
 def verify_trace(trace):

@@ -47,7 +47,8 @@ def verify(image, folder, qemu_monitor, wait_for, linker, *, run_case, disk_serv
             result = verify_timeout(trace)
         else:
             result = verify_trace(trace, case)
-        results[name] = {"boot_sha256": sha256(boot.read_bytes()).hexdigest(), "disk_service": service, **result}
+        results[name] = {"boot_sha256": sha256(boot.read_bytes()).hexdigest(), "serial": str(folder / f"{name}.log"),
+                         "disk_service": service, **result}
     return results
 
 

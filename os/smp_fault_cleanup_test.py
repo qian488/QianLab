@@ -33,7 +33,7 @@ def verify(image, folder, qemu_monitor, wait_for, linker, *, run_case, disk_serv
                      data_drive=drive, persistent_data=True)
     trace = swap_test.Trace(name, "\n".join(lines))
     result = verify_cleanup(trace, disk.read_bytes(), disk_service or "split")
-    return {"boot_sha256": sha256(boot.read_bytes()).hexdigest(), **result}
+    return {"boot_sha256": sha256(boot.read_bytes()).hexdigest(), "serial": str(folder / f"{name}.log"), **result}
 
 
 def verify_cleanup(trace, disk, disk_service="split"):
