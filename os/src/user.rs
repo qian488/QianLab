@@ -475,6 +475,8 @@ struct AddressSpace {
 impl Image {
     fn release(self, memory: &mut Memory, pid: u64) {
         if let Some(space) = Arc::into_inner(self.space) {
+            #[cfg(smp_scheduler_lab)]
+            crate::smp::address_space::unregister(space.root.physical_address());
             memory.release_user_root(space.root);
             space.regions.into_inner().release(memory, pid);
         }
@@ -715,30 +717,43 @@ impl Task {
             .swap_in(memory, disk, self.user_root(), address, error)
     }
 
-    pub(crate) fn swap_key(&self, memory: &Memory, address: u64, error: u64) -> Option<SwapKey> {
-        self.image
-            .space
-            .regions
-            .lock()
-            .swap_key(memory, self.user_root(), address, error)
-    }
-
-    pub(crate) fn swap_in_permissions(&self, memory: &Memory, key: SwapKey) -> Option<bool> {
+    pub(crate) fn swap_in_permissions(
+        &self,
+        memory: &Memory,
+        key: SwapKey,
+        cached: Option<bool>,
+    ) -> Option<bool> {
         if self.root() != key.root
             || !memory.swap_key_is_live(key)
             || memory.user_page_present(self.user_root(), key.address)
         {
             return None;
         }
-        self.image
-            .space
-            .regions
-            .lock()
-            .swap_in_permissions(key.address)
+        cached.or_else(|| {
+            self.image
+                .space
+                .regions
+                .lock()
+                .swap_in_permissions(key.address)
+        })
     }
 
     pub(crate) fn file_page(&self, address: u64) -> Option<(crate::memory::BackingId, usize)> {
         self.image.space.regions.lock().file_page(address)
+    }
+
+    pub(crate) fn for_each_file_page_address(
+        &self,
+        backing: crate::memory::BackingId,
+        offset: usize,
+        visit: impl FnMut(u64),
+    ) {
+        self.image
+            .space
+            .regions
+            .lock()
+            .file_page_addresses(backing, offset)
+            .for_each(visit);
     }
 
     pub(crate) fn anonymous_swap_candidate(&self, memory: &Memory, exclude: u64) -> Option<u64> {
@@ -756,12 +771,13 @@ impl Task {
         })
     }
 
-    pub(crate) fn disk_page(
-        &self,
-        address: u64,
-        error: u64,
-    ) -> Option<(crate::memory::BackingId, u64, bool)> {
+    pub(crate) fn disk_page(&self, address: u64, error: u64) -> Option<vmem::DiskPage> {
         self.image.space.regions.lock().disk_page(address, error)
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn fault_region(&self, address: u64, error: u64) -> Option<vmem::FaultRegion> {
+        self.image.space.regions.lock().fault_region(address, error)
     }
 
     pub(crate) fn resolve_page_fault(
@@ -770,15 +786,19 @@ impl Task {
         pid: u64,
         address: u64,
         error: u64,
-    ) -> Result<bool, &'static str> {
+        async_swap: bool,
+    ) -> Result<vmem::FaultResolution, &'static str> {
         if memory.resolve_cow_fault(self.user_root(), pid, address, error)? {
-            return Ok(true);
+            return Ok(vmem::FaultResolution::Mapped);
         }
-        self.image
-            .space
-            .regions
-            .lock()
-            .commit(memory, self.user_root(), pid, address, error)
+        self.image.space.regions.lock().commit(
+            memory,
+            self.user_root(),
+            pid,
+            address,
+            error,
+            async_swap,
+        )
     }
 
     pub fn slice(

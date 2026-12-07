@@ -1,5 +1,8 @@
+use alloc::alloc::{alloc, Layout};
+use alloc::boxed::Box;
 use core::arch::asm;
 use core::fmt::Write;
+use core::ptr::NonNull;
 
 use crate::memory::{Memory, UserRoot};
 use crate::{inb, interrupts, outb, Serial};
@@ -50,15 +53,28 @@ pub(crate) struct Read {
 pub(crate) struct Disk {
     capacity: Option<u32>,
     active: Option<ActiveRead>,
-    read_data: ReadBuffer,
+    read_data: Option<Box<ReadBuffer>>,
     withheld: Option<u64>,
-    // Oldest to newest. The second slot is most recently used.
-    cache: [Option<CacheEntry>; 2],
+    #[cfg(smp_scheduler_lab)]
+    service: Option<async_io::Service>,
+    cache: Option<Box<SectorCache>>,
 }
+
+// Oldest to newest. The second slot is most recently used.
+type SectorCache = [Option<CacheEntry>; 2];
 
 struct CacheEntry {
     lba: u32,
     data: [u8; SECTOR_SIZE],
+}
+
+fn try_allocate_cache() -> Option<Box<SectorCache>> {
+    let cache = NonNull::new(unsafe { alloc(Layout::new::<SectorCache>()) }.cast::<SectorCache>())?;
+    // A cache miss can still return its sector when the kernel heap is full.
+    unsafe {
+        cache.as_ptr().write([None, None]);
+        Some(Box::from_raw(cache.as_ptr()))
+    }
 }
 
 #[derive(Debug)]
@@ -204,25 +220,34 @@ impl Disk {
             return error;
         }
         let lba = request.lba as u32;
-        let data = if let Some(index) = self
-            .cache
-            .iter()
-            .position(|entry| entry.as_ref().is_some_and(|entry| entry.lba == lba))
-        {
-            self.cache.swap(index, 1);
+        let hit = self.cache.as_ref().and_then(|cache| {
+            cache
+                .iter()
+                .position(|entry| entry.as_ref().is_some_and(|entry| entry.lba == lba))
+        });
+        let mut sector = [0; SECTOR_SIZE];
+        let data = if let Some(index) = hit {
+            let cache = self.cache.as_mut().expect("cache with matching sector");
+            cache.swap(index, 1);
             writeln!(Serial, "ata-cache: hit lba={lba}").ok();
-            &self.cache[1].as_ref().expect("cache hit").data
+            &cache[1].as_ref().expect("cache hit").data
         } else {
-            let mut data = [0; SECTOR_SIZE];
             writeln!(Serial, "ata-cache: miss lba={lba}").ok();
-            if let Err(error) = self.read_block(request.lba, &mut data) {
+            if let Err(error) = self.read_block(request.lba, &mut sector) {
                 return error;
             }
-            if let Some(evicted) = self.cache[0].take() {
-                writeln!(Serial, "ata-cache: evict lba={}", evicted.lba).ok();
+            if self.cache.is_none() {
+                self.cache = try_allocate_cache();
             }
-            self.cache[0] = self.cache[1].replace(CacheEntry { lba, data });
-            &self.cache[1].as_ref().expect("cached sector").data
+            if let Some(cache) = self.cache.as_mut() {
+                if let Some(evicted) = cache[0].take() {
+                    writeln!(Serial, "ata-cache: evict lba={}", evicted.lba).ok();
+                }
+                cache[0] = cache[1].replace(CacheEntry { lba, data: sector });
+                &cache[1].as_ref().expect("cached sector").data
+            } else {
+                &sector
+            }
         };
         match memory.copy_to_task(root, request.address, data, pid) {
             Ok(()) => SECTOR_SIZE as i64,
@@ -267,13 +292,15 @@ impl Disk {
         }
         self.readable_count(lba, 1)?;
         let sector = lba as u32;
-        for entry in &mut self.cache {
-            if entry.as_ref().is_some_and(|entry| entry.lba == sector) {
-                *entry = None;
+        if let Some(cache) = self.cache.as_mut() {
+            for entry in cache.iter_mut() {
+                if entry.as_ref().is_some_and(|entry| entry.lba == sector) {
+                    *entry = None;
+                }
             }
-        }
-        if self.cache[1].is_none() {
-            self.cache.swap(0, 1);
+            if cache[1].is_none() {
+                cache.swap(0, 1);
+            }
         }
         let status = write_sector(sector, data).map_err(|error| {
             error.log(lba);
@@ -359,6 +386,24 @@ fn select_sector(lba: u32, count: u8) -> Result<(), Failure> {
     outb(LBA_MID, mid);
     outb(LBA_HIGH, high);
     Ok(())
+}
+
+fn select_sector_ready(lba: u32, count: u8) -> Result<bool, Failure> {
+    let [low, mid, high, head] = lba.to_le_bytes();
+    outb(DEVICE, MASTER | LBA | head);
+    delay();
+    let status = inb(CONTROL);
+    if matches!(status, 0 | 0xff) {
+        return Err(Failure::NoDevice);
+    }
+    if status & BSY != 0 || status & DRQ != 0 {
+        return Ok(false);
+    }
+    outb(SECTOR_COUNT, count);
+    outb(LBA_LOW, low);
+    outb(LBA_MID, mid);
+    outb(LBA_HIGH, high);
+    Ok(true)
 }
 
 fn read_sector(lba: u32, buffer: &mut [u8; SECTOR_SIZE]) -> Result<u8, Failure> {

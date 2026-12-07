@@ -12,12 +12,16 @@ const MAX_BACKINGS: usize = 64;
 
 pub(crate) type BackingId = NonZeroU64;
 
-#[derive(Clone, Copy)]
+#[derive(Clone, Copy, PartialEq, Eq)]
 pub(super) struct ResidentPage {
     pub(super) id: BackingId,
+    #[cfg(smp_scheduler_lab)]
+    backing_slot: usize,
     pub(super) offset: usize,
     pub(super) frame: u64,
     pub(super) admission: u64,
+    pub(super) mapped_root: u64,
+    pub(super) mapped_address: u64,
 }
 
 pub(super) struct Backing {
@@ -37,13 +41,27 @@ pub(super) struct Backings {
 }
 
 impl Backings {
-    pub(super) fn admit_file_page(&mut self, id: BackingId, offset: usize, frame: u64) {
+    pub(super) fn admit_file_page(
+        &mut self,
+        id: BackingId,
+        offset: usize,
+        frame: u64,
+        mapped_root: u64,
+        mapped_address: u64,
+    ) {
+        let (_slot_index, slot) = self.slot(id);
+        let backing = slot.as_mut().expect("live shared object");
+        backing.frames[offset] = Some(NonZeroU64::new(frame).expect("allocated nonzero frame"));
         self.next_admission += 1;
         self.resident.push_back(ResidentPage {
             id,
+            #[cfg(smp_scheduler_lab)]
+            backing_slot: _slot_index,
             offset,
             frame,
             admission: self.next_admission,
+            mapped_root,
+            mapped_address,
         });
     }
 
@@ -96,7 +114,8 @@ impl Backings {
     }
 
     pub(super) fn get_mut(&mut self, id: BackingId) -> &mut Backing {
-        self.slot(id).as_mut().expect("live shared object")
+        let (_, slot) = self.slot(id);
+        slot.as_mut().expect("live shared object")
     }
 
     pub(super) fn take_frame(&mut self, id: BackingId, offset: usize) -> Option<u64> {
@@ -114,8 +133,27 @@ impl Backings {
             .map(|frame| frame.get())
     }
 
+    #[cfg(smp_scheduler_lab)]
+    pub(super) fn take_only_resident_frame(&mut self, page: ResidentPage) -> Option<u64> {
+        if self.resident.len() != 1 || self.resident.front() != Some(&page) {
+            return None;
+        }
+        let backing = self.slots.get_mut(page.backing_slot)?.as_mut()?;
+        // Slots keep their indices when the vector grows. A reused slot has a new ID.
+        if backing.id != page.id {
+            return None;
+        }
+        let frame = backing.frames.get_mut(page.offset)?;
+        if frame.map(NonZeroU64::get) != Some(page.frame) {
+            return None;
+        }
+        let reclaimed = frame.take();
+        self.resident.pop_front();
+        reclaimed.map(NonZeroU64::get)
+    }
+
     pub(super) fn release(&mut self, id: BackingId) -> (usize, Option<Backing>) {
-        let slot = self.slot(id);
+        let (_, slot) = self.slot(id);
         let backing = slot.as_mut().expect("live shared object");
         backing.regions -= 1;
         if backing.regions == 0 {
@@ -130,10 +168,11 @@ impl Backings {
         }
     }
 
-    fn slot(&mut self, id: BackingId) -> &mut Option<Backing> {
+    fn slot(&mut self, id: BackingId) -> (usize, &mut Option<Backing>) {
         self.slots
             .iter_mut()
-            .find(|slot| slot.as_ref().is_some_and(|backing| backing.id == id))
+            .enumerate()
+            .find(|(_, slot)| slot.as_ref().is_some_and(|backing| backing.id == id))
             .expect("shared object ID identifies a live slot")
     }
 }

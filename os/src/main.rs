@@ -45,14 +45,34 @@ global_asm!(
     "    sub rcx, rdi",
     "    xor eax, eax",
     "    rep stosb",
+    "    mov rsp, {stack_top}",
+    "    mov rax, {stack_sentinel}",
+    "    mov qword ptr [{stack_base}], rax",
     "    call {main}",
+    stack_base = const allocator::BSP_STACK_BASE,
+    stack_top = const allocator::BSP_STACK_TOP,
+    stack_sentinel = const allocator::STACK_SENTINEL,
     main = sym kernel_main,
 );
 
 struct Serial;
 
+#[cfg(smp_scheduler_lab)]
+static SERIAL_OUTPUT: spin::SpinLock<()> = spin::SpinLock::new(());
+
 impl Serial {
     const DATA: u16 = 0x3f8;
+
+    fn enabled() -> bool {
+        #[cfg(smp_performance_lab)]
+        {
+            !smp::performance::running()
+        }
+        #[cfg(not(smp_performance_lab))]
+        {
+            true
+        }
+    }
 
     fn init() {
         outb(Self::DATA + 1, 0);
@@ -67,15 +87,42 @@ impl Serial {
 
 impl Write for Serial {
     fn write_str(&mut self, text: &str) -> fmt::Result {
-        #[cfg(smp_performance_lab)]
-        if smp::performance::running() {
+        self.write_fmt(format_args!("{text}"))
+    }
+
+    fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> fmt::Result {
+        if !Self::enabled() {
             return Ok(());
         }
+        #[cfg(smp_scheduler_lab)]
+        let flags: u64;
+        #[cfg(smp_scheduler_lab)]
+        unsafe {
+            asm!("pushfq", "pop {}", "cli", out(reg) flags);
+        }
+        #[cfg(smp_scheduler_lab)]
+        let output = SERIAL_OUTPUT.lock();
+        let result = SerialPort.write_fmt(args);
+        #[cfg(smp_scheduler_lab)]
+        {
+            drop(output);
+            if flags & (1 << 9) != 0 {
+                interrupts::enable();
+            }
+        }
+        result
+    }
+}
+
+struct SerialPort;
+
+impl Write for SerialPort {
+    fn write_str(&mut self, text: &str) -> fmt::Result {
         for byte in text.bytes() {
-            while inb(Self::DATA + 5) & 0x20 == 0 {
+            while inb(Serial::DATA + 5) & 0x20 == 0 {
                 core::hint::spin_loop();
             }
-            outb(Self::DATA, byte);
+            outb(Serial::DATA, byte);
         }
         Ok(())
     }

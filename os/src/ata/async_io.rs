@@ -47,6 +47,9 @@ pub(super) struct ActiveRead {
     lba: u32,
     sectors: usize,
     done: usize,
+    started: bool,
+    resetting: bool,
+    reset_deadline: u64,
     deadline: u64,
     mode: ReadMode,
     gated: bool,
@@ -58,6 +61,13 @@ pub(super) const READ_BUFFER: usize = MAX_REQUEST * SECTOR_SIZE;
 
 pub(super) struct ReadBuffer([u8; READ_BUFFER]);
 
+#[cfg(smp_scheduler_lab)]
+pub(super) struct Service {
+    ticket: Option<u64>,
+    gate_ready: bool,
+    release_gate: bool,
+}
+
 impl Default for ReadBuffer {
     fn default() -> Self {
         Self([0; READ_BUFFER])
@@ -66,11 +76,61 @@ impl Default for ReadBuffer {
 
 impl Disk {
     pub(crate) fn busy(&self) -> bool {
+        #[cfg(smp_scheduler_lab)]
+        if self.service.is_some() {
+            return true;
+        }
         self.active.is_some()
     }
 
     pub(crate) fn read_result(&self, count: usize) -> &[u8] {
-        &self.read_data.0[..count]
+        &self.read_data.as_ref().expect("disk read buffer").0[..count]
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn service_ticket(&self) -> Option<u64> {
+        self.service.as_ref()?.ticket
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn service_gate_release_pending(&self) -> bool {
+        self.service
+            .as_ref()
+            .is_some_and(|service| service.release_gate)
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn update_service_gate(&mut self, gate_ready: bool) -> bool {
+        let service = self.service.as_mut().expect("disk out for service");
+        let release = core::mem::take(&mut service.release_gate);
+        service.gate_ready = gate_ready && !release;
+        release
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn take_for_service(&mut self, starting: Option<u64>) -> Self {
+        assert!(self.service.is_none());
+        let service = Service {
+            ticket: self.active.as_ref().map(|read| read.ticket).or(starting),
+            gate_ready: self.gated_read_ready(),
+            release_gate: false,
+        };
+        core::mem::replace(
+            self,
+            Self {
+                service: Some(service),
+                ..Self::default()
+            },
+        )
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn restore_after_service(&mut self, mut disk: Self) {
+        let service = self.service.take().expect("disk out for service");
+        if service.release_gate {
+            disk.release_gate();
+        }
+        *self = disk;
     }
 
     pub(crate) fn begin_read(
@@ -92,6 +152,9 @@ impl Disk {
             lba: lba as u32,
             sectors,
             done: 0,
+            started: false,
+            resetting: false,
+            reset_deadline: 0,
             deadline: 0,
             mode,
             gated: mode == ReadMode::Deferred,
@@ -102,27 +165,37 @@ impl Disk {
                 None
             },
         };
+        request.deadline = interrupts::ticks().saturating_add(IRQ_WAIT_TICKS);
         if let Err(error) = request.issue() {
             error.log(lba);
             return Err(error.errno());
         }
-        request.deadline = interrupts::ticks().saturating_add(IRQ_WAIT_TICKS);
         if let Some(old) = self.withheld.take() {
             request.notify(old, 0);
         }
-        if matches!(mode, ReadMode::Early | ReadMode::Suppress) {
+        // Early and Suppress deliberately exercise IRQ arrival before the
+        // request is published. The concurrent scheduler normally runs this
+        // device work outside its runtime lock.
+        if request.started && matches!(mode, ReadMode::Early | ReadMode::Suppress) {
             while !irq_pending() && interrupts::ticks() < request.deadline {
                 interrupts::idle_until_io(false, Some(interrupts::ticks()), true);
             }
             if request.capture_irq() && mode == ReadMode::Suppress {
-                self.withheld = Some(request.ticket);
+                self.withheld = Some(ticket);
             }
         }
+        self.read_data.get_or_insert_with(Box::default);
         self.active = Some(request);
         Ok(())
     }
 
     pub(crate) fn release_gate(&mut self) {
+        #[cfg(smp_scheduler_lab)]
+        if let Some(service) = self.service.as_mut() {
+            service.release_gate = true;
+            service.gate_ready = false;
+            return;
+        }
         if let Some(request) = self.active.as_mut().filter(|request| request.gated) {
             request.capture_irq();
             request.gated = false;
@@ -132,12 +205,35 @@ impl Disk {
 
     #[cfg(smp_scheduler_lab)]
     pub(crate) fn gated_read_ready(&self) -> bool {
+        if let Some(service) = self.service.as_ref() {
+            return service.gate_ready;
+        }
         self.active
             .as_ref()
             .is_some_and(|request| request.gated && request.status.is_some())
     }
 
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn needs_poll(&self) -> bool {
+        self.active.as_ref().is_some_and(|request| {
+            request.resetting
+                || !request.started
+                || (!request.gated && request.status.is_some())
+                || irq_pending()
+                || interrupts::ticks() >= request.deadline
+        })
+    }
+
     pub(crate) fn release_gate_for(&mut self, ticket: u64) {
+        #[cfg(smp_scheduler_lab)]
+        if self
+            .service
+            .as_ref()
+            .is_some_and(|service| service.ticket == Some(ticket))
+        {
+            self.release_gate();
+            return;
+        }
         if self
             .active
             .as_ref()
@@ -148,16 +244,52 @@ impl Disk {
     }
 
     pub(crate) fn poll_read(&mut self) -> Option<(u64, Result<usize, i64>)> {
+        self.poll_read_at(None)
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn has_gated_read(&self) -> bool {
+        self.active.as_ref().is_some_and(|request| request.gated)
+    }
+
+    pub(crate) fn poll_read_at(
+        &mut self,
+        gated_tick: Option<u64>,
+    ) -> Option<(u64, Result<usize, i64>)> {
         let request = self.active.as_mut()?;
+        if request.resetting {
+            match request.poll_reset() {
+                Ok(true) => return Some(self.complete_read(Err(EIO))),
+                Ok(false) => return None,
+                Err(error) => {
+                    error.log(u64::from(request.lba));
+                    self.capacity = None;
+                    return Some(self.complete_read(Err(EIO)));
+                }
+            }
+        }
+        if !request.started {
+            if let Err(error) = request.issue() {
+                error.log(u64::from(request.lba));
+                return Some(self.complete_read(Err(error.errno())));
+            }
+            if !request.started {
+                if interrupts::ticks() >= request.deadline {
+                    writeln!(Serial, "ata-async: timeout ticket={}", request.ticket).ok();
+                    request.start_reset();
+                }
+                return None;
+            }
+        }
         if request.capture_irq() && request.mode == ReadMode::Suppress {
             self.withheld = Some(request.ticket);
         }
         if !request.gated {
             if let Some(status) = request.status.take() {
-                match request.advance(status, &mut self.read_data.0) {
+                let buffer = &mut self.read_data.as_mut().expect("disk read buffer").0;
+                match request.advance(status, buffer) {
                     Ok(false) => {
                         // Each PIO sector uses a separate ATA command and IRQ.
-                        request.deadline = interrupts::ticks().saturating_add(IRQ_WAIT_TICKS);
                         return None;
                     }
                     Ok(true) => {
@@ -171,20 +303,45 @@ impl Disk {
                 }
             }
         }
-        if interrupts::ticks() >= request.deadline {
+        // Use the tick sampled with the scheduler's gate override. A release
+        // queued before that sample takes precedence over the deadline.
+        let tick = gated_tick
+            .filter(|_| request.gated)
+            .unwrap_or_else(interrupts::ticks);
+        if tick >= request.deadline {
             writeln!(Serial, "ata-async: timeout ticket={}", request.ticket).ok();
-            if let Err(error) = request.reset() {
-                error.log(u64::from(request.lba));
-                self.capacity = None;
+            request.start_reset();
+            return None;
+        }
+        None
+    }
+
+    /// Drain ready sectors for the current swap command, keeping its original
+    /// first poll and returning control as soon as the next IRQ is needed.
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn poll_swap_read_batch(&mut self) -> Option<(u64, Result<usize, i64>)> {
+        for _ in 0..MAX_REQUEST {
+            let done = self.active.as_ref()?.done;
+            if let Some(completion) = self.poll_read() {
+                return Some(completion);
             }
-            return Some(self.complete_read(Err(EIO)));
+            let request = self.active.as_ref()?;
+            if request.done == done
+                || !matches!(request.mode, ReadMode::Pio | ReadMode::Deferred)
+                || request.gated
+                || request.resetting
+                || !request.started
+                || !(request.status.is_some() || irq_pending())
+            {
+                break;
+            }
         }
         None
     }
 
     pub(crate) fn abort_read(&mut self) {
         if let Some(request) = self.active.take() {
-            request.reset().ok();
+            request.reset_blocking().ok();
         }
     }
 
@@ -196,14 +353,19 @@ impl Disk {
 }
 
 impl ActiveRead {
-    fn issue(&self) -> Result<(), Failure> {
+    fn issue(&mut self) -> Result<(), Failure> {
+        if self.started {
+            return Ok(());
+        }
         let lba = self.lba + self.done as u32;
         let count = if self.dma.is_some() {
             self.sectors as u8
         } else {
             1
         };
-        select_sector(lba, count)?;
+        if !select_sector_ready(lba, count)? {
+            return Ok(());
+        }
         take_irq();
         if let Some(engine) = &self.dma {
             engine.prepare(self.sectors * SECTOR_SIZE);
@@ -222,6 +384,7 @@ impl ActiveRead {
         } else {
             outb(STATUS, READ_SECTORS);
         }
+        self.started = true;
         Ok(())
     }
 
@@ -245,6 +408,45 @@ impl ActiveRead {
         .ok();
         self.notify(self.ticket, status);
         true
+    }
+
+    fn start_reset(&mut self) {
+        if let Some(engine) = &self.dma {
+            engine.stop();
+        }
+        outb(CONTROL, DISABLE_IRQ | SRST);
+        // A short status-read delay provides the minimum reset assertion without
+        // waiting for the device to become ready under the runtime lock.
+        for _ in 0..32 {
+            inb(CONTROL);
+        }
+        outb(CONTROL, DISABLE_IRQ);
+        delay();
+        self.resetting = true;
+        self.reset_deadline = interrupts::ticks().saturating_add(STATUS_TIMEOUT_TICKS);
+    }
+
+    fn poll_reset(&mut self) -> Result<bool, Failure> {
+        let status = inb(CONTROL);
+        if matches!(status, 0 | 0xff) {
+            return Err(Failure::NoDevice);
+        }
+        if status & BSY == 0 && status & DRQ == 0 {
+            let status = inb(STATUS);
+            take_irq();
+            self.resetting = false;
+            writeln!(
+                Serial,
+                "ata-async: reset ticket={} status={status:#04x}",
+                self.ticket
+            )
+            .ok();
+            return Ok(true);
+        }
+        if interrupts::ticks() >= self.reset_deadline {
+            return Err(Failure::Timeout(status));
+        }
+        Ok(false)
     }
 
     fn notify(&mut self, ticket: u64, status: u8) {
@@ -288,11 +490,13 @@ impl ActiveRead {
         if self.done == self.sectors {
             return Ok(true);
         }
+        self.started = false;
+        self.deadline = interrupts::ticks().saturating_add(IRQ_WAIT_TICKS);
         self.issue()?;
         Ok(false)
     }
 
-    fn reset(&self) -> Result<(), Failure> {
+    fn reset_blocking(&self) -> Result<(), Failure> {
         if let Some(engine) = &self.dma {
             engine.stop();
         }

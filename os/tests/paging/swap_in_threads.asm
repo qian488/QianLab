@@ -33,6 +33,15 @@ global _start
     expect %3
 %endmacro
 
+%ifdef CONCURRENT
+%macro await_disk_irq 0
+%%wait_irq:
+    syscall 42, 1
+    cmp rax, 1
+    jne %%wait_irq
+%endmacro
+%endif
+
 section .text
 _start:
     mov r15d, 206
@@ -105,18 +114,17 @@ first_reader:
 
 second_reader:
     mov r15d, 208
+%if CHANGE != JOIN
+%ifdef CONCURRENT
+    ; Wait for the first IRQ while the original read is still gated.
+    await_disk_irq
+%endif
+%endif
 %if CHANGE = PROTECT
     syscall 26, TARGET, PAGE, 1
     expect 0
     syscall 0, 'P'
 %elif CHANGE = REMAP
-%ifdef CONCURRENT
-    ; Wait for the first IRQ for the old page before changing its mapping.
-.wait_irq:
-    syscall 42, 1
-    cmp rax, 1
-    jne .wait_irq
-%endif
     syscall 14, TARGET, PAGE
     expect 0
     syscall 13, TARGET, PAGE, 3
@@ -135,6 +143,15 @@ second_reader:
 %if CHANGE != JOIN
     syscall 42, 0
     expect 0
+%endif
+%if CHANGE = PROTECT
+%ifdef CONCURRENT
+    ; The old ticket drains but cannot install after the root version changes.
+    ; Wait for the new first IRQ before permitting the fresh request to finish.
+    await_disk_irq
+    syscall 42, 0
+    expect 0
+%endif
 %endif
     mov edi, TARGET
     mov ecx, PAGE

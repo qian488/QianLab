@@ -7,7 +7,7 @@ use crate::memory::RetiredUserFrames;
 use crate::memory::{BackingId, Memory, SwapKey, UserRoot, PAGES_PER_BACKING, PAGE_SIZE};
 use crate::Serial;
 
-const RANGE_LIMIT: usize = 8;
+pub(crate) const RANGE_LIMIT: usize = 8;
 const MAX_LENGTH: u64 = PAGES_PER_BACKING as u64 * PAGE_SIZE;
 const PRIVATE_END: u64 = STACK_TOP - STACK_SIZE - STACK_GUARD_SIZE;
 const ENOMEM: i64 = -12;
@@ -123,6 +123,7 @@ pub(crate) struct FutexKey {
 
 #[derive(Clone)]
 struct Region {
+    id: u64,
     start: u64,
     end: u64,
     writable: bool,
@@ -135,6 +136,39 @@ struct Region {
 #[derive(Clone, Default)]
 pub(crate) struct Regions {
     slots: [Option<Region>; RANGE_LIMIT],
+    next_id: u64,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct DiskPage {
+    pub(crate) backing: BackingId,
+    pub(crate) address: u64,
+    pub(crate) region: u64,
+    pub(crate) deferred: bool,
+}
+
+pub(crate) enum FaultResolution {
+    Mapped,
+    Swap(SwapKey, bool),
+    Disk(DiskPage),
+    Unhandled,
+}
+
+#[cfg(smp_scheduler_lab)]
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct BackingFault {
+    pub(crate) backing: BackingId,
+    pub(crate) offset: usize,
+    pub(crate) writable: bool,
+    pub(crate) shared: bool,
+    region: u64,
+}
+
+#[cfg(smp_scheduler_lab)]
+#[derive(PartialEq, Eq)]
+pub(crate) enum FaultRegion {
+    Anonymous { id: u64, writable: bool },
+    Backing(BackingFault),
 }
 
 impl Regions {
@@ -297,17 +331,6 @@ impl Regions {
         memory.swap_in_page(disk, root, address & !(PAGE_SIZE - 1), writable)
     }
 
-    pub(crate) fn swap_key(
-        &self,
-        memory: &Memory,
-        root: &UserRoot,
-        address: u64,
-        error: u64,
-    ) -> Option<SwapKey> {
-        self.swap_fault_permissions(address, error)?;
-        memory.swap_key(root, address & !(PAGE_SIZE - 1))
-    }
-
     pub(crate) fn swap_in_permissions(&self, address: u64) -> Option<bool> {
         let region = self.find(address)?;
         region.backing.is_none().then_some(region.writable)
@@ -326,14 +349,29 @@ impl Regions {
         ))
     }
 
+    pub(crate) fn file_page_addresses(
+        &self,
+        backing: BackingId,
+        page: usize,
+    ) -> impl Iterator<Item = u64> + '_ {
+        let offset = page as u64 * PAGE_SIZE;
+        self.slots.iter().flatten().filter_map(move |region| {
+            if region.backing != Some(backing) {
+                return None;
+            }
+            let base = region.file_offset.or(region.disk_file.map(|_| 0))?;
+            let within = offset.checked_sub(base)?;
+            (within < region.end - region.start).then_some(region.start + within)
+        })
+    }
+
     pub(crate) fn is_private_anonymous(&self, address: u64) -> bool {
         self.find(address)
             .is_some_and(|region| region.backing.is_none())
     }
 
-    pub(crate) fn disk_page(&self, address: u64, error: u64) -> Option<(BackingId, u64, bool)> {
-        let region = self.find(address).filter(|_| error == 4)?;
-        Some((region.backing?, region.start, region.disk_file?))
+    pub(crate) fn disk_page(&self, address: u64, error: u64) -> Option<DiskPage> {
+        self.find(address).filter(|_| error == 4)?.disk_page()
     }
 
     fn reserve(
@@ -388,6 +426,9 @@ impl Regions {
         let Some(slot) = self.slots.iter_mut().find(|slot| slot.is_none()) else {
             return ENOMEM;
         };
+        let Some(id) = self.next_id.checked_add(1) else {
+            return ENOMEM;
+        };
         let before = memory.available_pages();
         let backing = match source {
             Source::Archive(bytes, _) => memory.reserve_file_backing(bytes),
@@ -407,6 +448,7 @@ impl Regions {
             _ => None,
         };
         *slot = Some(Region {
+            id,
             start: address,
             end,
             writable,
@@ -415,6 +457,7 @@ impl Regions {
             disk_file,
             shared,
         });
+        self.next_id = id;
         let after = memory.available_pages();
         if let Some(deferred) = disk_file {
             writeln!(
@@ -498,6 +541,35 @@ impl Regions {
         }
     }
 
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn fault_region(&self, address: u64, error: u64) -> Option<FaultRegion> {
+        if !matches!(error, 4 | 6) {
+            return None;
+        }
+        let region = self.find(address)?;
+        if error == 6 && !region.writable {
+            return None;
+        }
+        let Some(backing) = region.backing else {
+            return Some(FaultRegion::Anonymous {
+                id: region.id,
+                writable: region.writable,
+            });
+        };
+        if region.disk_file.is_some() {
+            return None;
+        }
+        let base = region.file_offset.unwrap_or(0);
+        let offset = ((base + address - region.start) / PAGE_SIZE) as usize;
+        Some(FaultRegion::Backing(BackingFault {
+            backing,
+            offset,
+            writable: region.writable,
+            shared: region.file_offset.is_none(),
+            region: region.id,
+        }))
+    }
+
     pub(crate) fn commit(
         &self,
         memory: &mut Memory,
@@ -505,21 +577,28 @@ impl Regions {
         pid: u64,
         address: u64,
         error: u64,
-    ) -> Result<bool, &'static str> {
+        async_swap: bool,
+    ) -> Result<FaultResolution, &'static str> {
         if !matches!(error, 0x4 | 0x6) {
-            return Ok(false);
+            return Ok(FaultResolution::Unhandled);
         }
         let Some(region) = self.find(address) else {
-            return Ok(false);
+            return Ok(FaultResolution::Unhandled);
         };
         if region.disk_file.is_some() {
-            return Ok(false);
+            let page = (error == 4).then(|| region.disk_page()).flatten();
+            return Ok(page.map_or(FaultResolution::Unhandled, FaultResolution::Disk));
         }
         if error == 0x6 && !region.writable {
-            return Ok(false);
+            return Ok(FaultResolution::Unhandled);
         }
         let address = address & !(PAGE_SIZE - 1);
-        let before = memory.available_pages();
+        if async_swap && region.backing.is_none() {
+            if let Some(key) = memory.swap_key(root, address) {
+                return Ok(FaultResolution::Swap(key, region.writable));
+            }
+        }
+        let before = Serial::enabled().then(|| memory.available_pages());
         if let Some(id) = region.backing {
             let offset = address - region.start;
             let mapped = if let Some(base) = region.file_offset {
@@ -540,23 +619,27 @@ impl Regions {
                 )
             };
             let (frame, fresh) = mapped?;
-            let mode = if fresh { "new" } else { "reuse" };
-            let after = memory.available_pages();
-            if let Some(base) = region.file_offset {
-                let offset = base + offset;
-                writeln!(Serial, "filemap: fault pid={pid} address={address:#x} offset={offset:#x} id={id} mode={mode} frame={frame:#x} pages-before={before} pages-after={after}").ok();
-            } else {
-                writeln!(Serial, "shmem: fault pid={pid} address={address:#x} id={id} mode={mode} frame={frame:#x} pages-before={before} pages-after={after}").ok();
+            if let Some(before) = before {
+                let mode = if fresh { "new" } else { "reuse" };
+                let after = memory.available_pages();
+                if let Some(base) = region.file_offset {
+                    let offset = base + offset;
+                    writeln!(Serial, "filemap: fault pid={pid} address={address:#x} offset={offset:#x} id={id} mode={mode} frame={frame:#x} pages-before={before} pages-after={after}").ok();
+                } else {
+                    writeln!(Serial, "shmem: fault pid={pid} address={address:#x} id={id} mode={mode} frame={frame:#x} pages-before={before} pages-after={after}").ok();
+                }
             }
-            return Ok(true);
+            return Ok(FaultResolution::Mapped);
         }
         memory.map_user_page(root, address, region.writable, false)?;
-        writeln!(
-            Serial,
-            "vmem: commit pid={pid} address={address:#x} error={error:#x} pages-before={before} pages-after={}",
-            memory.available_pages()
-        ).ok();
-        Ok(true)
+        if let Some(before) = before {
+            writeln!(
+                Serial,
+                "vmem: commit pid={pid} address={address:#x} error={error:#x} pages-before={before} pages-after={}",
+                memory.available_pages()
+            ).ok();
+        }
+        Ok(FaultResolution::Mapped)
     }
 
     fn find(&self, address: u64) -> Option<&Region> {
@@ -564,6 +647,17 @@ impl Regions {
             .iter()
             .flatten()
             .find(|region| (region.start..region.end).contains(&address))
+    }
+}
+
+impl Region {
+    fn disk_page(&self) -> Option<DiskPage> {
+        Some(DiskPage {
+            backing: self.backing?,
+            address: self.start,
+            region: self.id,
+            deferred: self.disk_file?,
+        })
     }
 }
 

@@ -60,9 +60,7 @@ const TEST_PAGE: u64 = 0x4000_6000;
 const LITMUS_ROUNDS: u32 = 10_000;
 // APs can commit process traps on this stack, including VM and ATA paths.
 const STACK_SIZE: usize = 32 * 1024;
-// kernel.ld keeps the linked image below this BSP stack reservation.
-const BSP_STACK_BASE: u64 = 0x80000;
-const STACK_SENTINEL: u64 = 0x5149_414e_5354_414b;
+const STACK_SENTINEL: u64 = crate::allocator::STACK_SENTINEL;
 const SAMPLE: u64 = 0x544c_425f_5445_5354;
 const PING: u32 = 1;
 const INVALIDATE: u32 = 2;
@@ -74,7 +72,6 @@ const CHECK_STACK: u32 = 7;
 const PING_TIMEOUT: u32 = 8;
 
 static ONLINE: AtomicU32 = AtomicU32::new(0);
-static BSP_STACK_CANARY: AtomicU64 = AtomicU64::new(0);
 static AP_RESULT: AtomicU64 = AtomicU64::new(0);
 static REQUEST: AtomicU32 = AtomicU32::new(0);
 static PENDING: AtomicU32 = AtomicU32::new(0);
@@ -362,10 +359,9 @@ pub(crate) fn start_aps(root: u64, count: usize, missing: Option<u32>) -> Result
     if lapic_id() != 0 {
         return Err("SMP startup requires BSP APIC ID 0");
     }
-    BSP_STACK_CANARY.store(STACK_SENTINEL, Ordering::Release);
     AP_STARTUP[0]
         .stack_base
-        .store(BSP_STACK_BASE, Ordering::Relaxed);
+        .store(crate::allocator::BSP_STACK_BASE as u64, Ordering::Relaxed);
     ONLINE.store(1, Ordering::Release);
     if count == 1 {
         return Ok(());
@@ -410,11 +406,7 @@ pub(crate) fn checked_boot_stack(cpu: usize) -> Result<u64, &'static str> {
         return Err("CPU bootstrap stack is unavailable");
     }
     let base = state.stack_base.load(Ordering::Relaxed);
-    let sentinel = if cpu == 0 {
-        BSP_STACK_CANARY.load(Ordering::Acquire)
-    } else {
-        unsafe { read_volatile(base as *const u64) }
-    };
+    let sentinel = unsafe { read_volatile(base as *const u64) };
     if sentinel != STACK_SENTINEL {
         writeln!(
             Serial,

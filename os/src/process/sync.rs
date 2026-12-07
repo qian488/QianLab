@@ -149,7 +149,17 @@ impl Processes {
         }
         let process = self.slots[index].as_mut().expect("mapping caller");
         let task = process.task.as_mut().expect("live caller");
+        #[cfg(smp_scheduler_lab)]
+        let operation = match call {
+            vmem::Call::Unmap { .. } => Some("unmap"),
+            vmem::Call::Protect { .. } => Some("protect"),
+            _ => None,
+        };
         let result = task.vmem_call(memory, process.pid, call);
+        #[cfg(smp_scheduler_lab)]
+        if let (0, Some(operation)) = (result, operation) {
+            crate::smp::address_space::bump(task.root(), operation);
+        }
         process.reply(result);
     }
 

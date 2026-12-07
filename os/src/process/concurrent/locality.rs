@@ -7,7 +7,15 @@ use crate::spin::SpinLock;
 use crate::{interrupts, Serial};
 
 type Queue = [Option<Ready>; CAPACITY];
-pub(super) type ReadyState = (u64, usize, bool, (Reverse<u8>, u64));
+
+pub(super) struct ReadyState {
+    pub(super) pid: u64,
+    pub(super) home: usize,
+    pub(super) eligible: bool,
+    pub(super) key: (Reverse<u8>, u64),
+    pub(super) waking: bool,
+    pub(super) early_futex_root: Option<u64>,
+}
 const EMPTY: Queue = [None; CAPACITY];
 static QUEUES: [SpinLock<Queue>; MAX_CPUS] = [const { SpinLock::new(EMPTY) }; MAX_CPUS];
 static SNAPSHOTS: AtomicBool = AtomicBool::new(false);
@@ -32,9 +40,20 @@ pub(super) struct Ready {
     pub(super) home: usize,
     since: u64,
     prefer_home: bool,
+    early_futex_root: Option<u64>,
     eligible: bool,
     key: (Reverse<u8>, u64),
     reserved: Option<usize>,
+}
+
+impl Ready {
+    pub(super) fn early_futex_steal(self, roots: &[Option<u64>; MAX_CPUS], tick: u64) -> bool {
+        tick.saturating_sub(self.since) < 2
+            && self
+                .early_futex_root
+                .zip(roots[self.home])
+                .is_some_and(|(waiting_root, home_root)| waiting_root != home_root)
+    }
 }
 
 pub(super) struct Locality {
@@ -75,46 +94,50 @@ impl Locality {
         self.slots[index]
     }
 
-    pub(super) fn update(
-        &mut self,
-        index: usize,
-        process: Option<ReadyState>,
-        waking: bool,
-        tick: u64,
-    ) {
+    pub(super) fn update(&mut self, index: usize, process: Option<ReadyState>, tick: u64) {
         let previous = self.slots[index];
-        let next = process.map(|(pid, home, eligible, key)| {
-            let mut entry = previous
-                .filter(|entry| entry.pid == pid)
-                .unwrap_or_else(|| {
-                    self.generation += 1;
-                    QUEUED.fetch_add(1, Ordering::Relaxed);
-                    trace("enqueue", pid, self.generation, home as u64);
-                    writeln!(
-                        Serial,
-                        "smp-locality: enqueue pid={pid} generation={} home={home}",
-                        self.generation
-                    )
-                    .ok();
-                    Ready {
-                        index,
-                        pid,
-                        generation: self.generation,
-                        home,
-                        since: tick,
-                        prefer_home: waking,
-                        eligible,
-                        key,
-                        reserved: None,
-                    }
-                });
-            entry.eligible = eligible;
-            entry.key = key;
-            if !eligible {
-                entry.reserved = None;
-            }
-            entry
-        });
+        let next = process.map(
+            |ReadyState {
+                 pid,
+                 home,
+                 eligible,
+                 key,
+                 waking,
+                 early_futex_root,
+             }| {
+                let mut entry = previous
+                    .filter(|entry| entry.pid == pid)
+                    .unwrap_or_else(|| {
+                        self.generation += 1;
+                        QUEUED.fetch_add(1, Ordering::Relaxed);
+                        trace("enqueue", pid, self.generation, home as u64);
+                        writeln!(
+                            Serial,
+                            "smp-locality: enqueue pid={pid} generation={} home={home}",
+                            self.generation
+                        )
+                        .ok();
+                        Ready {
+                            index,
+                            pid,
+                            generation: self.generation,
+                            home,
+                            since: tick,
+                            prefer_home: waking,
+                            early_futex_root,
+                            eligible,
+                            key,
+                            reserved: None,
+                        }
+                    });
+                entry.eligible = eligible;
+                entry.key = key;
+                if !eligible {
+                    entry.reserved = None;
+                }
+                entry
+            },
+        );
         if let Some((old, mut replacement)) = self
             .reuse_candidate
             .zip(next)
@@ -169,10 +192,10 @@ impl Locality {
         &self,
         cpu: usize,
         cursor: usize,
-        busy: &[bool; MAX_CPUS],
+        roots: &[Option<u64>; MAX_CPUS],
         tick: u64,
     ) -> Option<Ready> {
-        select(&self.slots, cpu, cursor, busy, tick)
+        select(&self.slots, cpu, cursor, roots, tick)
     }
 
     pub(super) fn reserve(&mut self, target: usize, mut entry: Ready) -> bool {
@@ -212,7 +235,7 @@ fn select(
     entries: &Queue,
     cpu: usize,
     cursor: usize,
-    busy: &[bool; MAX_CPUS],
+    roots: &[Option<u64>; MAX_CPUS],
     tick: u64,
 ) -> Option<Ready> {
     let available =
@@ -243,7 +266,8 @@ fn select(
             let age = tick.saturating_sub(entry.since);
             entry.reserved == Some(cpu)
                 || age >= 2
-                || (!entry.prefer_home && (busy[entry.home] || loads[entry.home] >= 2))
+                || (!entry.prefer_home && (roots[entry.home].is_some() || loads[entry.home] >= 2))
+                || entry.early_futex_steal(roots, tick)
         })
         .min_by_key(|entry| {
             (

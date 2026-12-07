@@ -15,6 +15,7 @@ from statistics import median
 import subprocess
 
 import fs_test
+import smp_fault_timing
 
 
 FIXTURES = Path(__file__).resolve().parent / "tests" / "smp_performance"
@@ -34,13 +35,22 @@ LOCALITY_METRICS = re.compile(
     r"^smp-locality: metrics queued=(\d+) notifications=(\d+) coalesced=(\d+) empty=(\d+) steal-attempts=(\d+)$"
 )
 LOCALITY_FIELDS = ("queued", "notifications", "coalesced", "empty", "steal_attempts")
+DISK_SERVICE = re.compile(r"^smp-disk: service mode=(locked|split|split-batch|split-command|split-command-reclaim)$", re.MULTILINE)
+FUTEX_PLACEMENT = re.compile(r"^smp-locality: futex placement=(prefer-home|busy-home)$", re.MULTILINE)
+FAULT_LOCK = re.compile(r"smp-perf: fault-lock ata=(\d+) page-fault=(\d+)")
+FIRST_SWAP_HOLD = re.compile(r"smp-perf: fault-lock-first-swap ata=(\d+) page-fault=(\d+) swaps=(\d+)")
 EVENT = re.compile(
     r"^smp-perf: event cpu=(\d+) seq=(\d+) tsc=(\d+) tick=(\d+) "
     r"kind=([a-z-]+) pid=(\d+) id=(\d+) value=(\d+)$"
 )
 EVENT_FIELDS = ("cpu", "seq", "tsc", "tick", "kind", "pid", "id", "value")
 EVENT_KINDS = {"enter", "stop", "ready", "resume", "syscall", "batch", "root-wait", "lock", "hold", "ipi", "swap",
-               "migrate", "enqueue", "reserve", "schedule", "queue-lock", "parked", "notify", "mailbox", "mailbox-full"}
+               "migrate", "enqueue", "reserve", "schedule", "queue-lock", "parked", "notify", "mailbox", "mailbox-full",
+               "early-futex-steal", "swap-install-attempt", "swap-install-reclaim", "swap-install-reclaimed",
+               "swap-install-mapped", "swap-reclaim-probe", "swap-reclaim-staged",
+               "swap-ata-select", "swap-ata-loan", "swap-ata-return", "swap-completion-dispatch", "fault-prepare",
+               "swap-waiter-validate", "file-reclaim-selected", "file-reclaim-unmapped", "file-reclaim-backing",
+               *smp_fault_timing.EVENT_PHASES}
 FAILURE = re.compile(
     r"^(?:exception:|kernel panic:|memory: error|smp-(?:sched|concurrent|perf|scale|locality): error)", re.MULTILINE
 )
@@ -54,6 +64,8 @@ class Config:
     wait: str
     ready_policy: str | None = None
     ready_lock: str | None = None
+    disk_service: str | None = None
+    affinity_futex: str | None = None
 
 
 CONFIGS = (
@@ -62,6 +74,11 @@ CONFIGS = (
     Config("r5-poll", "concurrent-process", 2, "poll"),
     Config("r5-epoch", "concurrent-process", 2, "epoch"),
 )
+LOCKED_SWAP_SERVICE = Config("swap-irq-locked", "concurrent-process", 2, "poll", disk_service="locked")
+
+
+def configs_for(workload):
+    return CONFIGS + (LOCKED_SWAP_SERVICE,) if workload["name"] == "swap" else CONFIGS
 
 
 def workloads(smoke):
@@ -118,8 +135,9 @@ def verify(image, release, target_dir, qemu_monitor, wait_for, *, linker, smoke=
     profile = "release" if release else "debug"
     folder = target_dir / "smp-performance" / profile
     report = run_matrix(image, profile, folder, qemu_monitor, wait_for, linker, smoke,
-                        ((workload, CONFIGS) for workload in workloads(smoke)))
+                        ((workload, configs_for(workload)) for workload in workloads(smoke)))
     report["epoch_adoption"] = compare_wait_modes(report["workloads"], smoke)
+    report["disk_service_comparison"] = compare_disk_service(report["workloads"])
     folder /= "smoke" if smoke else ""
     (folder / "summary.json").write_text(json.dumps(report, indent=2) + "\n", encoding="utf-8")
     write_report(folder / "report.md", report)
@@ -159,7 +177,8 @@ def run_matrix(image, profile, folder, qemu_monitor, wait_for, linker, smoke, su
         prepared = {}
         timed = {}
         for config in configurations:
-            key = (config.mode, config.wait, config.ready_policy, config.ready_lock)
+            key = (config.mode, config.wait, config.ready_policy, config.ready_lock,
+                   config.disk_service, config.affinity_futex)
             if key not in prepared:
                 prepared[key] = build_boot(image, case, program, config, "timed", workload)
             timed[config.name] = prepared[key]
@@ -169,6 +188,8 @@ def run_matrix(image, profile, folder, qemu_monitor, wait_for, linker, smoke, su
                 "stop_wait": config.wait,
                 "ready_policy": config.ready_policy,
                 "ready_lock": config.ready_lock,
+                "disk_service": None if config.mode == "process" else config.disk_service or "split",
+                "affinity_futex": config.affinity_futex,
                 "samples": [],
                 "warmups": [],
             }
@@ -194,7 +215,8 @@ def run_matrix(image, profile, folder, qemu_monitor, wait_for, linker, smoke, su
         prepared.clear()
         diagnostics = {}
         for config in configurations:
-            key = (config.mode, config.wait, config.ready_policy, config.ready_lock)
+            key = (config.mode, config.wait, config.ready_policy, config.ready_lock,
+                   config.disk_service, config.affinity_futex)
             if key not in prepared:
                 prepared[key] = build_boot(image, case, trace_program, config, "trace", trace_workload)
             diagnostics[config.name] = prepared[key]
@@ -218,7 +240,8 @@ def run_matrix(image, profile, folder, qemu_monitor, wait_for, linker, smoke, su
 
 
 def build_boot(image, folder, program, config, phase, workload):
-    settings = (config.mode, config.wait, config.ready_policy, config.ready_lock, phase)
+    settings = (config.mode, config.wait, config.ready_policy, config.ready_lock,
+                config.disk_service, config.affinity_futex, phase)
     name = "-".join(setting for setting in settings if setting)
     directory = stat.S_IFDIR | 0o755
     regular = stat.S_IFREG | 0o644
@@ -234,6 +257,10 @@ def build_boot(image, folder, program, config, phase, workload):
         entries.append(("etc/smp-ready-policy", regular, config.ready_policy.encode("ascii")))
     if config.ready_lock is not None:
         entries.append(("etc/smp-ready-lock", regular, config.ready_lock.encode("ascii")))
+    if config.disk_service is not None:
+        entries.append(("etc/smp-disk-service", regular, config.disk_service.encode("ascii")))
+    if config.affinity_futex is not None:
+        entries.append(("etc/smp-affinity-futex", regular, config.affinity_futex.encode("ascii")))
     if workload.get("skewed"):
         entries.append(("etc/smp-test-placement", regular, b"cpu1"))
     if workload["name"] == "swap":
@@ -271,6 +298,17 @@ def run_case(boot, folder, name, config, workload, profile, qemu_monitor, wait_f
 
         data = wait_for(completed, process, f"running {name}", timeout=60)
     result = parse_guest(data, config, workload, trace, name)
+    if workload["name"] == "swap" and trace and result.get("disk_service"):
+        timing = result.get("swap_fault_timing")
+        if not timing or timing["complete_requests"] < result["units"]:
+            raise RuntimeError(f"{name}: incomplete IRQ swap-in request timings in {serial}")
+    if workload["name"] == "swap" and config.name in (LOCKED_SWAP_SERVICE.name, "r5-poll"):
+        expected = config.disk_service or "split"
+        if result.get("disk_service") != expected:
+            raise RuntimeError(f"{name}: expected ATA service mode {expected} in {serial}")
+        fault_lock = result.get("fault_lock")
+        if trace and (not fault_lock or min(fault_lock.values()) <= 0):
+            raise RuntimeError(f"{name}: ATA service and page fault lock measurements must both be positive in {serial}")
     result["log"] = f"{folder.name}/{serial.name}"
     result["run"] = f"{folder.name}/{serial.with_suffix('.run.json').name}"
     return result
@@ -282,6 +320,8 @@ def parse_guest(data, config, workload, trace, name):
             raise RuntimeError(f"{name}: {detail}\n{data[-5000:]}")
 
     reports = []
+    fault_lock = None
+    first_swap_hold = None
     events = []
     clocks = defaultdict(lambda: defaultdict(list))
     migration_totals = []
@@ -291,6 +331,14 @@ def parse_guest(data, config, workload, trace, name):
             fields = re.findall(r"([a-z-]+)=(0x[0-9a-f]+|\d+)", line)
             require(tuple(key for key, _ in fields) == RESULT_FIELDS, "unexpected result fields")
             reports.append({key: int(value, 0) for key, value in fields})
+        elif match := FAULT_LOCK.fullmatch(line):
+            require(fault_lock is None, "duplicated fault lock measurements")
+            ata, page_fault = map(int, match.groups())
+            fault_lock = {"ata": ata, "page-fault": page_fault}
+        elif match := FIRST_SWAP_HOLD.fullmatch(line):
+            require(first_swap_hold is None, "duplicated first swap hold measurements")
+            ata, page_fault, swaps = map(int, match.groups())
+            first_swap_hold = {"ata": ata, "page-fault": page_fault, "swaps": swaps}
         elif match := CLOCK.fullmatch(line):
             phase, cpu, before, remote, after = match.groups()
             require((cpu is not None) == (config.mode == "balanced-process"), "unexpected clock record format")
@@ -304,7 +352,7 @@ def parse_guest(data, config, workload, trace, name):
             event = (int(cpu), int(seq), int(tsc), int(tick), kind, int(pid), int(dispatch), int(value))
             require(trace and int(cpu) < config.cpus and kind in EVENT_KINDS, f"unexpected event {line}")
             events.append(dict(zip(EVENT_FIELDS, event, strict=True)))
-        elif line.startswith(("smp-perf: event ", "smp-perf: clock ")):
+        elif line.startswith(("smp-perf: event ", "smp-perf: clock ", "smp-perf: fault-lock")):
             require(False, f"malformed benchmark record {line}")
     completions = [match.groups() for match in FINISH.finditer(data)]
     require(len(reports) == len(completions) == data.count("smp-perf: complete\n") == 1,
@@ -313,6 +361,31 @@ def parse_guest(data, config, workload, trace, name):
     cpus, before, after = map(int, (reported_cpus, reported_before, reported_after))
     require(cpus == config.cpus and before == after and before > 0, "physical page baseline changed")
     result = reports[0]
+    if fault_lock is not None:
+        scoped_hold = sum(fault_lock.values())
+        # The scheduler's total lock counter is enabled only in trace mode.
+        require(not trace or scoped_hold <= result["lock-hold"],
+                "fault lock measurements exceed total runtime lock hold")
+        require(config.mode != "process" or scoped_hold == 0, "batched scheduler recorded runtime lock hold")
+        result["fault_lock"] = fault_lock
+    if first_swap_hold is not None:
+        require(not trace and workload["name"] == "swap" and config.mode == "concurrent-process",
+                "unexpected first swap hold measurements")
+        require(first_swap_hold["swaps"] == 1 and result["swaps"] == result["units"] > 1,
+                "first swap boundary does not split the completed swaps")
+        require(fault_lock is not None
+                and all(0 < first_swap_hold[scope] < fault_lock[scope] for scope in fault_lock),
+                "first swap hold measurements do not split the scoped totals")
+        result["first_swap_hold"] = first_swap_hold
+    disk_services = DISK_SERVICE.findall(data)
+    if disk_services:
+        expected = [] if config.mode == "process" else [config.disk_service or "split"]
+        require(disk_services == expected, "ATA service mode does not match the benchmark configuration")
+        result["disk_service"] = disk_services[0]
+    if config.affinity_futex is not None:
+        require(config.ready_policy == "affinity" and FUTEX_PLACEMENT.findall(data) == [config.affinity_futex],
+                "futex placement does not match the benchmark configuration")
+        result["affinity_futex"] = config.affinity_futex
     require(len(locality_metrics) <= 1, "duplicated locality metrics")
     if locality_metrics:
         result["locality"] = locality_metrics[0]
@@ -460,6 +533,7 @@ def analyze_trace(events, clock, config, workload, require):
     wakes = []
     swap_wait = []
     swap_ready = set()
+    swap_entries = []
     for swap in swaps:
         matching = [key for key in paired if key[0] == swap["pid"]
                     and ready[key]["id"] == swap["id"] and ready[key]["cpu"] == swap["cpu"]
@@ -475,6 +549,8 @@ def analyze_trace(events, clock, config, workload, require):
         resume = resumes[key]
         entry = entry_by_dispatch.get((resume["cpu"], resume["pid"], resume["id"]))
         require(entry is not None and entry["seq"] < resume["seq"], f"wake {key} has no preceding slice entry")
+        if key in swap_ready:
+            swap_entries.append((ready[key]["id"], entry))
         if workload["name"] != "swap" or key in swap_ready:
             wakes.append(latency(ready[key], entry, clock, require))
     call_return = []
@@ -505,6 +581,7 @@ def analyze_trace(events, clock, config, workload, require):
                 "cpu": first["cpu"], "dispatch": first["id"], "start": event_time(first, clock),
                 "end": event_time(last, clock),
             })
+    fault_timing = smp_fault_timing.analyze(events, swap_entries, clock, event_time, latency, require)
     return {
         "slice_intervals": intervals,
         "batch_wait_intervals": batch_waits,
@@ -518,6 +595,7 @@ def analyze_trace(events, clock, config, workload, require):
         "longest_ready_wait": max(wakes, default=None),
         "queue_lock_wait": sum(event["value"] for event in events if event["kind"] == "queue-lock"),
         "unpaired_wake_events": len(ready.keys() ^ resumes.keys()),
+        **({"swap_fault_timing": fault_timing} if fault_timing else {}),
     }
 
 
@@ -599,6 +677,7 @@ def summarize(samples, traces):
                  if trace["clock"]["unit"] == unit and trace["longest_ready_wait"] is not None]
         if waits:
             longest_ready_wait[unit] = max(waits)
+    fault_timing = smp_fault_timing.summarize(traces)
     return {
         "units_per_million_tsc": percentiles([item["units"] * 1_000_000 / item["cycles"] for item in samples]),
         "per_run_rechecks_per_wait": percentiles([item["rechecks"] / item["waits"] for item in samples if item["waits"]]),
@@ -613,6 +692,7 @@ def summarize(samples, traces):
         "longest_ready_wait": longest_ready_wait,
         "syscall_latency": combine_latencies(traces, "syscall_latency"),
         "swap_blocked_latency": combine_latencies(traces, "swap_blocked_latency"),
+        **({"swap_fault_timing": fault_timing} if fault_timing else {}),
         "batch_latency": combine_latencies(traces, "batch_latency"),
         "user_slice_overlap": overlap,
         "all_cpu_user_slice_overlap": all_cpu_overlap,
@@ -633,6 +713,57 @@ def relative_change(baseline, candidate):
     if baseline is None or candidate is None or baseline == 0:
         return None
     return candidate / baseline - 1
+
+
+def compare_disk_service(workloads):
+    locked_name, split_name = LOCKED_SWAP_SERVICE.name, "r5-poll"
+    configs = workloads.get("swap", {}).get("configs", {})
+    if locked_name not in configs or split_name not in configs:
+        return None
+    locked, split = configs[locked_name], configs[split_name]
+
+    def metric(locked_value, split_value):
+        return {"locked": locked_value, "split": split_value,
+                "relative_change": relative_change(locked_value, split_value)}
+
+    def lock_per_page(config, field):
+        return median(trace[field] / trace["units"] for trace in config["traces"])
+
+    def fault_lock_per_page(config, *fields):
+        traces = config["traces"]
+        if any("fault_lock" not in trace for trace in traces):
+            return None
+        return median(sum(trace["fault_lock"][field] for field in fields) / trace["units"] for trace in traces)
+
+    blocked_latencies = ([], [])
+    comparable_rounds = 0
+    for locked_trace, split_trace in zip(locked["traces"], split["traces"], strict=True):
+        pair = (locked_trace["swap_blocked_latency"], split_trace["swap_blocked_latency"])
+        if all(latency and latency["unit"] == "tsc" for latency in pair):
+            comparable_rounds += 1
+            for samples, latency in zip(blocked_latencies, pair, strict=True):
+                samples.extend(latency["samples"])
+    p95 = [percentiles(samples)["p95"] if samples else None for samples in blocked_latencies]
+
+    return {
+        "locked_config": locked_name,
+        "split_config": split_name,
+        "trace_rounds": len(locked["traces"]),
+        "comparable_tsc_rounds": comparable_rounds,
+        "metrics": {
+            "throughput_p50": metric(locked["summary"]["units_per_million_tsc"]["p50"],
+                                     split["summary"]["units_per_million_tsc"]["p50"]),
+            "lock_hold_per_page_p50": metric(lock_per_page(locked, "lock-hold"), lock_per_page(split, "lock-hold")),
+            "lock_wait_per_page_p50": metric(lock_per_page(locked, "lock-wait"), lock_per_page(split, "lock-wait")),
+            "ata_lock_hold_per_page_p50": metric(fault_lock_per_page(locked, "ata"),
+                                                 fault_lock_per_page(split, "ata")),
+            "page_fault_lock_hold_per_page_p50": metric(fault_lock_per_page(locked, "page-fault"),
+                                                        fault_lock_per_page(split, "page-fault")),
+            "ata_and_page_fault_lock_hold_per_page_p50": metric(fault_lock_per_page(locked, "ata", "page-fault"),
+                                                                fault_lock_per_page(split, "ata", "page-fault")),
+            "swap_blocked_tsc_p95": metric(*p95),
+        },
+    }
 
 
 def compare_wait_modes(workloads, smoke):
@@ -726,6 +857,7 @@ def write_report(path, report):
             lines.append(f"| {config} | {overlap} | {blocked} |")
         if name == "swap":
             lines.extend(("", "Swap blocked latency spans the task's fault stop through publication of Ready."))
+            lines.extend(smp_fault_timing.report_rows(workload["configs"]))
         if name == "futex":
             lines.extend(("", "| Configuration | Diagnostic wake calls | Blocked and resumed | Wakes without waiter |",
                           "| --- | ---: | ---: | ---: |"))
@@ -733,6 +865,40 @@ def write_report(path, report):
                 counts = data["summary"]["futex"]
                 lines.append(f"| {config} | {counts['wake_calls']} | {counts['blocked_and_resumed']} "
                              f"| {counts['wake_calls_without_waiter']} |")
+    if comparison := report.get("disk_service_comparison"):
+        lines.extend((
+            "",
+            "## ATA service under IRQ swap-in",
+            "",
+            f"{comparison['locked_config']} and {comparison['split_config']} run the same kernel and guest fixture "
+            "with two vCPUs and IRQ swap-in. Only the placement of ATA service relative to the runtime lock differs.",
+            "Runtime lock hold and wait cover the measured scheduler workload. The scoped hold measures ATA "
+            "service intervals under `RUNTIME`, including read completion publication, and page fault completion "
+            "under `RUNTIME`. The combined value counts both scopes per restored page in each diagnostic run "
+            "before taking the median. The latency comparison uses "
+            f"{comparison['comparable_tsc_rounds']} of {comparison['trace_rounds']} diagnostic rounds "
+            "with TSC samples available for both modes.",
+            "",
+            "| Metric | Locked | Split | Change |",
+            "| --- | ---: | ---: | ---: |",
+        ))
+        for field, label in (
+            ("throughput_p50", "Pages per million TSC units p50"),
+            ("lock_hold_per_page_p50", "Runtime lock hold per page p50 (TSC)"),
+            ("lock_wait_per_page_p50", "Runtime lock wait per page p50 (TSC)"),
+            ("ata_lock_hold_per_page_p50", "ATA service lock hold per page p50 (TSC)"),
+            ("page_fault_lock_hold_per_page_p50", "Page fault completion lock hold per page p50 (TSC)"),
+            ("ata_and_page_fault_lock_hold_per_page_p50", "Combined ATA and page fault lock hold per page p50 (TSC)"),
+            ("swap_blocked_tsc_p95", "Swap blocked p95 (TSC)"),
+        ):
+            metric = comparison["metrics"].get(field)
+            if metric is None:
+                continue
+            locked, split = (f"{metric[mode]:.5g}" if metric[mode] is not None else "—"
+                             for mode in ("locked", "split"))
+            delta = metric["relative_change"]
+            change = f"{delta:+.1%}" if delta is not None else "—"
+            lines.append(f"| {label} | {locked} | {split} | {change} |")
     decision = report["epoch_adoption"]["meets_thresholds"]
     if decision is None:
         decision = "Adoption thresholds require the full matrix and comparable TSC latency samples."

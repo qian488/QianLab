@@ -253,7 +253,42 @@ def verify_timed_futex(lines, trace, require):
     require(trace["reaped"] == reaped and "process: exit pid=1 status=0" in lines,
             "the timed waiters and parent must return the expected statuses")
     require(same_tick_rounds, "no explicit wake and short deadline were observed in the same PIT tick")
-    return {"futex_rounds": TIMED_FUTEX_ROUNDS, "same_tick_rounds": same_tick_rounds}
+    reuse_count = verify_root_reuse(lines, {1, *(pid for pid, _ in reaped)}, require)
+    return {"futex_rounds": TIMED_FUTEX_ROUNDS, "same_tick_rounds": same_tick_rounds,
+            "reused_roots": reuse_count}
+
+
+def verify_root_reuse(lines, expected_pids, require):
+    registered = re.compile(r"smp-root: register root=(0x[0-9a-f]+) incarnation=(\d+)")
+    retired = re.compile(r"smp-root: retire root=(0x[0-9a-f]+) incarnation=(\d+) version=\d+")
+    active = {}
+    previous = set()
+    dispatches = {}
+    last_incarnation = 0
+    reuse_count = 0
+    for line in lines:
+        if event := registered.fullmatch(line):
+            root, incarnation = event[1], int(event[2])
+            require(root not in active and incarnation > last_incarnation,
+                    "root registration reused a live root or incarnation")
+            active[root] = incarnation
+            last_incarnation = incarnation
+            if root in previous:
+                reuse_count += 1
+            previous.add(root)
+        elif event := retired.fullmatch(line):
+            root, incarnation = event[1], int(event[2])
+            require(active.pop(root, None) == incarnation, "root retirement used the wrong incarnation")
+        elif event := smp_scaling_test.DISPATCH.fullmatch(line):
+            pid, root = int(event[2]), event[4]
+            require(root in active, "dispatch used a root outside its registered lifetime")
+            identity = (root, active[root])
+            require(dispatches.setdefault(pid, identity) == identity, "task changed its address-space identity")
+    require(not active and dispatches.keys() == expected_pids
+            and len(set(dispatches.values())) == len(expected_pids),
+            "each forked task must own one separately retired address space")
+    require(reuse_count > 1, "timed futex did not repeatedly reuse a physical page-table root")
+    return reuse_count
 
 
 def verify_timed_futex_resume(lines, pid, completed, exited, require):

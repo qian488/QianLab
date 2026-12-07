@@ -9,6 +9,10 @@ import shutil
 import stat
 
 import fs_test
+import smp_archive_file_test
+import smp_disk_file_test
+import smp_fault_cleanup_test
+import smp_fault_exec_test
 import swap_in_scheduling_test as swap_test
 
 
@@ -29,6 +33,13 @@ EXIT = re.compile(
 )
 COMPLETE = re.compile(
     r"smp-(?:concurrent|sched): complete cpus=(\d+) pages-before=(\d+) pages-after=(\d+)"
+)
+CLEANUP_INVENTORY = re.compile(
+    r"smp-cleanup: inventory task-slots-before=(\d+) task-slots-after=(\d+) "
+    r"wait-records-before=(\d+) wait-records-after=(\d+) "
+    r"swap-slots-before=(\d+) swap-slots-after=(\d+) "
+    r"swap-pins-before=(\d+) swap-pins-after=(\d+) "
+    r"resident-cache-before=(\d+) resident-cache-after=(\d+)"
 )
 SHOOTDOWN_COMPLETE = re.compile(
     r"smp-range: complete source=([01]) target=([01]) generation=(\d+) pages=2 "
@@ -77,6 +88,33 @@ BATCH_STOP = re.compile(
     r"root=(?P<root>0x[0-9a-f]+) seq=(?P<sequence>\d+) "
     r"ticks=(?P<ticks>\d+) preempted=(?:true|false) vector=(?P<vector>0x[0-9a-f]+)"
 )
+
+
+def verify_cleanup_inventory(lines, name="SMP cleanup"):
+    matches = [(index, CLEANUP_INVENTORY.fullmatch(line)) for index, line in enumerate(lines)]
+    matches = [(index, match) for index, match in matches if match]
+    if len(matches) != 1:
+        raise RuntimeError(f"{name}: expected one cleanup inventory line")
+    cleanup_index, match = matches[0]
+    complete_indices = [index for index, line in enumerate(lines) if COMPLETE.fullmatch(line)]
+    if len(complete_indices) != 1 or cleanup_index >= complete_indices[0]:
+        raise RuntimeError(f"{name}: cleanup inventory did not precede completion")
+    fields = (
+        "task_slots_before", "task_slots_after", "wait_records_before", "wait_records_after",
+        "swap_slots_before", "swap_slots_after", "swap_pins_before", "swap_pins_after",
+        "resident_cache_before", "resident_cache_after",
+    )
+    values = dict(zip(fields, map(int, match.groups()), strict=True))
+    for before, after in (
+        ("task_slots_before", "task_slots_after"),
+        ("wait_records_before", "wait_records_after"),
+        ("swap_slots_before", "swap_slots_after"),
+        ("swap_pins_before", "swap_pins_after"),
+        ("resident_cache_before", "resident_cache_after"),
+    ):
+        if values[before] < values[after] or values[after] != 0:
+            raise RuntimeError(f"{name}: cleanup inventory did not return {before} to zero")
+    return values
 
 
 def verify(image, release, target_dir, qemu_monitor, wait_for, *, linker):
@@ -129,6 +167,16 @@ def verify(image, release, target_dir, qemu_monitor, wait_for, *, linker):
                                    init_program, data_drive, folder)
     (folder / "process-comparison.json").write_text(json.dumps(comparison, indent=2) + "\n", encoding="utf-8")
     results.update(verify_adverse_io(image, folder, qemu_monitor, wait_for, linker))
+    results["concurrent-archive-cache-2cpu"] = smp_archive_file_test.verify(
+        image, folder, qemu_monitor, wait_for, linker, run_case=run_case
+    )
+    results.update(smp_disk_file_test.verify(image, folder, qemu_monitor, wait_for, linker, run_case=run_case))
+    results["concurrent-swap-cleanup-2cpu"] = smp_fault_cleanup_test.verify(
+        image, folder, qemu_monitor, wait_for, linker, run_case=run_case
+    )
+    results["concurrent-swap-exec-2cpu"] = smp_fault_exec_test.verify(
+        image, folder, qemu_monitor, wait_for, linker, run_case=run_case
+    )
     results["concurrent-futex-2cpu"] = verify_futex_case(image, folder, qemu_monitor, wait_for, linker)
     results.update(verify_live_vmem(image, folder, qemu_monitor, wait_for, linker))
     results.update(verify_live_vmem(image, folder, qemu_monitor, wait_for, linker, epoch=True))
@@ -382,7 +430,7 @@ def verify_process(cpus, lines, mode):
 
     file_block, file_wait = one(r"disk-file: block ticket=(\d+) pid=3 joined=false")
     file_loaded, _ = one(rf"disk-file: map ticket={file_wait[1]} pid=3 address=0x60002000 frame=0x[0-9a-f]+")
-    swap_block, swap_wait = one(r"swap-in: block ticket=(\d+) pid=3 address=0x60001000 slot=0 joined=false")
+    swap_block, swap_wait = one(r"swap-in: block ticket=(\d+) pid=3 address=0x60001000 slot=0(?: root-version=\d+)? joined=false")
     swap_unblocked, _ = one(rf"ata-async: release ticket={swap_wait[1]}")
     swap_loaded, _ = one(rf"swap-in: complete ticket={swap_wait[1]} pid=3 address=0x60001000 slot=0 writable=true")
     require(file_block < file_loaded < swap_block < swap_unblocked < swap_loaded,
@@ -395,12 +443,17 @@ def verify_process(cpus, lines, mode):
                            if pid == 3 and index < swap_block and vector == "0xe"), None)
     require(swap_fault_cpu is not None, "missing user page fault before swap-in")
     if not batched:
+        staged, _ = one(rf"swap-in: staged ticket={swap_wait[1]}")
+        last_transfer, _ = one(rf"ata-async: transfer ticket={swap_wait[1]} lba=39 words=256")
+        require(swap_unblocked < last_transfer < staged < swap_loaded,
+                "swap frame was not staged between ATA completion and mapping publication")
         blocked, _ = one(rf"smp-concurrent: process block cpu={child_cpu} pid=3 reason=swap-in ticket={swap_wait[1]}")
         woken, _ = one(rf"smp-concurrent: process wake cpu={child_cpu} pid=3 reason=swap-in ticket={swap_wait[1]}")
         require(swap_block < blocked < swap_unblocked and swap_loaded < woken < resumed[0],
                 "swap did not block and wake on its target CPU")
         require(resumed[1] == child_cpu and swap_fault_cpu == child_cpu,
                 "swap task did not fault and resume on its target CPU")
+    cleanup_inventory = verify_cleanup_inventory(lines, f"{mode}-{cpus}")
     io_sectors = {}
     for kind, ticket, start in (("file", file_wait[1], 8), ("swap", swap_wait[1], 32)):
         sectors = [int(match[1]) for line in lines if (match := re.fullmatch(
@@ -424,6 +477,7 @@ def verify_process(cpus, lines, mode):
         "reports": "".join(reports),
         "exit_statuses": exits,
         "free_pages": complete(cpus, lines, require),
+        "cleanup_inventory": cleanup_inventory,
     }
 
 
@@ -725,6 +779,40 @@ def verify_cow_rendezvous(image, folder, qemu_monitor, wait_for, linker, *, epoc
             "both COW faults must be pending before the first commit and copy")
     require(copy[1] == commits[0][1][2] and copy[2] == "copy" and int(copy[3]) - int(copy[4]) == 1,
             "the first writer did not install exactly one new frame")
+    prepared = events(re.compile(
+        r"smp-cow: prepare seq=(\d+) cpu=(\d+) pid=(\d+) root=(0x[0-9a-f]+) "
+        r"incarnation=(\d+) version=(\d+) address=0x60001000"
+    ))
+    copied = events(re.compile(
+        r"smp-cow: copied seq=(\d+) cpu=(\d+) pid=(\d+) root=(0x[0-9a-f]+) address=0x60001000"
+    ))
+    published = events(re.compile(
+        r"smp-cow: (publish|cancel) seq=(\d+) cpu=(\d+) pid=(\d+) root=(0x[0-9a-f]+) "
+        r"address=0x60001000 version=(\d+)"
+    ))
+    require(len(prepared) == len(copied) == len(published) == 1, "expected one three-phase COW request")
+    prepare_index, preparation = prepared[0]
+    copied_index, copied_event = copied[0]
+    publish_index, publication = published[0]
+    first_cpu, first_pid, first_sequence, first_root = commits[0][1].groups()
+    request = (first_sequence, first_cpu, first_pid, first_root)
+    require(preparation.groups()[:4] == copied_event.groups() == publication.groups()[1:5] == request,
+            "COW phase identity differs from the faulting slice")
+    require(publication[1] == "publish" and int(preparation[5]) > 0
+            and int(publication[6]) == int(preparation[6]) + 1,
+            "COW publication did not advance the prepared root version")
+    require(faults[-1][0] < prepare_index < copied_index < commits[0][0]
+            < copy_index < publish_index < commits[1][0], "COW request stages were out of order")
+    merges = events(re.compile(
+        r"smp-cow: merge pid=(\d+) root=(0x[0-9a-f]+) version=(\d+) "
+        r"address=0x60001000 error=0x7 reason=cow-merged"
+    ))
+    require(len(merges) == 1, "the second COW fault did not record a merge")
+    merge_index, merge = merges[0]
+    merge_pid, merge_root, merge_version = merge.groups()
+    require(merge_index > copy_index and merge_pid == commits[1][1][2]
+            and merge_root == root and merge_version == publication[6],
+            "COW merge metadata did not identify the waiting writer and shared root")
     reports = events(re.compile(r"user: write_byte=0x([0-9a-f]+)"))
     exits = events(re.compile(r"process: exit pid=(\d+) status=(-?\d+)"))
     require([int(match[1], 16) for _, match in reports] == [ord("O"), ord("C")] and
@@ -740,6 +828,8 @@ def verify_cow_rendezvous(image, folder, qemu_monitor, wait_for, linker, *, epoc
                         for _, fault in faults[1:]],
         "first_commit_pid": int(copy[1]),
         "copies": len(copies),
+        "cow_merges": len(merges),
+        "cow_version": int(publication[6]),
         "reports": "OC",
         "free_pages": complete(2, lines, require),
     }
@@ -791,9 +881,11 @@ def verify_adverse_io(image, folder, qemu_monitor, wait_for, linker):
     directory = stat.S_IFDIR | 0o755
     regular = stat.S_IFREG | 0o644
     for case, fixture, defines, mode, memory in (
-        ("read-retry", "schedule", (), b"irq-deferred", 4),
+        ("read-retry", "schedule", ("FAULT_DURING_IO=1",), b"irq-deferred", 4),
         ("permanent-read-error", "schedule", ("PERMANENT_ERROR=1",), b"irq-deferred", 4),
         ("timeout", "schedule", ("HOLD_GATE=1",), b"irq-deferred", 4),
+        ("readonly", "schedule", ("CHECK_READONLY=1",), b"irq", 4),
+        ("mprotect", "threads", ("CHANGE=1", "CONCURRENT=1"), b"irq-deferred", 4),
         ("remap", "threads", ("CHANGE=2", "CONCURRENT=1"), b"irq-deferred", 4),
         ("pressure-reclaim", "pressure", ("RESERVED_FRAMES=2",), b"irq", 3),
     ):
@@ -808,7 +900,7 @@ def verify_adverse_io(image, folder, qemu_monitor, wait_for, linker):
         ]
         if fixture == "pressure":
             entries.append(("etc/clean-page", regular, bytes([0x79]) * 4096))
-        if case == "remap":
+        if fixture == "threads" or case == "read-retry":
             entries.append(("etc/observe-disk-gate", regular, b""))
         archive = fs_test.write_entries(folder / f"{name}.cpio", entries)
         disk = folder / f"{name}-data.img"
@@ -831,7 +923,11 @@ def verify_adverse_io(image, folder, qemu_monitor, wait_for, linker):
         trace.one(r"process: exit pid=1 status=0")
         free_pages = complete(2, lines, trace.require)
         if fixture == "pressure":
-            summary = swap_test.verify_pressure(trace)
+            summary = swap_test.verify_pressure(trace, direct_reclaim=case == "pressure-reclaim")
+        elif case == "readonly":
+            summary = swap_test.verify_readonly_swap(trace, concurrent=True)
+        elif case == "mprotect":
+            summary = verify_protected_swap_in(trace)
         elif case == "remap":
             summary = swap_test.verify_threads(trace)
             trace.ordered(
@@ -850,10 +946,68 @@ def verify_adverse_io(image, folder, qemu_monitor, wait_for, linker):
         expected_disk = bytes(32 * 512) + expected_page + bytes(24 * 512)
         trace.require(disk.read_bytes() == expected_disk, "swap-out wrote unexpected sector contents")
         trace.one(r"swap: out address=0x[0-9a-f]+ slot=0 .*")
-        trace.one(r"swap: (?:in address=0x[0-9a-f]+|discard) slot=0(?: writable=true)?")
+        trace.one(r"swap: (?:in address=0x[0-9a-f]+ slot=0 writable=(?:true|false)|discard slot=0)")
         results[name] = {"boot_sha256": sha256(boot.read_bytes()).hexdigest(),
                          "free_pages": free_pages, "occupied_swap_slots_after": 0, **summary}
     return results
+
+
+def verify_protected_swap_in(trace):
+    address = swap_test.ADDRESS
+    old = r"swap-in: request id=1 root-version=(\d+) incarnation=(\d+) joined=false"
+    new = r"swap-in: request id=2 root-version=(\d+) incarnation=(\d+) joined=false"
+    old_version, incarnation = map(int, trace.one(old).groups())
+    new_version, new_incarnation = map(int, trace.one(new).groups())
+    trace.require(incarnation > 0 and new_incarnation == incarnation and new_version == old_version + 1,
+                  "replacement ticket did not use the next version of the same address space")
+
+    protect = rf"vmem: protect root=(0x[0-9a-f]+) address={address} length=0x1000 prot=1"
+    changed = trace.one(protect)
+    root = changed[1]
+    publish_version = (rf"(?:smp-transaction: local-update root={root} version={new_version} op=protect"
+                       rf"|smp-transaction: publish root={root} id=\d+ version={new_version} targets=0x1 generation=\d+)")
+    release = r"ata-async: release ticket=2"
+    installed = rf"swap: in address={address} slot=0 writable=false"
+    completed = rf"swap-in: complete ticket=2 pid=2 address={address} slot=0 writable=false"
+    trace.ordered(
+        rf"swap-in: block ticket=1 pid=2 address={address} slot=0 root-version={old_version} joined=false",
+        old,
+        r"ata-async: issue ticket=1 lba=32 mode=deferred",
+        protect,
+        publish_version,
+        r"user: write_byte=0x50",
+        r"ata-async: release ticket=1",
+        r"ata-async: transfer ticket=1 lba=39 words=256",
+        rf"swap-in: cancel ticket=1 address={address} slot=0 reason=root-version",
+        rf"swap-in: stale ticket=1 pid=2 address={address} slot=0",
+        rf"swap-in: block ticket=2 pid=2 address={address} slot=0 root-version={new_version} joined=false",
+        new,
+        r"ata-async: issue ticket=2 lba=32 mode=deferred",
+        release,
+        r"ata-async: transfer ticket=2 lba=39 words=256",
+        installed,
+        completed,
+        r"user: write_byte=0x44",
+        rf"smp-concurrent: process page-fault cpu=1 pid=2 address={address} error=0x7",
+        r"process: fault pid=2 vector=14",
+        r"process: reap parent=1 pid=2 result=-5",
+    )
+    for ticket, boundary in ((1, changed), (2, trace.one(release))):
+        irqs = trace.events(rf"ata-async: irq ticket={ticket} status=0x[0-9a-f]+")
+        trace.require(sum(irq.start() < boundary.start() for irq in irqs) == 1,
+                      f"expected exactly one gated IRQ before advancing ticket {ticket}")
+        first_transfer = trace.one(rf"ata-async: transfer ticket={ticket} lba=32 words=256")
+        released = trace.one(rf"ata-async: release ticket={ticket}")
+        trace.require(released.start() < first_transfer.start(), f"ticket {ticket} transferred before gate release")
+        trace.sectors(ticket, swap_test.SWAP_SECTORS)
+    completions = trace.events(r"swap-in: complete ticket=(\d+) pid=(\d+) .* writable=(\w+)")
+    trace.require(all(event[1] == "2" and event[2] in ("2", "3") and event[3] == "false"
+                      for event in completions), "an obsolete ticket published a page")
+    trace.one(r"process: reap parent=1 pid=3 result=22")
+    trace.one(r"user: write_byte=0x54")
+    return {"request_tickets": [1, 2], "cancelled_ticket": 1, "installed_ticket": 2,
+            "root_incarnation": incarnation, "old_root_version": old_version,
+            "protected_root_version": new_version, "write_fault_error": 7}
 
 
 def verify_read_error(trace, case):
@@ -864,12 +1018,26 @@ def verify_read_error(trace, case):
         r"ata-async: release ticket=1"
     ]
     trace.ordered(
-        rf"swap-in: block ticket=1 pid=2 address={address} slot=0 joined=false",
+        rf"swap-in: block ticket=1 pid=2 address={address} slot=0(?: root-version=\d+)? joined=false",
         r"smp-concurrent: process block cpu=1 pid=2 reason=swap-in ticket=1",
         *interrupted,
         rf"swap-in: retry ticket=1 next=2 address={address} slot=0 result=-5",
     )
     errors = trace.values(r"ata: error lba=(\d+) status=0x[0-9a-f]+ error=0x[0-9a-f]+")
+    if case == "read-retry":
+        # The independent-root worker waits for the first IRQ before taking a
+        # demand-zero fault. Its store completes while the device gate is held.
+        roots = {match["pid"]: match["root"] for line in trace.report.splitlines()
+                 if (match := PROCESS_DISPATCH.fullmatch(line))}
+        trace.require(roots.get("2") is not None and roots.get("3") is not None
+                      and roots["2"] != roots["3"], "worker and reader shared a root")
+        first_irq = trace.events(r"ata-async: irq ticket=1 status=0x[0-9a-f]+")
+        fault = trace.one(r"smp-concurrent: process page-fault cpu=1 pid=3 address=0x60008000 error=0x6")
+        allocation = trace.one(r"vmem: commit pid=3 address=0x60008000 error=0x6 pages-before=\d+ pages-after=\d+")
+        resumed = trace.one(r"user: write_byte=0x42")
+        release = trace.one(r"ata-async: release ticket=1")
+        trace.require(first_irq and first_irq[0].start() < fault.start() < allocation.start()
+                      < resumed.start() < release.start(), "missing independent-root allocation while I/O was held")
     expected_errors = {"read-retry": ["35"], "permanent-read-error": ["35", "35"]}
     trace.require(errors == expected_errors.get(case, []), "wrong ATA read errors")
     trace.sectors(1, [] if timeout else [32, 33, 34])
@@ -892,4 +1060,5 @@ def verify_read_error(trace, case):
             r"process: reap parent=1 pid=2 result=0",
         )
     return {"read_error_lbas": list(map(int, errors)), "request_tickets": [1, 2], "timed_out": timeout,
-            "fault_cpu": 1, "wake_cpu": None if permanent else 1, "permanent_error": permanent}
+            "fault_cpu": 1, "wake_cpu": None if permanent else 1, "permanent_error": permanent,
+            "independent_root_fault_while_gated": case == "read-retry"}

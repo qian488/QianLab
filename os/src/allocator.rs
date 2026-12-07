@@ -3,9 +3,13 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::mem::{align_of, size_of};
 use core::ptr::null_mut;
 
-// QEMU's PC RAM above 1 MiB lies within the boot loader's identity mapping.
-const HEAP_START: usize = 0x100000;
-const HEAP_SIZE: usize = 0x100000;
+// The boot loader identity-maps the first 2 MiB. Reserve the first 128 KiB
+// above 1 MiB for the BSP stack and use the remaining space for the heap.
+pub(crate) const BSP_STACK_BASE: usize = 0x100000;
+pub(crate) const BSP_STACK_TOP: usize = BSP_STACK_BASE + 128 * 1024;
+pub(crate) const STACK_SENTINEL: u64 = 0x5149_414e_5354_414b;
+const HEAP_START: usize = BSP_STACK_TOP;
+const HEAP_SIZE: usize = 0x200000 - HEAP_START;
 
 #[repr(C, align(16))]
 struct FreeBlock {

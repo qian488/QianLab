@@ -19,6 +19,7 @@ const WAITING_ACK: u32 = 3;
 
 struct RootRecord {
     root: AtomicU64,
+    incarnation: AtomicU64,
     version: AtomicU64,
     transaction: AtomicU64,
     state: AtomicU32,
@@ -29,21 +30,31 @@ impl RootRecord {
     const fn new() -> Self {
         Self {
             root: AtomicU64::new(EMPTY),
+            incarnation: AtomicU64::new(0),
             version: AtomicU64::new(0),
             transaction: AtomicU64::new(0),
             state: AtomicU32::new(0),
             active: AtomicU32::new(0),
         }
     }
+
+    fn stamp(&self) -> (u64, u64) {
+        (
+            self.incarnation.load(Ordering::Relaxed),
+            self.version.load(Ordering::Acquire),
+        )
+    }
 }
 
 static DIRECTORY: [RootRecord; ROOTS] = [const { RootRecord::new() }; ROOTS];
 static NEXT_TRANSACTION: AtomicU64 = AtomicU64::new(0);
+static NEXT_INCARNATION: AtomicU64 = AtomicU64::new(1);
 
 #[derive(Clone, Copy)]
 pub(crate) struct Transaction {
     slot: usize,
     pub(crate) root: u64,
+    incarnation: u64,
     pub(crate) version: u64,
     pub(crate) id: u64,
 }
@@ -51,6 +62,7 @@ pub(crate) struct Transaction {
 pub(crate) fn reset() {
     for record in &DIRECTORY {
         record.root.store(EMPTY, Ordering::Release);
+        record.incarnation.store(0, Ordering::Relaxed);
         record.version.store(0, Ordering::Release);
         record.transaction.store(0, Ordering::Release);
         record.state.store(0, Ordering::Release);
@@ -60,50 +72,50 @@ pub(crate) fn reset() {
 }
 
 pub(crate) fn register(root: u64) -> Result<(), &'static str> {
-    if root == 0 || find(root).is_some() {
-        return if root == 0 {
-            Err("invalid address-space root")
-        } else {
-            Ok(())
-        };
+    if root == EMPTY {
+        return Err("invalid address-space root");
     }
-    for record in &DIRECTORY {
-        if record.root.load(Ordering::Acquire) == root {
-            return Ok(());
-        }
-        if record
-            .root
-            .compare_exchange(EMPTY, root, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            return Ok(());
-        }
+    if find(root).is_some() {
+        return Ok(());
     }
-    Err("address-space directory is full")
+    // RUNTIME serializes registration and final release while the scheduler runs.
+    let record = find(EMPTY).ok_or("address-space directory is full")?;
+    let incarnation = NEXT_INCARNATION.load(Ordering::Relaxed);
+    let next = incarnation
+        .checked_add(1)
+        .ok_or("address-space incarnation exhausted")?;
+    NEXT_INCARNATION.store(next, Ordering::Relaxed);
+    record.incarnation.store(incarnation, Ordering::Relaxed);
+    record.root.store(root, Ordering::Release);
+    writeln!(
+        Serial,
+        "smp-root: register root={root:#x} incarnation={incarnation}"
+    )
+    .ok();
+    Ok(())
+}
+
+pub(crate) fn unregister(root: u64) {
+    let Some(record) = find(root) else {
+        return;
+    };
+    assert!(record.active.load(Ordering::Acquire) == 0);
+    assert!(record.state.load(Ordering::Acquire) == 0);
+    let incarnation = record.incarnation.load(Ordering::Relaxed);
+    let version = record.version.swap(0, Ordering::Relaxed);
+    record.incarnation.store(0, Ordering::Relaxed);
+    record.root.store(EMPTY, Ordering::Release);
+    writeln!(
+        Serial,
+        "smp-root: retire root={root:#x} incarnation={incarnation} version={version}"
+    )
+    .ok();
 }
 
 pub(crate) fn enter(root: u64, cpu: usize) {
-    if root == 0 || cpu >= MAX_CPUS {
-        return;
-    }
-    if let Some(record) = find(root) {
-        record.active.fetch_or(1 << cpu, Ordering::AcqRel);
-        return;
-    }
-    for record in &DIRECTORY {
-        if record.root.load(Ordering::Acquire) == root {
-            record.active.fetch_or(1 << cpu, Ordering::AcqRel);
-            return;
-        }
-        if record
-            .root
-            .compare_exchange(EMPTY, root, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            record.active.store(1 << cpu, Ordering::Release);
-            return;
-        }
-    }
+    debug_assert!(cpu < MAX_CPUS);
+    let record = find(root).expect("dispatched address-space root was not registered");
+    record.active.fetch_or(1 << cpu, Ordering::AcqRel);
 }
 
 pub(crate) fn leave(root: u64, cpu: usize) {
@@ -143,6 +155,7 @@ pub(crate) fn begin(
     Ok(Transaction {
         slot: record_index(root).expect("registered address-space root"),
         root,
+        incarnation: record.incarnation.load(Ordering::Relaxed),
         version,
         id,
     })
@@ -150,6 +163,7 @@ pub(crate) fn begin(
 
 pub(crate) fn publish(transaction: Transaction, targets: u8, generation: u32) {
     let record = &DIRECTORY[transaction.slot];
+    assert!(record.incarnation.load(Ordering::Relaxed) == transaction.incarnation);
     record.version.store(transaction.version, Ordering::Release);
     record.state.store(
         if targets == 0 { PUBLISHED } else { WAITING_ACK },
@@ -166,6 +180,7 @@ pub(crate) fn publish(transaction: Transaction, targets: u8, generation: u32) {
 pub(crate) fn complete(transaction: Transaction, acknowledgements: u8) {
     let record = &DIRECTORY[transaction.slot];
     if record.root.load(Ordering::Acquire) != transaction.root
+        || record.incarnation.load(Ordering::Relaxed) != transaction.incarnation
         || record.transaction.load(Ordering::Acquire) != transaction.id
     {
         writeln!(
@@ -197,4 +212,58 @@ fn record_index(root: u64) -> Option<usize> {
     DIRECTORY
         .iter()
         .position(|record| record.root.load(Ordering::Acquire) == root)
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct RootSlot(u8);
+
+impl RootSlot {
+    pub(crate) fn find(root: u64) -> Option<(Self, (u64, u64))> {
+        let index = record_index(root)?;
+        Some((Self(index as u8), DIRECTORY[index].stamp()))
+    }
+
+    /// The caller holds the runtime lock across the lookup. The slot can
+    /// have been retired or reused between request creation and this check.
+    pub(crate) fn matches(self, root: u64, stamp: (u64, u64)) -> bool {
+        let record = &DIRECTORY[usize::from(self.0)];
+        record.root.load(Ordering::Acquire) == root && record.stamp() == stamp
+    }
+}
+
+pub(crate) fn version(root: u64) -> u64 {
+    stamp(root).1
+}
+
+pub(crate) fn stamp(root: u64) -> (u64, u64) {
+    find(root).map_or((0, 0), RootRecord::stamp)
+}
+
+/// Advance the root version for a page-table update that does not require a
+/// remote range shootdown. The process runtime already serializes these local
+/// updates, so a lightweight version bump is enough to invalidate older page
+/// fault requests.
+pub(crate) fn bump(root: u64, operation: &'static str) -> u64 {
+    let Some(record) = find(root) else {
+        return 0;
+    };
+    let version = loop {
+        let previous = record.version.load(Ordering::Acquire);
+        let next = previous
+            .checked_add(1)
+            .unwrap_or_else(|| panic!("address-space version exhausted"));
+        if record
+            .version
+            .compare_exchange(previous, next, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            break next;
+        }
+    };
+    writeln!(
+        Serial,
+        "smp-transaction: local-update root={root:#x} version={version} op={operation}"
+    )
+    .ok();
+    version
 }

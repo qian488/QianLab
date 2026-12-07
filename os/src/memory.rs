@@ -1,5 +1,7 @@
+use alloc::sync::Arc;
 use core::arch::{asm, x86_64::__cpuid};
 use core::fmt::Write;
+use core::mem::{self, MaybeUninit};
 use core::ptr::{read_volatile, write_volatile};
 #[cfg(smp_lab)]
 use core::sync::atomic::AtomicBool;
@@ -7,15 +9,15 @@ use core::sync::atomic::AtomicBool;
 use core::sync::atomic::AtomicU32;
 use core::sync::atomic::{AtomicU64, Ordering};
 
-use crate::{ata::Disk, Serial};
+use crate::{ata::Disk, process, spin::SpinLock, user::Task, vmem, Serial};
 
 mod backings;
 mod regions;
 mod shared;
-use backings::Backings;
 pub(crate) use backings::{BackingId, PAGES_PER_BACKING};
+use backings::{Backings, ResidentPage};
 pub(crate) use regions::PAGE_SIZE;
-use regions::{Cursor, Regions, FIRST_FREE, HANDOFF_SIZE};
+use regions::{Cursor, Region, Regions, FIRST_FREE, HANDOFF_SIZE};
 use shared::SharedFrames;
 
 const HANDOFF_ADDRESS: usize = 0x5000;
@@ -56,7 +58,55 @@ struct Table([u64; 512]);
 
 static mut BOOTSTRAP_TABLES: [Table; TABLE_COUNT] = [Table([0; 512]); TABLE_COUNT];
 
-struct Frame(u64);
+pub(crate) struct Frame(u64);
+
+impl Frame {
+    fn copy_page_data(&mut self, data: &[u8]) {
+        assert!(data.len() <= PAGE_SIZE as usize);
+        // The new frame has no cache or user alias until publication.
+        unsafe {
+            let pointer = direct_pointer(self.0);
+            core::ptr::copy_nonoverlapping(data.as_ptr(), pointer, data.len());
+            pointer
+                .add(data.len())
+                .write_bytes(0, PAGE_SIZE as usize - data.len());
+        }
+    }
+}
+
+struct FileAliases<'a> {
+    pages: [MaybeUninit<(&'a UserRoot, u64)>; process::CAPACITY * vmem::RANGE_LIMIT],
+    count: usize,
+    flags: u64,
+}
+
+impl<'a> FileAliases<'a> {
+    fn new() -> Self {
+        Self {
+            pages: [MaybeUninit::uninit(); process::CAPACITY * vmem::RANGE_LIMIT],
+            count: 0,
+            flags: 0,
+        }
+    }
+
+    fn reset(&mut self) {
+        self.count = 0;
+        self.flags = 0;
+    }
+
+    fn push(&mut self, root: &'a UserRoot, address: u64, entry: u64) {
+        self.pages[self.count].write((root, address));
+        self.count += 1;
+        self.flags |= entry;
+    }
+
+    fn iter(&self) -> impl ExactSizeIterator<Item = (&'a UserRoot, u64)> + '_ {
+        self.pages[..self.count].iter().map(|page| {
+            // Only push advances count, after initializing the new alias.
+            unsafe { *page.assume_init_ref() }
+        })
+    }
+}
 
 #[cfg(smp_lab)]
 const FRAME_BATCH_CAPACITY: usize = 16;
@@ -163,10 +213,92 @@ impl SwapKey {
     }
 }
 
+#[cfg(smp_scheduler_lab)]
+#[must_use = "initialize a frame and finish its swap transaction"]
+pub(crate) struct PreparedSwapPage {
+    key: SwapKey,
+}
+
+#[cfg(smp_scheduler_lab)]
+#[must_use = "install or release the initialized frame"]
+pub(crate) struct CopiedSwapPage {
+    key: SwapKey,
+    frame: Frame,
+}
+
+#[cfg(smp_scheduler_lab)]
+impl PreparedSwapPage {
+    pub(crate) fn from_read(key: SwapKey) -> Self {
+        Self { key }
+    }
+
+    pub(crate) fn copy(self, mut frame: Frame, data: &[u8; PAGE_SIZE as usize]) -> CopiedSwapPage {
+        frame.copy_page_data(data);
+        CopiedSwapPage {
+            key: self.key,
+            frame,
+        }
+    }
+}
+
+#[cfg(smp_scheduler_lab)]
+#[must_use = "initialize a frame for the file page"]
+pub(crate) struct PreparedDiskFilePage {
+    backing: BackingId,
+    offset: usize,
+}
+
+#[cfg(smp_scheduler_lab)]
+#[must_use = "map or release the initialized file frame"]
+pub(crate) struct CopiedDiskFilePage {
+    backing: BackingId,
+    offset: usize,
+    frame: Frame,
+}
+
+#[cfg(smp_scheduler_lab)]
+impl PreparedDiskFilePage {
+    pub(crate) fn copy(self, mut frame: Frame, data: &[u8]) -> CopiedDiskFilePage {
+        frame.copy_page_data(data);
+        CopiedDiskFilePage {
+            backing: self.backing,
+            offset: self.offset,
+            frame,
+        }
+    }
+}
+
+enum BackingPageSource<'a> {
+    CachedOrInMemory,
+    Disk(&'a [u8]),
+    #[cfg(smp_scheduler_lab)]
+    Prepared(&'a mut Option<Frame>),
+}
+
+#[derive(Default)]
+struct FrameList(u64);
+
+impl FrameList {
+    fn pop(&mut self) -> Option<Frame> {
+        let physical = self.0;
+        if physical == 0 {
+            return None;
+        }
+        // An unused frame stores the address of the next unused frame.
+        self.0 = unsafe { direct_pointer(physical).cast::<u64>().read() };
+        Some(Frame(physical))
+    }
+
+    fn push(&mut self, frame: Frame) {
+        unsafe { direct_pointer(frame.0).cast::<u64>().write(self.0) };
+        self.0 = frame.0;
+    }
+}
+
 struct Frames {
     regions: Regions,
     cursor: Cursor,
-    free_head: u64,
+    free: FrameList,
     available: usize,
 }
 
@@ -181,33 +313,87 @@ impl Frames {
         Self {
             regions,
             cursor,
-            free_head: 0,
+            free: FrameList::default(),
             available,
         }
     }
 
     fn allocate(&mut self) -> Result<Frame, &'static str> {
-        let physical = if self.free_head != 0 {
-            let physical = self.free_head;
-            // The released frame holds the address of the next one in the free list.
-            self.free_head = unsafe { (direct_pointer(physical) as *const u64).read() };
-            physical
-        } else {
-            self.cursor.take(&self.regions).ok_or(OUT_OF_FRAMES)?
-        };
+        let frame = self
+            .free
+            .pop()
+            .or_else(|| self.cursor.take(&self.regions).map(Frame))
+            .ok_or(OUT_OF_FRAMES)?;
         self.available -= 1;
-        Ok(Frame(physical))
+        Ok(frame)
     }
 
     fn release(&mut self, frame: Frame) {
-        unsafe { (direct_pointer(frame.0) as *mut u64).write(self.free_head) };
-        self.free_head = frame.0;
+        self.free.push(frame);
         self.available += 1;
     }
 }
 
+#[derive(Clone)]
+pub(crate) struct FrameAllocator(Arc<SpinLock<Frames>>);
+
+impl FrameAllocator {
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) const LOCKED_MAPPING_RESERVE: usize = 3;
+
+    fn new(regions: Regions) -> Self {
+        Self(Arc::new(SpinLock::new(Frames::new(regions))))
+    }
+
+    fn region(&self, index: usize) -> Option<Region> {
+        self.0.lock().regions.as_slice().get(index).copied()
+    }
+
+    fn available(&self) -> usize {
+        self.0.lock().available
+    }
+
+    fn allocate(&self) -> Result<Frame, &'static str> {
+        self.0.lock().allocate()
+    }
+
+    /// Reserve a data frame without entering RUNTIME. Preserve enough frames
+    /// for one guarded user mapping to allocate its data and two levels.
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn try_allocate_data(&self) -> Option<Frame> {
+        let mut frames = self.0.try_lock()?;
+        if frames.available <= Self::LOCKED_MAPPING_RESERVE {
+            return None;
+        }
+        frames.allocate().ok()
+    }
+
+    pub(crate) fn release(&self, frame: Frame) {
+        self.0.lock().release(frame);
+    }
+
+    fn reserve(&self, count: usize) -> Result<FrameList, ()> {
+        let mut reserved = FrameList::default();
+        if count == 0 {
+            return Ok(reserved);
+        }
+        let mut frames = self.0.lock();
+        if count > frames.available {
+            return Err(());
+        }
+        for _ in 0..count {
+            reserved.push(
+                frames
+                    .allocate()
+                    .expect("available frames counted under lock"),
+            );
+        }
+        Ok(reserved)
+    }
+}
+
 pub struct Memory {
-    frames: Frames,
+    frames: FrameAllocator,
     #[cfg(smp_lab)]
     frame_caches: [FrameCache; FRAME_CACHE_COUNT],
     shared_frames: SharedFrames,
@@ -218,6 +404,14 @@ pub struct Memory {
     nx_enabled: bool,
     swap: [Option<Swapped>; SWAP_SLOTS],
     swap_generation: u64,
+    swap_read_pin: Option<SwapKey>,
+}
+
+#[derive(Clone, Copy)]
+pub(crate) struct CleanupInventory {
+    pub(crate) swap_slots: usize,
+    pub(crate) swap_pins: usize,
+    pub(crate) resident_cache: usize,
 }
 
 pub struct UserRoot {
@@ -281,6 +475,37 @@ pub(crate) struct UserPageReplacement {
 }
 
 #[cfg(smp_scheduler_lab)]
+#[must_use = "finish or cancel the pinned COW request"]
+pub(crate) struct PreparedCowCopy {
+    root: u64,
+    address: u64,
+    entry: u64,
+    pages_before: usize,
+}
+
+#[cfg(smp_scheduler_lab)]
+#[must_use = "finish or discard the copied page"]
+pub(crate) struct CopiedCowPage(PreparedCowCopy, Frame);
+
+#[cfg(smp_scheduler_lab)]
+impl PreparedCowCopy {
+    /// # Safety
+    /// Keep the source root quiesced until the copy finishes. The extra frame
+    /// reference prevents private mappings in other roots from promoting the
+    /// source frame to writable, and the replacement has no mappings yet.
+    pub(crate) unsafe fn copy(self, replacement: Frame) -> CopiedCowPage {
+        unsafe {
+            core::ptr::copy_nonoverlapping(
+                direct_pointer(self.entry & PAGE_ADDRESS),
+                direct_pointer(replacement.0),
+                PAGE_SIZE as usize,
+            );
+        }
+        CopiedCowPage(self, replacement)
+    }
+}
+
+#[cfg(smp_scheduler_lab)]
 impl UserPageReplacement {
     /// # Safety
     /// The caller must retain the root and page tables, and must be the sole
@@ -304,6 +529,19 @@ impl UserRoot {
     }
 }
 
+#[cfg(smp_scheduler_lab)]
+#[must_use = "publish or release the initialized page"]
+pub(crate) struct ZeroedAnonymousPage(Frame);
+
+#[cfg(smp_scheduler_lab)]
+impl ZeroedAnonymousPage {
+    pub(crate) fn zero(frame: Frame) -> Self {
+        // The reserved frame is owned by this request and has no user alias.
+        unsafe { direct_pointer(frame.0).write_bytes(0, PAGE_SIZE as usize) };
+        Self(frame)
+    }
+}
+
 pub fn init() -> Result<Memory, &'static str> {
     if read_cr3() != BOOT_ROOT {
         return Err("memory manager already initialized");
@@ -313,7 +551,7 @@ pub fn init() -> Result<Memory, &'static str> {
         unsafe { core::slice::from_raw_parts(HANDOFF_ADDRESS as *const u8, HANDOFF_SIZE) };
     let regions = Regions::parse(handoff, physical_limit)?;
     let mut memory = Memory {
-        frames: Frames::new(regions),
+        frames: FrameAllocator::new(regions),
         #[cfg(smp_lab)]
         frame_caches: [const { FrameCache::empty() }; FRAME_CACHE_COUNT],
         shared_frames: SharedFrames::default(),
@@ -324,12 +562,15 @@ pub fn init() -> Result<Memory, &'static str> {
         nx_enabled: nx,
         swap: [None; SWAP_SLOTS],
         swap_generation: 0,
+        swap_read_pin: None,
     };
     memory.root = memory.allocate_table()?.0;
     memory.map(memory.root, 0, 0, WRITABLE | HUGE)?;
     // Each complete 2 MiB block can use a directory entry. Fragments retain their exact 4 KiB bounds.
-    for index in 0..memory.frames.regions.as_slice().len() {
-        let region = memory.frames.regions.as_slice()[index];
+    for index in 0.. {
+        let Some(region) = memory.frames.region(index) else {
+            break;
+        };
         let mut physical = region.start;
         while physical < region.end {
             let large = physical.is_multiple_of(LARGE_SIZE) && region.end - physical >= LARGE_SIZE;
@@ -366,6 +607,11 @@ pub fn init() -> Result<Memory, &'static str> {
 }
 
 impl Memory {
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn frame_allocator(&self) -> FrameAllocator {
+        self.frames.clone()
+    }
+
     #[cfg(smp_lab)]
     pub(crate) fn smp_map_page(&mut self, address: u64) -> Result<u64, &'static str> {
         let frame = self.frames.allocate()?;
@@ -516,7 +762,7 @@ impl Memory {
                 .iter()
                 .map(|cache| cache.len)
                 .sum::<usize>(),
-            self.frames.available,
+            self.frames.available(),
         )
         .ok();
     }
@@ -687,7 +933,7 @@ impl Memory {
     pub fn available_pages(&self) -> usize {
         #[cfg(smp_lab)]
         {
-            self.frames.available
+            self.frames.available()
                 + self
                     .frame_caches
                     .iter()
@@ -696,7 +942,15 @@ impl Memory {
         }
         #[cfg(not(smp_lab))]
         {
-            self.frames.available
+            self.frames.available()
+        }
+    }
+
+    pub(crate) fn cleanup_inventory(&self) -> CleanupInventory {
+        CleanupInventory {
+            swap_slots: self.swap.iter().flatten().count(),
+            swap_pins: usize::from(self.swap_read_pin.is_some()),
+            resident_cache: self.backings.resident.len(),
         }
     }
 
@@ -765,17 +1019,6 @@ impl Memory {
         writable: bool,
         executable: bool,
     ) -> Result<*mut u8, &'static str> {
-        self.map_initialized_user_page(root, address, writable, executable, None)
-    }
-
-    fn map_initialized_user_page(
-        &mut self,
-        root: &UserRoot,
-        address: u64,
-        writable: bool,
-        executable: bool,
-        data: Option<&[u8; PAGE_SIZE as usize]>,
-    ) -> Result<*mut u8, &'static str> {
         if !(ALIAS_A..USER_END).contains(&address) || !address.is_multiple_of(PAGE_SIZE) {
             return Err("user page address outside the private mapping range");
         }
@@ -791,13 +1034,7 @@ impl Memory {
         }
         let frame = self.frames.allocate()?;
         let pointer = direct_pointer(frame.0);
-        unsafe {
-            if let Some(data) = data {
-                pointer.cast::<[u8; PAGE_SIZE as usize]>().write(*data);
-            } else {
-                pointer.write_bytes(0, PAGE_SIZE as usize);
-            }
-        }
+        unsafe { pointer.write_bytes(0, PAGE_SIZE as usize) };
         if let Err(error) = self.map(root.physical_address(), address, frame.0, flags) {
             self.frames.release(frame);
             return Err(error);
@@ -806,6 +1043,30 @@ impl Memory {
             invalidate(address);
         }
         Ok(pointer)
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn finish_anonymous_page(
+        &mut self,
+        root: &UserRoot,
+        address: u64,
+        writable: Option<bool>,
+        ZeroedAnonymousPage(frame): ZeroedAnonymousPage,
+    ) -> bool {
+        if let Some(writable) = writable.filter(|_| self.nx_enabled) {
+            let flags = USER | NX | if writable { WRITABLE } else { 0 };
+            if self
+                .map(root.physical_address(), address, frame.0, flags)
+                .is_ok()
+            {
+                if read_cr3() == root.physical_address() {
+                    invalidate(address);
+                }
+                return true;
+            }
+        }
+        self.frames.release(frame);
+        false
     }
 
     pub(crate) fn fork_user_root(
@@ -888,8 +1149,92 @@ impl Memory {
         if entry & COW == 0 {
             return Ok(false);
         }
-        self.make_cow_writable(root, pid, address, slot, "write")?;
+        self.make_cow_writable(root, pid, address, slot, "write", FrameAllocator::allocate)?;
         Ok(true)
+    }
+
+    /// Pin the source while the runtime owns the quiesced root.
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn prepare_cow_copy(
+        &mut self,
+        root: &UserRoot,
+        address: u64,
+    ) -> Option<PreparedCowCopy> {
+        let root = root.physical_address();
+        let address = address & !(PAGE_SIZE - 1);
+        let slot = self.user_leaf_slot(root, address, true)?;
+        let entry = unsafe { AtomicU64::from_ptr(slot) }.load(Ordering::Relaxed);
+        let physical = entry & PAGE_ADDRESS;
+        if entry & (PRESENT | USER | COW | WRITABLE | SHARED) != PRESENT | USER | COW
+            || !self.shared_frames.contains(physical)
+        {
+            return None;
+        }
+        let pages_before = self.available_pages();
+        self.shared_frames.retain(physical).ok()?;
+        Some(PreparedCowCopy {
+            root,
+            address,
+            entry,
+            pages_before,
+        })
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn cancel_cow_copy(&mut self, prepared: PreparedCowCopy) {
+        self.release_user_frame(Frame(prepared.entry & PAGE_ADDRESS));
+    }
+
+    /// Revalidate the leaf while the runtime still owns the quiesced root.
+    /// The caller may discard the copy after a root-version or task change.
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn finish_cow_copy(
+        &mut self,
+        root: &UserRoot,
+        pid: u64,
+        copied: CopiedCowPage,
+        publish: bool,
+    ) -> bool {
+        let CopiedCowPage(
+            PreparedCowCopy {
+                root: prepared_root,
+                address,
+                entry,
+                pages_before,
+            },
+            replacement,
+        ) = copied;
+        let source = entry & PAGE_ADDRESS;
+        // Another root may have dropped its mapping during the copy. When
+        // the only references are this mapping and our pin, keep the source.
+        let reuse = self.shared_frames.references(source) == 2;
+        let target = if reuse { source } else { replacement.0 };
+        let installed = publish
+            && root.physical_address() == prepared_root
+            && self
+                .user_leaf_slot(prepared_root, address, true)
+                .is_some_and(|slot| {
+                    let new_entry = target | (entry & !(PAGE_ADDRESS | COW)) | WRITABLE;
+                    unsafe { AtomicU64::from_ptr(slot) }
+                        .compare_exchange(entry, new_entry, Ordering::AcqRel, Ordering::Relaxed)
+                        .is_ok()
+                });
+        if installed && read_cr3() == prepared_root {
+            invalidate(address);
+        }
+        if installed && !reuse {
+            // The mapping gave up its source reference for the replacement.
+            self.release_user_frame(Frame(source));
+        } else {
+            self.frames.release(replacement);
+        }
+        self.release_user_frame(Frame(source));
+        if installed {
+            let mode = if reuse { "reuse" } else { "copy" };
+            let pages_after = self.available_pages();
+            writeln!(Serial, "cow: write pid={pid} address={address:#x} mode={mode} pages-before={pages_before} pages-after={pages_after}").ok();
+        }
+        installed
     }
 
     fn make_cow_writable(
@@ -899,12 +1244,13 @@ impl Memory {
         address: u64,
         slot: *mut u64,
         event: &str,
+        replacement: impl FnOnce(&FrameAllocator) -> Result<Frame, &'static str>,
     ) -> Result<(), &'static str> {
         let entry = unsafe { slot.read() };
         let physical = entry & PAGE_ADDRESS;
         let before = self.available_pages();
         let (replacement, mode) = if self.shared_frames.contains(physical) {
-            let frame = self.frames.allocate()?;
+            let frame = replacement(&self.frames)?;
             unsafe {
                 core::ptr::copy_nonoverlapping(
                     direct_pointer(physical),
@@ -1023,7 +1369,7 @@ impl Memory {
         &mut self,
         id: BackingId,
         offset: usize,
-        roots: impl Iterator<Item = &'a UserRoot> + Clone,
+        spaces: impl Iterator<Item = &'a Task>,
     ) -> bool {
         let Some(frame) = self
             .backings
@@ -1036,66 +1382,147 @@ impl Memory {
         else {
             return false;
         };
-        let (aliases, flags) = self.file_aliases(frame, roots.clone());
-        if flags & DIRTY != 0 {
+        let mut aliases = FileAliases::new();
+        self.collect_file_aliases(id, offset, frame, spaces, &mut aliases);
+        if aliases.flags & DIRTY != 0 {
             writeln!(Serial, "page-cache: skip-dirty id={id} offset={offset}").ok();
             return false;
         }
-        if self.shared_frames.references(frame) != aliases + 1 {
+        if !self.complete_file_aliases(frame, &aliases) {
             return false;
         }
-        for root in roots {
-            loop {
-                let alias = self.private_page_slots(root).find_map(|(address, pte)| {
-                    (unsafe { pte.read() } & PAGE_ADDRESS == frame).then_some(address)
-                });
-                let Some(address) = alias else {
-                    break;
-                };
-                self.unmap_user_page(root, address);
-                writeln!(
-                    Serial,
-                    "page-cache: unmap root={:#x} address={address:#x} frame={frame:#x}",
-                    root.physical_address()
-                )
-                .ok();
-            }
+        let frame = self.take_clean_file_page(id, offset, frame, aliases.iter());
+        self.frames.release(frame);
+        true
+    }
+
+    fn take_clean_file_page<'a>(
+        &mut self,
+        id: BackingId,
+        offset: usize,
+        frame: u64,
+        aliases: impl ExactSizeIterator<Item = (&'a UserRoot, u64)>,
+    ) -> Frame {
+        #[cfg(smp_performance_lab)]
+        let count = aliases.len() as u64;
+        #[cfg(smp_performance_lab)]
+        crate::smp::performance::event("file-reclaim-selected", 0, frame, count);
+        for (root, address) in aliases {
+            assert!(self.unmap_user_page(root, address));
+            writeln!(
+                Serial,
+                "page-cache: unmap root={:#x} address={address:#x} frame={frame:#x}",
+                root.physical_address()
+            )
+            .ok();
         }
+        self.take_unmapped_file_page(
+            offset,
+            frame,
+            #[cfg(smp_performance_lab)]
+            count,
+            |backings| backings.take_frame(id, offset),
+        )
+    }
+
+    fn take_unmapped_file_page(
+        &mut self,
+        offset: usize,
+        frame: u64,
+        #[cfg(smp_performance_lab)] count: u64,
+        take_frame: impl FnOnce(&mut Backings) -> Option<u64>,
+    ) -> Frame {
+        #[cfg(smp_performance_lab)]
+        crate::smp::performance::event("file-reclaim-unmapped", 0, frame, count);
         assert!(!self.shared_frames.contains(frame));
-        self.backings.take_frame(id, offset);
-        self.frames.release(Frame(frame));
+        #[cfg(smp_performance_lab)]
+        let start = crate::smp::performance::trace_timestamp();
+        let backing_frame = take_frame(&mut self.backings);
+        #[cfg(smp_performance_lab)]
+        crate::smp::performance::trace_elapsed("file-reclaim-backing", 0, frame, start);
+        assert_eq!(backing_frame, Some(frame));
         writeln!(
             Serial,
             "page-cache: reclaim frame={frame:#x} offset={offset}"
         )
         .ok();
-        true
+        Frame(frame)
     }
 
-    fn file_aliases<'a>(
+    fn collect_file_aliases<'a>(
         &self,
+        id: BackingId,
+        offset: usize,
         frame: u64,
-        roots: impl Iterator<Item = &'a UserRoot>,
-    ) -> (usize, u64) {
-        roots
-            .flat_map(|root| self.private_page_slots(root))
-            .filter_map(|(_, pte)| {
+        spaces: impl Iterator<Item = &'a Task>,
+        aliases: &mut FileAliases<'a>,
+    ) {
+        aliases.reset();
+        for task in spaces {
+            let root = task.user_root();
+            task.for_each_file_page_address(id, offset, |address| {
+                let Some(pte) = self.user_leaf_slot(root.physical_address(), address, false) else {
+                    return;
+                };
                 let entry = unsafe { pte.read() };
-                (entry & PAGE_ADDRESS == frame).then_some(entry)
-            })
-            .fold((0, 0), |(count, flags), entry| (count + 1, flags | entry))
+                if entry & (PAGE_ADDRESS | PRESENT | USER) == frame | PRESENT | USER {
+                    aliases.push(root, address, entry);
+                }
+            });
+        }
     }
 
-    fn clear_file_accessed<'a>(&self, frame: u64, roots: impl Iterator<Item = &'a UserRoot>) {
+    fn collect_resident_aliases<'a>(
+        &self,
+        page: ResidentPage,
+        spaces: impl Iterator<Item = &'a Task> + Clone,
+        aliases: &mut FileAliases<'a>,
+    ) {
+        if let Some((root, entry)) = self.hinted_file_alias(page, spaces.clone()) {
+            aliases.reset();
+            aliases.push(root, page.mapped_address, entry);
+            return;
+        }
+        self.collect_file_aliases(page.id, page.offset, page.frame, spaces, aliases);
+    }
+
+    fn hinted_file_alias<'a>(
+        &self,
+        page: ResidentPage,
+        spaces: impl Iterator<Item = &'a Task>,
+    ) -> Option<(&'a UserRoot, u64)> {
+        // At two references the cache owns one and there can be one live
+        // alias. Recover the root only from the scheduler's quiesced set.
+        if self.shared_frames.references(page.frame) != 2 {
+            return None;
+        }
+        let root = spaces
+            .map(Task::user_root)
+            .find(|root| root.physical_address() == page.mapped_root)?;
+        let pte = self.user_leaf_slot(root.physical_address(), page.mapped_address, false)?;
+        let entry = unsafe { AtomicU64::from_ptr(pte) }.load(Ordering::Relaxed);
+        (entry & (PAGE_ADDRESS | PRESENT | USER) == page.frame | PRESENT | USER)
+            .then_some((root, entry))
+    }
+
+    fn complete_file_aliases(&self, frame: u64, aliases: &FileAliases<'_>) -> bool {
+        // The cache owns one reference. Extra references can belong to active
+        // roots or pending retirements that the caller has excluded.
+        self.shared_frames.references(frame) == aliases.count + 1
+    }
+
+    fn clear_file_accessed(&self, aliases: &FileAliases<'_>) {
         let active = read_cr3();
-        for root in roots {
-            for (address, pte) in self.private_page_slots(root) {
-                let entry = unsafe { pte.read() };
-                if entry & PAGE_ADDRESS == frame && entry & ACCESSED != 0 {
-                    unsafe { pte.write(entry & !ACCESSED) };
-                    if root.physical_address() == active {
-                        invalidate(address);
-                    }
+        for (root, address) in aliases.iter() {
+            let root = root.physical_address();
+            let pte = self
+                .user_leaf_slot(root, address, false)
+                .expect("validated file alias");
+            let entry = unsafe { pte.read() };
+            if entry & ACCESSED != 0 {
+                unsafe { pte.write(entry & !ACCESSED) };
+                if root == active {
+                    invalidate(address);
                 }
             }
         }
@@ -1103,42 +1530,52 @@ impl Memory {
 
     pub(crate) fn reclaim_one_file_page<'a>(
         &mut self,
-        roots: impl Iterator<Item = &'a UserRoot> + Clone,
+        spaces: impl Iterator<Item = &'a Task> + Clone,
         policy: ReclaimPolicy,
         protected_frame: Option<u64>,
     ) -> bool {
+        let mut first = FileAliases::new();
+        let mut second = FileAliases::new();
+        let mut selected = &mut first;
         let candidate = match policy {
-            ReclaimPolicy::Fixed | ReclaimPolicy::Fifo => self
-                .backings
-                .resident
-                .iter()
-                .filter(|page| {
-                    if Some(page.frame) == protected_frame {
-                        return false;
+            ReclaimPolicy::Fixed | ReclaimPolicy::Fifo => {
+                let mut probe = &mut second;
+                let mut candidate = None;
+                let mut best_key = None;
+                for page in self.backings.resident.iter().copied() {
+                    let key = match policy {
+                        ReclaimPolicy::Fixed => (page.id.get(), page.offset),
+                        _ => (page.admission, 0),
+                    };
+                    if Some(page.frame) == protected_frame
+                        || best_key.is_some_and(|best| key >= best)
+                    {
+                        continue;
                     }
-                    let (aliases, flags) = self.file_aliases(page.frame, roots.clone());
-                    flags & DIRTY == 0 && self.shared_frames.references(page.frame) == aliases + 1
-                })
-                .min_by_key(|page| match policy {
-                    ReclaimPolicy::Fixed => (page.id.get(), page.offset),
-                    _ => (page.admission, 0),
-                })
-                .copied(),
+                    self.collect_resident_aliases(page, spaces.clone(), probe);
+                    if probe.flags & DIRTY == 0 && self.complete_file_aliases(page.frame, probe) {
+                        candidate = Some(page);
+                        best_key = Some(key);
+                        mem::swap(&mut selected, &mut probe);
+                    }
+                }
+                candidate
+            }
             ReclaimPolicy::Clock => {
                 let mut candidate = None;
                 // The second pass can select pages that received a second chance.
                 for _ in 0..2 * self.backings.resident.len() {
                     let page = self.backings.resident[0];
                     if Some(page.frame) != protected_frame {
-                        let (aliases, flags) = self.file_aliases(page.frame, roots.clone());
-                        if flags & DIRTY == 0
-                            && self.shared_frames.references(page.frame) == aliases + 1
+                        self.collect_resident_aliases(page, spaces.clone(), selected);
+                        if selected.flags & DIRTY == 0
+                            && self.complete_file_aliases(page.frame, selected)
                         {
-                            if flags & ACCESSED == 0 {
+                            if selected.flags & ACCESSED == 0 {
                                 candidate = Some(page);
                                 break;
                             }
-                            self.clear_file_accessed(page.frame, roots.clone());
+                            self.clear_file_accessed(selected);
                         }
                     }
                     self.backings.resident.rotate_left(1);
@@ -1146,7 +1583,60 @@ impl Memory {
                 candidate
             }
         };
-        candidate.is_some_and(|page| self.reclaim_file_page(page.id, page.offset, roots))
+        let Some(page) = candidate else {
+            return false;
+        };
+        let frame = self.take_clean_file_page(page.id, page.offset, page.frame, selected.iter());
+        self.frames.release(frame);
+        true
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    fn fixed_swap_reclaim_candidate(&self, key: SwapKey) -> Option<ResidentPage> {
+        if !self.direct_active
+            || self.swap_read_pin != Some(key)
+            || self.backings.resident.len() != 1
+            || self.frames.available() != 0
+        {
+            return None;
+        }
+        Some(self.backings.resident[0])
+    }
+
+    /// Try the sole Fixed-policy candidate after validating the live swap
+    /// key and quiescing the swap-in task's address space in this lock hold.
+    /// The returned frame has no user or cache owner.
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn take_fixed_swap_reclaim(&mut self, task: &Task, key: SwapKey) -> Option<Frame> {
+        let page = self.fixed_swap_reclaim_candidate(key)?;
+        let root = task.user_root();
+        if page.mapped_root != root.physical_address()
+            || self.shared_frames.references(page.frame) != 2
+        {
+            return None;
+        }
+        // Reject conflicts before removing the donor mapping. Ordinary
+        // installs check the target leaf when they publish the new PTE.
+        if self.user_page_present(root, key.address) {
+            return None;
+        }
+        let address = page.mapped_address;
+        let detached = self.detach_user_page(root, address, Some(page.frame))?;
+        self.release_unmapped_user_page(root, address, detached);
+        writeln!(
+            Serial,
+            "page-cache: unmap root={:#x} address={address:#x} frame={:#x}",
+            root.physical_address(),
+            page.frame
+        )
+        .ok();
+        Some(self.take_unmapped_file_page(
+            page.offset,
+            page.frame,
+            #[cfg(smp_performance_lab)]
+            1,
+            |backings| backings.take_only_resident_frame(page),
+        ))
     }
 
     fn swap_slot(&self, root: &UserRoot, address: u64) -> Option<usize> {
@@ -1177,12 +1667,40 @@ impl Memory {
             })
     }
 
+    pub(crate) fn pin_swap_read(&mut self, key: SwapKey) {
+        // A mapping may disappear before its ATA completion. Keep the slot
+        // unavailable to new writes while the device still owns the read.
+        assert!(self.swap_read_pin.is_none() && self.swap_key_is_live(key));
+        self.swap_read_pin = Some(key);
+        writeln!(
+            Serial,
+            "swap: pin-read slot={} address={:#x} generation={}",
+            key.slot, key.address, key.generation
+        )
+        .ok();
+    }
+
+    pub(crate) fn unpin_swap_read(&mut self, key: SwapKey) {
+        assert!(self.swap_read_pin == Some(key));
+        self.swap_read_pin = None;
+        writeln!(
+            Serial,
+            "swap: unpin-read slot={} address={:#x} generation={}",
+            key.slot, key.address, key.generation
+        )
+        .ok();
+    }
+
+    fn swap_slot_occupied(&self, slot: usize) -> bool {
+        self.swap[slot].is_some() || self.swap_read_pin.is_some_and(|key| key.slot == slot)
+    }
+
     pub(crate) fn swap_lba_occupied(&self, lba: u64) -> bool {
         let Some(offset) = lba.checked_sub(SWAP_LBA) else {
             return false;
         };
         let slot = offset / SWAP_SECTORS;
-        slot < SWAP_SLOTS as u64 && self.swap[slot as usize].is_some()
+        slot < SWAP_SLOTS as u64 && self.swap_slot_occupied(slot as usize)
     }
 
     pub(crate) fn swap_out_page(
@@ -1198,7 +1716,9 @@ impl Memory {
         if self.shared_frames.contains(frame) {
             return Err(-16);
         }
-        let slot = self.swap.iter().position(Option::is_none).ok_or(-28)?;
+        let slot = (0..SWAP_SLOTS)
+            .find(|&slot| !self.swap_slot_occupied(slot))
+            .ok_or(-28)?;
         let generation = self.swap_generation.checked_add(1).ok_or(-75)?;
         let data = unsafe { &*direct_pointer(frame).cast::<[[u8; 512]; 8]>() };
         for (sector, bytes) in data.iter().enumerate() {
@@ -1275,15 +1795,88 @@ impl Memory {
 
     pub(crate) fn install_swap_page(
         &mut self,
-        root: &UserRoot,
+        task: &Task,
         key: SwapKey,
         writable: bool,
         data: &[u8; PAGE_SIZE as usize],
+        #[cfg(smp_scheduler_lab)] on_direct_reclaim: Option<impl FnOnce()>,
     ) -> Result<(), &'static str> {
+        let root = task.user_root();
+        self.validate_swap_slot(root, key)?;
+        #[cfg(smp_scheduler_lab)]
+        let reclaimed = on_direct_reclaim
+            .as_ref()
+            .and_then(|_| self.take_fixed_swap_reclaim(task, key));
+        #[cfg(not(smp_scheduler_lab))]
+        let reclaimed: Option<Frame> = None;
+        #[cfg(smp_scheduler_lab)]
+        let record_reclaim = on_direct_reclaim.filter(|_| reclaimed.is_some());
+        let mut frame = match reclaimed {
+            Some(frame) => frame,
+            None => self.frames.allocate()?,
+        };
+        frame.copy_page_data(data);
+        #[cfg(smp_scheduler_lab)]
+        if let Some(record_reclaim) = record_reclaim {
+            record_reclaim();
+        }
+        self.publish_swap_frame(root, key, frame, writable)
+    }
+
+    /// Install the prepared page while the caller holds the quiesced root.
+    /// Pass no root to cancel. A failed or cancelled mapping returns the frame.
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn finish_swap_page(
+        &mut self,
+        root: Option<&UserRoot>,
+        copied: CopiedSwapPage,
+        writable: bool,
+    ) -> Result<(), &'static str> {
+        let CopiedSwapPage { key, frame } = copied;
+        let Some(root) = root else {
+            self.frames.release(frame);
+            return Ok(());
+        };
+        if let Err(error) = self.validate_swap_slot(root, key) {
+            self.frames.release(frame);
+            return Err(error);
+        }
+        self.publish_swap_frame(root, key, frame, writable)
+    }
+
+    fn publish_swap_frame(
+        &mut self,
+        root: &UserRoot,
+        key: SwapKey,
+        frame: Frame,
+        writable: bool,
+    ) -> Result<(), &'static str> {
+        let flags = USER | NX | if writable { WRITABLE } else { 0 };
+        if let Err(error) = self.map(root.physical_address(), key.address, frame.0, flags) {
+            self.frames.release(frame);
+            return Err(error);
+        }
+        if read_cr3() == root.physical_address() {
+            invalidate(key.address);
+        }
+        self.record_swap_in(key, writable);
+        Ok(())
+    }
+
+    fn validate_swap_slot(&self, root: &UserRoot, key: SwapKey) -> Result<(), &'static str> {
         if key.root != root.physical_address() || !self.swap_key_is_live(key) {
             return Err("swap slot no longer owns the page");
         }
-        self.map_initialized_user_page(root, key.address, writable, false, Some(data))?;
+        if !(ALIAS_A..USER_END).contains(&key.address) || !key.address.is_multiple_of(PAGE_SIZE) {
+            return Err("user page address outside the private mapping range");
+        }
+        if !self.nx_enabled {
+            return Err("CPU does not support non-executable pages");
+        }
+        Ok(())
+    }
+
+    fn record_swap_in(&mut self, key: SwapKey, writable: bool) {
         self.swap[key.slot] = None;
         writeln!(
             Serial,
@@ -1291,7 +1884,6 @@ impl Memory {
             key.address, key.slot
         )
         .ok();
-        Ok(())
     }
 
     pub(crate) fn has_swapped_pages(&self, root: &UserRoot) -> bool {
@@ -1313,9 +1905,19 @@ impl Memory {
     }
 
     pub(crate) fn unmap_user_page(&mut self, root: &UserRoot, address: u64) -> bool {
-        let Some(page) = self.detach_user_page(root, address) else {
+        let Some(page) = self.detach_user_page(root, address, None) else {
             return false;
         };
+        self.release_unmapped_user_page(root, address, page);
+        true
+    }
+
+    fn release_unmapped_user_page(
+        &mut self,
+        root: &UserRoot,
+        address: u64,
+        page: UnmappedUserPage,
+    ) {
         if read_cr3() == root.physical_address() {
             invalidate(address);
         }
@@ -1323,7 +1925,6 @@ impl Memory {
         for frame in [page.table, page.directory].into_iter().flatten() {
             self.frames.release(frame);
         }
-        true
     }
 
     /// # Safety
@@ -1347,7 +1948,7 @@ impl Memory {
         };
         let mut table_count = 0;
         for address in (start..end).step_by(PAGE_SIZE as usize) {
-            if let Some(page) = self.detach_user_page(root, address) {
+            if let Some(page) = self.detach_user_page(root, address, None) {
                 retired.data[retired.resident] = Some(page.data);
                 retired.resident += 1;
                 for frame in [page.table, page.directory].into_iter().flatten() {
@@ -1371,26 +1972,46 @@ impl Memory {
         }
     }
 
-    fn detach_user_page(&self, root: &UserRoot, address: u64) -> Option<UnmappedUserPage> {
+    fn detach_user_page(
+        &self,
+        root: &UserRoot,
+        address: u64,
+        clean_cache_frame: Option<u64>,
+    ) -> Option<UnmappedUserPage> {
         assert!((ALIAS_A..USER_END).contains(&address) && address.is_multiple_of(PAGE_SIZE));
+        let (mask, required) = if clean_cache_frame.is_some() {
+            (PRESENT | USER | HUGE, PRESENT | USER)
+        } else {
+            (PRESENT, PRESENT)
+        };
         unsafe {
             // The root and its low PDPT keep the shared supervisor mapping. Only
             // detach page tables owned by the PDPT's private user slot.
             let directory_slot = AtomicU64::from_ptr(self.private_directory_slot(root));
             let directory_entry = directory_slot.load(Ordering::Relaxed);
-            if directory_entry & PRESENT == 0 {
+            if directory_entry & mask != required {
                 return None;
             }
             let directory_frame = directory_entry & PAGE_ADDRESS;
             let directory = self.table(directory_frame);
             let table_slot = AtomicU64::from_ptr(directory.add(page_index(address, 21)));
             let table_entry = table_slot.load(Ordering::Relaxed);
-            if table_entry & PRESENT == 0 {
+            if table_entry & mask != required {
                 return None;
             }
             let table_frame = table_entry & PAGE_ADDRESS;
             let table = self.table(table_frame);
             let leaf = AtomicU64::from_ptr(table.add(page_index(address, 12)));
+            if let Some(frame) = clean_cache_frame {
+                // The caller holds a quiesced root, so the validated leaf
+                // remains stable until the following detach.
+                let entry = leaf.load(Ordering::Relaxed);
+                if entry & (PAGE_ADDRESS | PRESENT | USER | DIRTY) != frame | PRESENT | USER {
+                    return None;
+                }
+                #[cfg(smp_performance_lab)]
+                crate::smp::performance::event("file-reclaim-selected", 0, frame, 1);
+            }
             let entry = leaf.swap(0, Ordering::AcqRel);
             if entry & PRESENT == 0 {
                 return None;
@@ -1461,19 +2082,22 @@ impl Memory {
         source: &[u8],
         pid: u64,
     ) -> Result<(), ()> {
-        self.check_task_write(root, address, source.len())?;
+        let copies = self.cow_copies_needed(root, address, source.len())?;
         let physical_root = root.physical_address();
         let chunks = self.user_chunks(physical_root, address, source.len())?;
-        // The caller serializes page-table and allocator changes through both
-        // passes. All destination pages and private frames are preflighted.
+        // The caller serializes page-table changes. Reserve all replacement
+        // frames before changing any PTE or copying bytes to userspace.
+        let mut reserved = self.frames.reserve(copies)?;
         let mut copied = 0;
         for (address, count) in chunks {
             let slot = self
                 .user_leaf(physical_root, address, true)
                 .expect("validated user page");
             if unsafe { slot.read() } & COW != 0 {
-                self.make_cow_writable(root, pid, address, slot, "copyout")
-                    .expect("preflighted COW frames");
+                self.make_cow_writable(root, pid, address, slot, "copyout", |_| {
+                    reserved.pop().ok_or(OUT_OF_FRAMES)
+                })
+                .expect("reserved COW frames");
             }
             unsafe {
                 let entry = slot.read();
@@ -1485,6 +2109,9 @@ impl Memory {
                 );
             }
             copied += count;
+        }
+        while let Some(unused) = reserved.pop() {
+            self.frames.release(unused);
         }
         Ok(())
     }
@@ -1514,6 +2141,14 @@ impl Memory {
         address: u64,
         length: usize,
     ) -> Result<(), ()> {
+        let copies = self.cow_copies_needed(root, address, length)?;
+        if copies > self.available_pages() {
+            return Err(());
+        }
+        Ok(())
+    }
+
+    fn cow_copies_needed(&self, root: &UserRoot, address: u64, length: usize) -> Result<usize, ()> {
         let physical_root = root.physical_address();
         let mut copies = 0;
         for (address, _) in self.user_chunks(physical_root, address, length)? {
@@ -1526,10 +2161,7 @@ impl Memory {
                 copies += 1;
             }
         }
-        if copies > self.available_pages() {
-            return Err(());
-        }
-        Ok(())
+        Ok(copies)
     }
 
     fn user_chunks(
@@ -1561,23 +2193,11 @@ impl Memory {
     }
 
     fn user_leaf_slot(&self, root: u64, address: u64, writable: bool) -> Option<*mut u64> {
-        if !(ALIAS_A..USER_END).contains(&address) || root == self.root {
+        if root == self.root {
             return None;
         }
-        let required = PRESENT | USER | if writable { WRITABLE } else { 0 };
-        let mut physical = root;
-        for shift in [39, 30, 21] {
-            // Only the kernel creates user page tables. These accesses use its direct map.
-            let entry = unsafe {
-                AtomicU64::from_ptr(self.table(physical).add(page_index(address, shift)))
-            }
-            .load(Ordering::Relaxed);
-            if entry & required != required || entry & HUGE != 0 {
-                return None;
-            }
-            physical = entry & PAGE_ADDRESS;
-        }
-        Some(unsafe { self.table(physical).add(page_index(address, 12)) })
+        // The caller uses the active root or serializes page-table writers.
+        unsafe { walk_user_leaf_slot(root, address, writable) }
     }
 
     pub fn activate_kernel_root(&self) {
@@ -1650,11 +2270,129 @@ impl Memory {
         id: BackingId,
         bytes: Option<&[u8]>,
     ) -> Result<u64, &'static str> {
-        if bytes.is_none() && !self.disk_page_cached(id) {
-            return Err("disk page has not completed");
-        }
-        self.map_backing_page(root, address, id, 0, 0, bytes)
+        let source = match bytes {
+            Some(bytes) => BackingPageSource::Disk(bytes),
+            None if self.disk_page_cached(id) => BackingPageSource::CachedOrInMemory,
+            None => return Err("disk page has not completed"),
+        };
+        self.map_backing_page(root, address, id, 0, 0, source)
             .map(|(frame, _)| frame)
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn prepare_disk_file_page(&mut self, id: BackingId) -> Option<PreparedDiskFilePage> {
+        if !self.backings.contains(id) || self.disk_page_cached(id) {
+            return None;
+        }
+        Some(PreparedDiskFilePage {
+            backing: id,
+            offset: 0,
+        })
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn prepare_fault_backing(
+        &mut self,
+        id: BackingId,
+        offset: usize,
+        shared: bool,
+    ) -> Option<(PreparedDiskFilePage, &'static [u8])> {
+        if !self.backings.contains(id) {
+            return None;
+        }
+        let backing = self.backings.get_mut(id);
+        if backing.frames.get(offset)?.is_some() {
+            return None;
+        }
+        let page = match backing.source {
+            None if shared => &[],
+            Some(source) if !shared => {
+                let start = offset * PAGE_SIZE as usize;
+                let end = (start + PAGE_SIZE as usize).min(source.len());
+                if start >= end {
+                    return None;
+                }
+                &source[start..end]
+            }
+            _ => return None,
+        };
+        Some((
+            PreparedDiskFilePage {
+                backing: id,
+                offset,
+            },
+            page,
+        ))
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn release_copied_disk_file_page(&mut self, page: CopiedDiskFilePage) {
+        self.frames.release(page.frame);
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn map_copied_disk_file_page(
+        &mut self,
+        root: &UserRoot,
+        address: u64,
+        id: BackingId,
+        copied: CopiedDiskFilePage,
+    ) -> Result<u64, &'static str> {
+        if copied.backing != id || copied.offset != 0 || !self.backings.contains(id) {
+            self.release_copied_disk_file_page(copied);
+            return Err("staged disk page backing changed");
+        }
+        self.map_copied_file_page(root, address, 0, copied)
+            .map(|(frame, _)| frame)
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn map_copied_fault_backing(
+        &mut self,
+        root: &UserRoot,
+        address: u64,
+        writable: bool,
+        shared: bool,
+        copied: CopiedDiskFilePage,
+    ) -> Result<(u64, bool), &'static str> {
+        if !self.backings.contains(copied.backing)
+            || self.backings.get_mut(copied.backing).source.is_none() != shared
+        {
+            self.release_copied_disk_file_page(copied);
+            return Err("staged fault backing changed");
+        }
+        let flags = if shared {
+            SHARED | if writable { WRITABLE } else { 0 }
+        } else if writable {
+            COW
+        } else {
+            0
+        };
+        self.map_copied_file_page(root, address, flags, copied)
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    fn map_copied_file_page(
+        &mut self,
+        root: &UserRoot,
+        address: u64,
+        flags: u64,
+        copied: CopiedDiskFilePage,
+    ) -> Result<(u64, bool), &'static str> {
+        let mut frame = Some(copied.frame);
+        let mapped = self.map_backing_page(
+            root,
+            address,
+            copied.backing,
+            copied.offset,
+            flags,
+            BackingPageSource::Prepared(&mut frame),
+        );
+        // A cache hit or preflight error leaves the staging frame untouched.
+        if let Some(unused) = frame {
+            self.frames.release(unused);
+        }
+        mapped
     }
 
     pub(crate) fn retain_backing(&mut self, id: BackingId) {
@@ -1685,7 +2423,7 @@ impl Memory {
             id,
             offset,
             SHARED | if writable { WRITABLE } else { 0 },
-            None,
+            BackingPageSource::CachedOrInMemory,
         )
     }
 
@@ -1703,7 +2441,7 @@ impl Memory {
             id,
             offset,
             if writable { COW } else { 0 },
-            None,
+            BackingPageSource::CachedOrInMemory,
         )
     }
 
@@ -1714,7 +2452,7 @@ impl Memory {
         id: BackingId,
         offset: usize,
         flags: u64,
-        disk_bytes: Option<&[u8]>,
+        input: BackingPageSource<'_>,
     ) -> Result<(u64, bool), &'static str> {
         assert!((ALIAS_A..USER_END).contains(&address) && address.is_multiple_of(PAGE_SIZE));
         if !self.nx_enabled {
@@ -1726,7 +2464,7 @@ impl Memory {
                 .frames
                 .get(offset)
                 .ok_or("backing page offset outside the object")?;
-            let source = match backing.source {
+            let source: &[u8] = match backing.source {
                 Some(bytes) => {
                     let start = offset * PAGE_SIZE as usize;
                     if start >= bytes.len() {
@@ -1735,7 +2473,10 @@ impl Memory {
                     let end = (start + PAGE_SIZE as usize).min(bytes.len());
                     &bytes[start..end]
                 }
-                None => disk_bytes.unwrap_or_default(),
+                None => match &input {
+                    BackingPageSource::Disk(bytes) => bytes,
+                    _ => &[],
+                },
             };
             (frame, source, backing.source.is_some())
         };
@@ -1747,15 +2488,16 @@ impl Memory {
         }
         let physical = match existing {
             Some(frame) => frame.get(),
+            #[cfg(smp_scheduler_lab)]
+            None if matches!(&input, BackingPageSource::Prepared(_)) => {
+                let BackingPageSource::Prepared(frame) = input else {
+                    unreachable!()
+                };
+                frame.take().expect("prepared disk-file frame").0
+            }
             None => {
-                let frame = self.frames.allocate()?;
-                unsafe {
-                    let pointer = direct_pointer(frame.0);
-                    core::ptr::copy_nonoverlapping(source.as_ptr(), pointer, source.len());
-                    pointer
-                        .add(source.len())
-                        .write_bytes(0, PAGE_SIZE as usize - source.len());
-                }
+                let mut frame = self.frames.allocate()?;
+                frame.copy_page_data(source);
                 frame.0
             }
         };
@@ -1778,10 +2520,17 @@ impl Memory {
             return Err(error);
         }
         if existing.is_none() {
-            self.backings.get_mut(id).frames[offset] =
-                Some(core::num::NonZeroU64::new(physical).expect("allocated nonzero frame"));
             if archive {
-                self.backings.admit_file_page(id, offset, physical);
+                self.backings.admit_file_page(
+                    id,
+                    offset,
+                    physical,
+                    root.physical_address(),
+                    address,
+                );
+            } else {
+                self.backings.get_mut(id).frames[offset] =
+                    Some(core::num::NonZeroU64::new(physical).expect("allocated nonzero frame"));
             }
         }
         if read_cr3() == root.physical_address() {
@@ -1858,11 +2607,7 @@ impl Memory {
     }
 
     fn table(&self, physical: u64) -> *mut u64 {
-        if physical < FIRST_FREE {
-            physical as *mut u64
-        } else {
-            direct_pointer(physical).cast()
-        }
+        table_pointer(physical)
     }
 
     fn map(
@@ -1930,6 +2675,33 @@ impl Memory {
         }
         let shift = if huge { 21 } else { 12 };
         Ok(unsafe { table.add(page_index(address, shift)) })
+    }
+}
+
+/// The root and all linked page tables must remain valid during the walk.
+unsafe fn walk_user_leaf_slot(root: u64, address: u64, writable: bool) -> Option<*mut u64> {
+    if !(ALIAS_A..USER_END).contains(&address) {
+        return None;
+    }
+    let required = PRESENT | USER | if writable { WRITABLE } else { 0 };
+    let mut physical = root;
+    for shift in [39, 30, 21] {
+        let entry =
+            unsafe { AtomicU64::from_ptr(table_pointer(physical).add(page_index(address, shift))) }
+                .load(Ordering::Relaxed);
+        if entry & required != required || entry & HUGE != 0 {
+            return None;
+        }
+        physical = entry & PAGE_ADDRESS;
+    }
+    Some(unsafe { table_pointer(physical).add(page_index(address, 12)) })
+}
+
+fn table_pointer(physical: u64) -> *mut u64 {
+    if physical < FIRST_FREE {
+        physical as *mut u64
+    } else {
+        direct_pointer(physical).cast()
     }
 }
 

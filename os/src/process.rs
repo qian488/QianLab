@@ -5,6 +5,8 @@ use crate::exec_args::ExecArgs;
 use crate::files::{Descriptor, OpenFiles, EBADF, EMFILE, MAX_OPEN};
 use crate::initramfs::Archive;
 use crate::memory::{BackingId, Memory, ReclaimPolicy, UserRoot, OUT_OF_FRAMES, PAGE_SIZE};
+#[cfg(smp_scheduler_lab)]
+use crate::memory::{CopiedDiskFilePage, CopiedSwapPage, PreparedDiskFilePage};
 use crate::pipe::{Call, End, Pipes, Request, POLLERR, POLLHUP, POLLIN, POLLNVAL};
 #[cfg(smp_performance_lab)]
 use crate::smp::performance;
@@ -13,7 +15,7 @@ use crate::smp::Scheduler;
 #[cfg(smp_scheduler_lab)]
 use crate::user::RemoteSlice;
 use crate::user::{FileCall, Outcome, PollRequest, Slice, Task, MAX_POLL_FDS};
-use crate::vmem::{self, FutexKey};
+use crate::vmem::{self, FaultResolution, FutexKey};
 use crate::{interrupts, journal, Serial};
 
 #[cfg(smp_scheduler_lab)]
@@ -56,6 +58,11 @@ enum State {
         cpu: usize,
         sequence: u64,
     },
+    #[cfg(smp_scheduler_lab)]
+    PreparingFault {
+        cpu: usize,
+        sequence: u64,
+    },
     WaitingKey(u64),
     WaitingDisk {
         ticket: u64,
@@ -64,11 +71,12 @@ enum State {
     },
     WaitingFilePage {
         ticket: u64,
-        backing: BackingId,
-        address: u64,
+        wait: FilePageWait,
         deferred: bool,
     },
     WaitingSwapIn(swap::Wait),
+    #[cfg(smp_scheduler_lab)]
+    WaitingPressure(u64),
     WaitingChild(u64),
     WaitingPipe(Request),
     WaitingPoll(PollRequest),
@@ -84,6 +92,74 @@ enum State {
     },
     Exited(i64),
     PageReadFailed(u64),
+}
+
+impl State {
+    fn is_wait_record(&self) -> bool {
+        let waiting = matches!(
+            self,
+            Self::WaitingKey(_)
+                | Self::WaitingDisk { .. }
+                | Self::WaitingFilePage { .. }
+                | Self::WaitingSwapIn(_)
+                | Self::WaitingChild(_)
+                | Self::WaitingPipe(_)
+                | Self::WaitingPoll(_)
+                | Self::WaitingFutex { .. }
+                | Self::WaitingMutex { .. }
+        );
+        #[cfg(smp_scheduler_lab)]
+        if matches!(self, Self::WaitingPressure(_)) {
+            return true;
+        }
+        waiting
+    }
+
+    fn disk_ticket(&self) -> Option<u64> {
+        match self {
+            Self::WaitingDisk { ticket, .. } | Self::WaitingFilePage { ticket, .. } => {
+                Some(*ticket)
+            }
+            Self::WaitingSwapIn(wait) => Some(wait.ticket),
+            _ => None,
+        }
+    }
+
+    fn waits_for_swap(&self, wait: &swap::Wait) -> bool {
+        let Self::WaitingSwapIn(current) = self else {
+            return false;
+        };
+        if current.ticket != wait.ticket {
+            return false;
+        }
+        // Each ticket is unique. Joining and retrying copy the same request
+        // into every waiter, so the ticket identifies the complete record.
+        debug_assert!(current == wait, "swap ticket has conflicting waiter data");
+        true
+    }
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+struct FilePageWait {
+    page: vmem::DiskPage,
+    root: u64,
+    incarnation: u64,
+    version: u64,
+}
+
+impl FilePageWait {
+    fn cancellation(self, task: &Task) -> Option<&'static str> {
+        let (incarnation, version) = swap::address_space_stamp(task.root());
+        if task.root() != self.root || incarnation != self.incarnation {
+            Some("root-incarnation")
+        } else if task.disk_page(self.page.address, 4) != Some(self.page) {
+            Some("mapping-changed")
+        } else if version != self.version {
+            Some("root-version")
+        } else {
+            None
+        }
+    }
 }
 
 struct Process {
@@ -110,6 +186,8 @@ struct Processes {
     disk: Disk,
     pressure_swap: bool,
     swap_in_mode: swap::Mode,
+    // Keep the in-flight command identifiable even after its last waiter exits.
+    swap_read: Option<swap::InFlightRead>,
     reclaim_policy: ReclaimPolicy,
     synchronization: sync::Synchronization,
     #[cfg(smp_scheduler_lab)]
@@ -119,9 +197,34 @@ struct Processes {
     #[cfg(smp_scheduler_lab)]
     disk_completion: Option<(u64, Result<usize, i64>)>,
     #[cfg(smp_scheduler_lab)]
+    staged_swap: Option<CopiedSwapPage>,
+    #[cfg(smp_scheduler_lab)]
+    staged_file: Option<CopiedDiskFilePage>,
+    #[cfg(smp_scheduler_lab)]
     observe_disk_gate: bool,
     #[cfg(smp_performance_lab)]
     perf_frames: alloc::vec::Vec<u64>,
+}
+
+struct DiskRead {
+    ticket: u64,
+    lba: u64,
+    sectors: u64,
+    mode: ReadMode,
+    #[cfg(smp_performance_lab)]
+    swap: bool,
+}
+
+impl DiskRead {
+    fn start(self, disk: &mut Disk) -> Option<(u64, Result<usize, i64>)> {
+        #[cfg(smp_performance_lab)]
+        if self.swap {
+            performance::event("swap-submit", 0, self.ticket, 0);
+        }
+        disk.begin_read(self.ticket, self.lba, self.sectors, self.mode)
+            .err()
+            .map(|error| (self.ticket, Err(error)))
+    }
 }
 
 pub(crate) fn run(
@@ -190,6 +293,7 @@ impl Processes {
             disk: Disk::default(),
             pressure_swap: false,
             swap_in_mode,
+            swap_read: None,
             reclaim_policy: ReclaimPolicy::default(),
             synchronization: sync::Synchronization::default(),
             #[cfg(smp_scheduler_lab)]
@@ -198,6 +302,10 @@ impl Processes {
             concurrent: None,
             #[cfg(smp_scheduler_lab)]
             disk_completion: None,
+            #[cfg(smp_scheduler_lab)]
+            staged_swap: None,
+            #[cfg(smp_scheduler_lab)]
+            staged_file: None,
             #[cfg(smp_scheduler_lab)]
             observe_disk_gate: archive.find("/etc/observe-disk-gate").is_ok(),
             #[cfg(smp_performance_lab)]
@@ -208,12 +316,49 @@ impl Processes {
     }
 
     fn cleanup(mut self, memory: &mut Memory) {
+        let task_slots_before = self.slots.iter().flatten().count();
+        let wait_records_before = self
+            .slots
+            .iter()
+            .flatten()
+            .filter(|process| process.state.is_wait_record())
+            .count();
+        let memory_before = memory.cleanup_inventory();
         self.disk.abort_read();
+        #[cfg(smp_scheduler_lab)]
+        if let Some(page) = self.staged_swap.take() {
+            memory
+                .finish_swap_page(None, page, false)
+                .expect("release staged swap page");
+        }
+        #[cfg(smp_scheduler_lab)]
+        if let Some(page) = self.staged_file.take() {
+            memory.release_copied_disk_file_page(page);
+        }
+        if let Some(read) = self.swap_read.take() {
+            memory.unpin_swap_read(read.wait.key);
+        }
+        for process in self.slots.iter().flatten() {
+            if let State::WaitingSwapIn(wait) = process.state {
+                Self::log_swap_cancellation(wait, process.pid, "process-cleanup");
+            }
+        }
+        #[cfg(smp_scheduler_lab)]
+        if let Some((ticket, _)) = self.disk_completion {
+            writeln!(
+                Serial,
+                "disk-request: cancel ticket={ticket} reason=process-cleanup"
+            )
+            .ok();
+        }
         #[cfg(smp_performance_lab)]
         for frame in self.perf_frames.drain(..) {
             memory.smp_release_frame(frame);
         }
-        for process in self.slots.into_iter().flatten() {
+        for slot in &mut self.slots {
+            let Some(process) = slot.take() else {
+                continue;
+            };
             if let Some(task) = process.task {
                 release_task(&mut self.pipes, &mut self.files, memory, task, process.pid);
                 if process.pid != INIT_PID {
@@ -221,6 +366,25 @@ impl Processes {
                 }
             }
         }
+        let task_slots_after = self.slots.iter().flatten().count();
+        let wait_records_after = self
+            .slots
+            .iter()
+            .flatten()
+            .filter(|process| process.state.is_wait_record())
+            .count();
+        let memory_after = memory.cleanup_inventory();
+        writeln!(
+            Serial,
+            "smp-cleanup: inventory task-slots-before={task_slots_before} task-slots-after={task_slots_after} wait-records-before={wait_records_before} wait-records-after={wait_records_after} swap-slots-before={} swap-slots-after={} swap-pins-before={} swap-pins-after={} resident-cache-before={} resident-cache-after={}",
+            memory_before.swap_slots,
+            memory_after.swap_slots,
+            memory_before.swap_pins,
+            memory_after.swap_pins,
+            memory_before.resident_cache,
+            memory_after.resident_cache,
+        )
+        .ok();
     }
 
     fn active_roots(&self) -> [Option<u64>; 4] {
@@ -313,6 +477,26 @@ impl Process {
         }
         self.task.as_mut().expect("live task").return_syscall(value);
         self.state = State::Ready;
+    }
+
+    // Share one implementation between submission and completion.
+    #[inline(never)]
+    fn swap_in_waiter_permissions(&self, memory: &Memory, wait: &swap::Wait) -> Option<bool> {
+        #[cfg(smp_performance_lab)]
+        let start = performance::trace_timestamp();
+        let permissions = (|| {
+            let task = self.task.as_ref()?;
+            if !wait.matches_root(task.root()) {
+                return None;
+            }
+            // The root version covers region changes under RUNTIME. Roots
+            // without a registered incarnation must look up permissions again.
+            let cached = (wait.root_incarnation != 0).then_some(wait.writable);
+            task.swap_in_permissions(memory, wait.key, cached)
+        })();
+        #[cfg(smp_performance_lab)]
+        performance::trace_elapsed("swap-waiter-validate", self.pid, wait.ticket, start);
+        permissions
     }
 }
 
@@ -661,12 +845,12 @@ impl Processes {
         if let Some((index, result)) = second.zip(second_result.as_ref()) {
             self.charge_slice(index, u64::from(result.ticks()));
         }
-        if let Some(outcome) = self.complete_batch_slice(memory, first, first_result) {
+        if let Some(outcome) = self.complete_batch_slice(memory, first, first_result, false) {
             return Ok(Some(outcome));
         }
         Ok(second
             .zip(second_result)
-            .and_then(|(index, result)| self.complete_batch_slice(memory, index, result)))
+            .and_then(|(index, result)| self.complete_batch_slice(memory, index, result, false)))
     }
 
     #[cfg(smp_scheduler_lab)]
@@ -734,13 +918,17 @@ impl Processes {
         memory: &mut Memory,
         index: usize,
         result: RemoteSlice,
+        fault_published: bool,
     ) -> Option<Outcome> {
-        let older_reader = self.oldest_reader().is_some();
+        let older_reader = result.syscall().is_some() && self.oldest_reader().is_some();
         let process = self.slots[index].as_mut().expect("stopped process");
         assert!(process.state == State::BatchStopped);
         process.state = State::Ready;
         let task = self.ready_task_mut(index);
         let event = task.complete_remote(memory, result, older_reader);
+        if fault_published {
+            return None;
+        }
         if let Some(Slice::Stopped(Outcome::Fault {
             vector: 14,
             error,
@@ -759,10 +947,37 @@ impl Processes {
                 _ => false,
             };
             if changed {
+                let pid = self.slots[index].as_ref().expect("faulting process").pid;
+                let root = root.physical_address();
+                let version = {
+                    #[cfg(smp_scheduler_lab)]
+                    {
+                        crate::smp::address_space::version(root)
+                    }
+                    #[cfg(not(smp_scheduler_lab))]
+                    {
+                        0
+                    }
+                };
+                let reason = if *error == 7 {
+                    "cow-merged"
+                } else {
+                    "fault-recheck"
+                };
+                let page = address & !(PAGE_SIZE - 1);
+                writeln!(
+                    Serial,
+                    "smp-cow: merge pid={pid} root={root:#x} version={version} address={page:#x} error={error:#x} reason={reason}"
+                )
+                .ok();
                 return None;
             }
         }
-        event.and_then(|event| self.handle_slice(memory, index, event))
+        match event {
+            Some(Slice::Stopped(outcome)) => self.handle_stopped(memory, index, outcome),
+            Some(event) => self.handle_slice(memory, index, event),
+            None => None,
+        }
     }
 
     fn resolve_fault(
@@ -772,42 +987,57 @@ impl Processes {
         address: u64,
         error: u64,
     ) -> bool {
+        let async_swap = self.swap_in_mode != swap::Mode::Sync;
         let mut retried_read = false;
         loop {
             let process = self.slots[index].as_ref().expect("faulting process");
             let task = process.task.as_ref().expect("faulting task");
             let pid = process.pid;
-            let swapped = if self.swap_in_mode == swap::Mode::Sync {
-                task.swap_in(memory, &mut self.disk, address, error)
-            } else {
-                if let Some(key) = task.swap_key(memory, address, error) {
-                    self.wait_swap_in(index, key);
+            let swapped = (!async_swap)
+                .then(|| task.swap_in(memory, &mut self.disk, address, error))
+                .flatten();
+            match swapped {
+                Some(Ok(())) => {
+                    #[cfg(smp_scheduler_lab)]
+                    crate::smp::address_space::bump(task.root(), "swap-in");
                     return true;
                 }
-                None
-            };
-            match swapped {
-                Some(Ok(()) | Err(-16)) => return true,
+                Some(Err(-16)) => return true,
                 Some(Err(EIO)) if !retried_read => {
                     retried_read = true;
                     continue;
                 }
                 Some(Err(ENOMEM)) => {}
                 Some(Err(_)) => return false,
-                None => match task.resolve_page_fault(memory, pid, address, error) {
-                    Ok(true) => return true,
-                    Ok(false) => {
-                        if let Some((backing, page, deferred)) = task.disk_page(address, error) {
-                            self.wait_file_page(memory, index, backing, page, deferred);
-                            return true;
+                None => match task.resolve_page_fault(memory, pid, address, error, async_swap) {
+                    Ok(FaultResolution::Mapped) => {
+                        #[cfg(smp_scheduler_lab)]
+                        if error == 0x7 {
+                            crate::smp::address_space::bump(task.root(), "cow");
                         }
-                        return false;
+                        return true;
+                    }
+                    Ok(FaultResolution::Swap(key, writable)) => {
+                        self.wait_swap_in(index, key, writable);
+                        return true;
+                    }
+                    Ok(FaultResolution::Disk(page)) => {
+                        self.wait_file_page(memory, index, page);
+                        return true;
                     }
                     Err(OUT_OF_FRAMES) => {}
-                    Err(_) => return false,
+                    Ok(FaultResolution::Unhandled) | Err(_) => return false,
                 },
             }
             if !self.pressure_reclaim(memory, index, address) {
+                #[cfg(smp_scheduler_lab)]
+                if self.pressure_swap {
+                    if let Some(ticket) = self.disk.service_ticket() {
+                        self.slots[index].as_mut().expect("faulting process").state =
+                            State::WaitingPressure(ticket);
+                        return true;
+                    }
+                }
                 writeln!(
                     Serial,
                     "memory: pressure unresolved pid={pid} address={address:#x} result={ENOMEM}"
@@ -830,7 +1060,7 @@ impl Processes {
             .and_then(|p| p.task.as_ref())
             .and_then(|task| task.file_page(address));
         if let Some((id, offset)) = page {
-            let reclaimed = memory.reclaim_file_page(id, offset, self.user_roots());
+            let reclaimed = memory.reclaim_file_page(id, offset, self.inactive_address_spaces());
             self.slots[index]
                 .as_mut()
                 .unwrap()
@@ -840,31 +1070,31 @@ impl Processes {
         }
     }
 
-    fn user_roots(&self) -> impl Iterator<Item = &UserRoot> + Clone {
-        let mut roots: [Option<&UserRoot>; CAPACITY] = [None; CAPACITY];
+    fn inactive_address_spaces(&self) -> impl Iterator<Item = &Task> + Clone {
+        let mut inactive: [Option<&Task>; CAPACITY] = [None; CAPACITY];
         let tasks = self
             .slots
             .iter()
             .flatten()
             .filter_map(|proc| proc.task.as_ref());
         let mut count = 0;
-        for root in tasks.map(Task::user_root) {
+        for task in tasks {
             // An active address space may retain a translation to a clean
             // cache frame. Excluding its aliases also excludes that frame by
             // the file cache's alias/reference count check.
-            if self.has_address_space_owner(root.physical_address()) {
+            if self.has_address_space_owner(task.root()) {
                 continue;
             }
-            if roots[..count]
+            if inactive[..count]
                 .iter()
                 .flatten()
-                .all(|seen| seen.physical_address() != root.physical_address())
+                .all(|seen| seen.root() != task.root())
             {
-                roots[count] = Some(root);
+                inactive[count] = Some(task);
                 count += 1;
             }
         }
-        roots.into_iter().flatten()
+        inactive.into_iter().flatten()
     }
 
     fn reclaim_one_anonymous_page(
@@ -924,7 +1154,11 @@ impl Processes {
             .and_then(|p| p.task.as_ref())
             .expect("faulting task");
         let protected_frame = memory.user_frame(task.user_root(), address);
-        if memory.reclaim_one_file_page(self.user_roots(), self.reclaim_policy, protected_frame) {
+        if memory.reclaim_one_file_page(
+            self.inactive_address_spaces(),
+            self.reclaim_policy,
+            protected_frame,
+        ) {
             return true;
         }
         if !self.pressure_swap || self.disk.busy() {
@@ -933,19 +1167,31 @@ impl Processes {
         self.reclaim_one_anonymous_page(memory, index, task.root(), address & !(PAGE_SIZE - 1))
     }
 
-    fn wait_file_page(
-        &mut self,
-        memory: &mut Memory,
-        index: usize,
-        backing: BackingId,
-        address: u64,
-        deferred: bool,
-    ) {
+    fn wait_file_page(&mut self, memory: &mut Memory, index: usize, page: vmem::DiskPage) {
+        let vmem::DiskPage {
+            backing,
+            address,
+            deferred,
+            region,
+        } = page;
         if memory.disk_page_cached(backing) {
-            let result = self.map_faulted_disk_page(memory, index, backing, address, None, None);
+            let result = self.map_faulted_disk_page(
+                memory,
+                index,
+                backing,
+                address,
+                None,
+                #[cfg(smp_scheduler_lab)]
+                None,
+            );
             let proc = self.slots[index].as_mut().unwrap();
             if result.is_ok() {
                 proc.file_page_retries = 0;
+                #[cfg(smp_scheduler_lab)]
+                crate::smp::address_space::bump(
+                    proc.task.as_ref().expect("disk page task").root(),
+                    "disk-file",
+                );
             } else {
                 proc.state = State::PageReadFailed(address);
             }
@@ -956,19 +1202,23 @@ impl Processes {
             .iter()
             .flatten()
             .find_map(|proc| match proc.state {
-                State::WaitingFilePage {
-                    ticket,
-                    backing: id,
-                    ..
-                } if id == backing => Some(ticket),
+                State::WaitingFilePage { ticket, wait, .. } if wait.page.backing == backing => {
+                    Some(ticket)
+                }
                 _ => None,
             });
         let ticket = existing.unwrap_or_else(|| Self::take_disk_ticket(&mut self.next_disk));
         let proc = self.slots[index].as_mut().unwrap();
+        let root = proc.task.as_ref().expect("disk page task").root();
+        let (incarnation, version) = swap::address_space_stamp(root);
         proc.state = State::WaitingFilePage {
             ticket,
-            backing,
-            address,
+            wait: FilePageWait {
+                page,
+                root,
+                incarnation,
+                version,
+            },
             deferred: deferred && proc.file_page_retries == 0,
         };
         let pid = proc.pid;
@@ -994,6 +1244,28 @@ impl Processes {
             existing.is_some()
         )
         .ok();
+        writeln!(Serial, "disk-file: request ticket={ticket} pid={pid} root={root:#x} incarnation={incarnation} version={version} address={address:#x} backing={backing} region={region}").ok();
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    fn prepare_file_completion(
+        &self,
+        memory: &mut Memory,
+        ticket: u64,
+    ) -> Option<PreparedDiskFilePage> {
+        let backing = self.slots.iter().flatten().find_map(|process| {
+            let State::WaitingFilePage {
+                ticket: pending,
+                wait,
+                ..
+            } = process.state
+            else {
+                return None;
+            };
+            let task = process.task.as_ref()?;
+            (pending == ticket && wait.cancellation(task).is_none()).then_some(wait.page.backing)
+        })?;
+        memory.prepare_disk_file_page(backing)
     }
 
     fn map_faulted_disk_page(
@@ -1002,20 +1274,34 @@ impl Processes {
         index: usize,
         backing: BackingId,
         address: u64,
-        count: Option<usize>,
-        ticket: Option<u64>,
+        read: Option<(usize, u64)>,
+        #[cfg(smp_scheduler_lab)] mut staged: Option<CopiedDiskFilePage>,
     ) -> Result<u64, &'static str> {
         let proc = self.slots[index].as_ref().expect("disk page process");
         let root = proc.task.as_ref().expect("disk page task").user_root();
         loop {
-            let bytes = count.map(|count| self.disk.read_result(count));
-            let result = memory.map_disk_page(root, address, backing, bytes);
+            let mut install_from_disk = || {
+                let bytes = read.map(|(count, _)| self.disk.read_result(count));
+                memory.map_disk_page(root, address, backing, bytes)
+            };
+            #[cfg(smp_scheduler_lab)]
+            let result = if let Some(page) = staged.take() {
+                memory.map_copied_disk_file_page(root, address, backing, page)
+            } else {
+                install_from_disk()
+            };
+            #[cfg(not(smp_scheduler_lab))]
+            let result = install_from_disk();
             if result != Err(OUT_OF_FRAMES)
-                || !memory.reclaim_one_file_page(self.user_roots(), self.reclaim_policy, None)
+                || !memory.reclaim_one_file_page(
+                    self.inactive_address_spaces(),
+                    self.reclaim_policy,
+                    None,
+                )
             {
                 return result;
             }
-            if let Some(ticket) = ticket {
+            if let Some((_, ticket)) = read {
                 writeln!(
                     Serial,
                     "disk-file: reclaim retry ticket={ticket} pid={} address={address:#x} pages={}",
@@ -1028,14 +1314,17 @@ impl Processes {
     }
 
     fn finish_file_page(&mut self, memory: &mut Memory, ticket: u64, result: Result<usize, i64>) {
+        #[cfg(smp_scheduler_lab)]
+        let mut mapped_roots = [None; CAPACITY];
+        #[cfg(smp_scheduler_lab)]
+        let mut staged = self.staged_file.take();
         for index in 0..CAPACITY {
             let Some(proc) = &self.slots[index] else {
                 continue;
             };
             let State::WaitingFilePage {
                 ticket: pending,
-                backing,
-                address,
+                wait,
                 ..
             } = proc.state
             else {
@@ -1045,10 +1334,20 @@ impl Processes {
                 continue;
             }
             let task = proc.task.as_ref().expect("faulting task");
-            if task
-                .disk_page(address, 4)
-                .is_none_or(|(id, page, _)| id != backing || page != address)
-            {
+            let FilePageWait {
+                page,
+                root,
+                incarnation,
+                version,
+            } = wait;
+            let vmem::DiskPage {
+                backing,
+                address,
+                region,
+                ..
+            } = page;
+            if let Some(reason) = wait.cancellation(task) {
+                writeln!(Serial, "disk-file: cancel ticket={ticket} pid={} root={root:#x} incarnation={incarnation} version={version} address={address:#x} backing={backing} region={region} reason={reason}", proc.pid).ok();
                 let proc = self.slots[index].as_mut().expect("disk page process");
                 proc.file_page_retries = 0;
                 proc.state = State::Ready;
@@ -1067,8 +1366,9 @@ impl Processes {
                         index,
                         backing,
                         address,
-                        Some(count),
-                        Some(ticket),
+                        Some((count, ticket)),
+                        #[cfg(smp_scheduler_lab)]
+                        staged.take(),
                     )
                     .map_err(|_| ENOMEM)?;
                 writeln!(
@@ -1077,6 +1377,10 @@ impl Processes {
                     proc.pid
                 )
                 .ok();
+                #[cfg(smp_scheduler_lab)]
+                {
+                    mapped_roots[index] = Some(root);
+                }
                 Ok(())
             });
             let proc = self.slots[index].as_mut().expect("disk page process");
@@ -1103,52 +1407,99 @@ impl Processes {
                 }
             }
         }
+        #[cfg(smp_scheduler_lab)]
+        if let Some(page) = staged {
+            memory.release_copied_disk_file_page(page);
+        }
+        // Waiters sharing a root can have the same captured version. Publish
+        // the whole completion before advancing its version once per root.
+        #[cfg(smp_scheduler_lab)]
+        for (index, root) in mapped_roots.iter().copied().enumerate() {
+            if let Some(root) = root {
+                if !mapped_roots[..index].contains(&Some(root)) {
+                    crate::smp::address_space::bump(root, "disk-file");
+                }
+            }
+        }
     }
 
     fn service_disk(&mut self, memory: &mut Memory) {
         #[cfg(smp_scheduler_lab)]
-        if let Some((ticket, result)) = self.disk_completion.take() {
-            if !self.publish_disk_read(memory, ticket, result) {
-                return;
-            }
+        if !self.commit_held_disk_read(memory) {
+            return;
         }
         if let Some((ticket, result)) = self.disk.poll_read() {
+            #[cfg(smp_performance_lab)]
+            swap::trace_disk_completion(self.swap_read.map(|read| read.wait), ticket);
             if !self.publish_disk_read(memory, ticket, result) {
                 return;
             }
         }
 
         while !self.disk.busy() {
-            let Some((ticket, proc)) =
-                self.slots
-                    .iter()
-                    .flatten()
-                    .filter_map(|proc| match proc.state {
-                        State::WaitingDisk { ticket, .. }
-                        | State::WaitingFilePage { ticket, .. } => Some((ticket, proc.state)),
-                        State::WaitingSwapIn(wait) => Some((wait.ticket, proc.state)),
-                        _ => None,
-                    })
-                    .min_by_key(|(ticket, _)| *ticket)
-            else {
+            let Some(read) = self.next_disk_read(memory) else {
                 break;
             };
-            let (lba, sectors, mode) = match proc {
-                State::WaitingDisk { read, mode, .. } => (read.lba, read.sectors, mode),
+            let Some((ticket, result)) = read.start(&mut self.disk) else {
+                break;
+            };
+            #[cfg(smp_performance_lab)]
+            swap::trace_disk_completion(self.swap_read.map(|read| read.wait), ticket);
+            if !self.publish_disk_read(memory, ticket, result) {
+                break;
+            }
+        }
+    }
+
+    fn next_disk_read(&mut self, memory: &mut Memory) -> Option<DiskRead> {
+        loop {
+            let mut selected = None;
+            for (index, slot) in self.slots.iter().enumerate() {
+                let Some(process) = slot else {
+                    continue;
+                };
+                let Some(ticket) = process.state.disk_ticket() else {
+                    continue;
+                };
+                if selected.is_none_or(|(oldest, _, _)| ticket < oldest) {
+                    selected = Some((ticket, index, process));
+                }
+            }
+            let (ticket, index, process) = selected?;
+            let (lba, sectors, mode) = match &process.state {
+                State::WaitingDisk { read, mode, .. } => (read.lba, read.sectors, *mode),
                 State::WaitingFilePage { deferred, .. } => (
                     vmem::DISK_FILE_LBA,
                     8,
-                    if deferred {
+                    if *deferred {
                         ReadMode::Deferred
                     } else {
                         ReadMode::Pio
                     },
                 ),
                 State::WaitingSwapIn(wait) => {
-                    if self.swap_in_waiter(memory, wait).is_none() {
-                        self.finish_swap_in(memory, wait, Err(EIO));
+                    let first_waiter = if process.swap_in_waiter_permissions(memory, wait).is_some()
+                    {
+                        index
+                    } else if let Some((index, _)) = self.swap_in_waiter(memory, *wait) {
+                        index
+                    } else {
+                        self.finish_swap_in(
+                            memory,
+                            *wait,
+                            Err(EIO),
+                            None,
+                            #[cfg(smp_scheduler_lab)]
+                            None,
+                        );
                         continue;
-                    }
+                    };
+                    assert!(self.swap_read.is_none());
+                    memory.pin_swap_read(wait.key);
+                    self.swap_read = Some(swap::InFlightRead {
+                        wait: *wait,
+                        first_waiter,
+                    });
                     (
                         wait.key.lba(),
                         swap::SECTORS,
@@ -1157,12 +1508,28 @@ impl Processes {
                 }
                 _ => unreachable!(),
             };
-            match self.disk.begin_read(ticket, lba, sectors, mode) {
-                Ok(()) => break,
-                Err(error) if !self.publish_disk_read(memory, ticket, Err(error)) => break,
-                Err(_) => {}
-            }
+            return Some(DiskRead {
+                ticket,
+                lba,
+                sectors,
+                mode,
+                #[cfg(smp_performance_lab)]
+                swap: matches!(process.state, State::WaitingSwapIn(_)),
+            });
         }
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    fn commit_held_disk_read(&mut self, memory: &mut Memory) -> bool {
+        let Some((ticket, result)) = self.disk_completion else {
+            return true;
+        };
+        if self.disk_root_is_active(ticket) {
+            return false;
+        }
+        self.disk_completion = None;
+        self.finish_disk_read(memory, ticket, result);
+        true
     }
 
     fn publish_disk_read(
@@ -1172,19 +1539,33 @@ impl Processes {
         result: Result<usize, i64>,
     ) -> bool {
         #[cfg(smp_scheduler_lab)]
-        if self
-            .active_roots()
-            .into_iter()
-            .flatten()
-            .any(|root| self.disk_wait_uses_root(ticket, root))
-        {
+        if self.disk_root_is_active(ticket) {
             // The disk buffer stays reserved until all matching roots stop.
             // Dispatch skips those roots while this completion is pending.
+            assert!(self.disk_completion.is_none());
             self.disk_completion = Some((ticket, result));
+            writeln!(Serial, "disk-request: hold ticket={ticket}").ok();
             return false;
         }
         self.finish_disk_read(memory, ticket, result);
         true
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    fn disk_root_is_active(&self, ticket: u64) -> bool {
+        if let Some(read) = self
+            .swap_read
+            .as_ref()
+            .filter(|read| read.wait.ticket == ticket)
+        {
+            let root = read.wait.key.root;
+            return self.active_roots().contains(&Some(root))
+                && self.disk_wait_uses_root(ticket, root);
+        }
+        self.active_roots()
+            .into_iter()
+            .flatten()
+            .any(|root| self.disk_wait_uses_root(ticket, root))
     }
 
     #[cfg(smp_scheduler_lab)]
@@ -1199,6 +1580,53 @@ impl Processes {
     }
 
     fn finish_disk_read(&mut self, memory: &mut Memory, ticket: u64, result: Result<usize, i64>) {
+        // An issued swap request has a unique ticket and owns the in-flight slot
+        // even after its last waiter exits.
+        if let Some(swap::InFlightRead { wait, first_waiter }) =
+            self.swap_read.take_if(|read| read.wait.ticket == ticket)
+        {
+            #[cfg(smp_performance_lab)]
+            performance::event("swap-completion-dispatch", 0, ticket, 0);
+            let hinted = self.slots[first_waiter]
+                .as_ref()
+                .filter(|process| process.state.waits_for_swap(&wait));
+            if hinted.is_none()
+                && !self
+                    .slots
+                    .iter()
+                    .flatten()
+                    .any(|process| process.state.disk_ticket() == Some(ticket))
+            {
+                writeln!(
+                    Serial,
+                    "disk-request: cancel ticket={ticket} reason=stale-task"
+                )
+                .ok();
+            }
+            // A thread can join in an earlier slot while the read is pending.
+            // Let the general search preserve the completion order in that case.
+            let validated_waiter = hinted
+                .filter(|_| {
+                    !self.slots[..first_waiter]
+                        .iter()
+                        .flatten()
+                        .any(|process| process.state.waits_for_swap(&wait))
+                })
+                .and_then(|process| process.swap_in_waiter_permissions(memory, &wait))
+                .map(|writable| (first_waiter, writable));
+            #[cfg(smp_scheduler_lab)]
+            let staged = self.staged_swap.take();
+            self.finish_swap_in(
+                memory,
+                wait,
+                result,
+                validated_waiter,
+                #[cfg(smp_scheduler_lab)]
+                staged,
+            );
+            memory.unpin_swap_read(wait.key);
+            return;
+        }
         let waiter = self
             .slots
             .iter_mut()
@@ -1212,7 +1640,19 @@ impl Processes {
                 _ => None,
             });
         let Some((proc, read)) = waiter else {
-            self.finish_page_read(memory, ticket, result);
+            let still_waiting = self
+                .slots
+                .iter()
+                .flatten()
+                .any(|process| process.state.disk_ticket() == Some(ticket));
+            if !still_waiting {
+                writeln!(
+                    Serial,
+                    "disk-request: cancel ticket={ticket} reason=stale-task"
+                )
+                .ok();
+            }
+            self.finish_file_page(memory, ticket, result);
             return;
         };
         let result = result.map_or_else(
@@ -1233,22 +1673,6 @@ impl Processes {
         )
         .ok();
         proc.reply(result);
-    }
-
-    fn finish_page_read(&mut self, memory: &mut Memory, ticket: u64, result: Result<usize, i64>) {
-        let swap = self
-            .slots
-            .iter()
-            .flatten()
-            .find_map(|process| match process.state {
-                State::WaitingSwapIn(wait) if wait.ticket == ticket => Some(wait),
-                _ => None,
-            });
-        if let Some(wait) = swap {
-            self.finish_swap_in(memory, wait, result);
-        } else {
-            self.finish_file_page(memory, ticket, result);
-        }
     }
 
     fn run_task(
@@ -1534,15 +1958,14 @@ impl Processes {
             .as_mut()
             .expect("futex caller")
             .reply(i64::from(woken));
-        write!(
-            Serial,
+        let record = format_args!(
             "futex: wake pid={pid} object={object} offset={offset:#x} limit={limit} woken={woken}"
-        )
-        .ok();
+        );
         if timed {
-            write!(Serial, " tick={now}").ok();
+            writeln!(Serial, "{record} tick={now}").ok();
+        } else {
+            writeln!(Serial, "{record}").ok();
         }
-        writeln!(Serial).ok();
     }
 
     fn spawn(
@@ -1578,6 +2001,8 @@ impl Processes {
         let index = self.slots.iter().position(Option::is_none).ok_or(EAGAIN)?;
         let pid = i64::try_from(self.next_pid).map_err(|_| EAGAIN)?;
         let parent = self.slots[parent_index].as_ref().expect("fork parent");
+        #[cfg(smp_scheduler_lab)]
+        let parent_root = parent.task.as_ref().expect("fork task").root();
         if memory.has_swapped_pages(parent.task.as_ref().expect("fork task").user_root()) {
             return Err(-16);
         }
@@ -1594,6 +2019,8 @@ impl Processes {
                 return Err(ENOMEM);
             }
         };
+        #[cfg(smp_scheduler_lab)]
+        crate::smp::address_space::bump(parent_root, "fork");
         self.files.duplicate(child.files());
         for end in child.files().pipe_ends() {
             self.pipes.duplicate(end);
@@ -1935,6 +2362,7 @@ impl Processes {
 
     fn finish_child(&mut self, memory: &mut Memory, index: usize, outcome: Outcome) {
         let pid = self.slots[index].as_ref().expect("exiting process").pid;
+        self.cancel_pending_io(index, "process-exit");
         self.release_mutexes(pid);
         let child = self.slots[index].as_mut().expect("exiting process");
         let parent = child.parent;
@@ -1964,6 +2392,26 @@ impl Processes {
                 .is_some_and(|p| p.pid == parent && p.state == State::WaitingChild(pid))
         }) {
             self.reap(parent_index, index, status);
+        }
+    }
+
+    fn cancel_pending_io(&mut self, index: usize, reason: &'static str) {
+        let Some((state, pid)) = self.slots[index]
+            .as_ref()
+            .map(|process| (process.state, process.pid))
+        else {
+            return;
+        };
+        match state {
+            State::WaitingSwapIn(wait) => Self::log_swap_cancellation(wait, pid, reason),
+            State::WaitingDisk { ticket, .. } | State::WaitingFilePage { ticket, .. } => {
+                writeln!(
+                    Serial,
+                    "disk-request: cancel ticket={ticket} pid={pid} reason={reason}"
+                )
+                .ok();
+            }
+            _ => {}
         }
     }
 

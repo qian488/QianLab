@@ -15,6 +15,8 @@ const EVENTS_PER_CPU: usize = 2048;
 static ENABLED: AtomicBool = AtomicBool::new(false);
 static SCALING: AtomicBool = AtomicBool::new(false);
 static TRACE: AtomicBool = AtomicBool::new(false);
+static SCOPED_HOLD: AtomicBool = AtomicBool::new(false);
+static SUSTAINED_HOLD: AtomicBool = AtomicBool::new(false);
 static RUNNING: AtomicBool = AtomicBool::new(false);
 static CLOCK_REPLIES: [ClockReply; MAX_CPUS] = [const {
     ClockReply {
@@ -36,6 +38,11 @@ static WAIT_EPISODES: AtomicU64 = AtomicU64::new(0);
 static RECHECKS: AtomicU64 = AtomicU64::new(0);
 static LOCK_WAIT: AtomicU64 = AtomicU64::new(0);
 static LOCK_HOLD: AtomicU64 = AtomicU64::new(0);
+static ATA_LOCK_HOLD: AtomicU64 = AtomicU64::new(0);
+static FAULT_LOCK_HOLD: AtomicU64 = AtomicU64::new(0);
+static FIRST_SWAP_ATA_HOLD: AtomicU64 = AtomicU64::new(0);
+static FIRST_SWAP_FAULT_HOLD: AtomicU64 = AtomicU64::new(0);
+static FIRST_SWAP_COUNT: AtomicU64 = AtomicU64::new(0);
 static ROOT_WAIT: AtomicU64 = AtomicU64::new(0);
 static IPIS: AtomicU64 = AtomicU64::new(0);
 static RECLAIMS: AtomicU64 = AtomicU64::new(0);
@@ -106,10 +113,16 @@ pub(crate) fn configure(
     };
     match file.data {
         b"timed" => {}
+        b"timed-hold" => SCOPED_HOLD.store(true, Ordering::Relaxed),
+        b"timed-hold-sustained" => {
+            SCOPED_HOLD.store(true, Ordering::Relaxed);
+            SUSTAINED_HOLD.store(true, Ordering::Relaxed);
+        }
         b"trace" => {
             for events in &EVENTS[..cpus] {
                 events.lock().reserve_exact(EVENTS_PER_CPU);
             }
+            SCOPED_HOLD.store(true, Ordering::Relaxed);
             TRACE.store(true, Ordering::Relaxed);
         }
         _ => return Err("invalid SMP performance mode"),
@@ -144,6 +157,12 @@ pub(crate) fn timestamp() -> u64 {
 
 pub(crate) fn trace_timestamp() -> Option<u64> {
     (TRACE.load(Ordering::Relaxed) && running()).then(timestamp)
+}
+
+pub(crate) fn trace_elapsed(kind: &'static str, pid: u64, id: u64, start: Option<u64>) {
+    if let Some(start) = start {
+        event(kind, pid, id, timestamp().saturating_sub(start));
+    }
 }
 
 fn sample_clock(cpu: usize, samples: &mut [Clock; CLOCK_SAMPLES]) -> Result<(), &'static str> {
@@ -239,6 +258,57 @@ pub(crate) fn lock_duration(kind: &'static str, start: Option<u64>, record: bool
     }
 }
 
+fn hold_timestamp() -> Option<u64> {
+    (SCOPED_HOLD.load(Ordering::Relaxed) && running()).then(timestamp)
+}
+
+pub(crate) struct RuntimeHold {
+    start: Option<u64>,
+    total: &'static AtomicU64,
+}
+
+impl RuntimeHold {
+    pub(crate) fn disk() -> Self {
+        Self {
+            start: hold_timestamp(),
+            total: &ATA_LOCK_HOLD,
+        }
+    }
+
+    pub(crate) fn fault(is_page_fault: bool) -> Self {
+        Self {
+            start: if is_page_fault {
+                hold_timestamp()
+            } else {
+                None
+            },
+            total: &FAULT_LOCK_HOLD,
+        }
+    }
+}
+
+impl Drop for RuntimeHold {
+    fn drop(&mut self) {
+        if let Some(start) = self.start.filter(|_| running()) {
+            let elapsed = timestamp().saturating_sub(start);
+            let previous = self.total.fetch_add(elapsed, Ordering::Relaxed);
+            if SUSTAINED_HOLD.load(Ordering::Relaxed)
+                && core::ptr::eq(self.total, &ATA_LOCK_HOLD)
+                && FIRST_SWAP_COUNT.load(Ordering::Relaxed) == 0
+            {
+                let swaps = SWAPS.load(Ordering::Relaxed);
+                if swaps != 0 {
+                    // RUNTIME is still held, so both cumulative totals use the same boundary.
+                    FIRST_SWAP_ATA_HOLD.store(previous + elapsed, Ordering::Relaxed);
+                    FIRST_SWAP_FAULT_HOLD
+                        .store(FAULT_LOCK_HOLD.load(Ordering::Relaxed), Ordering::Relaxed);
+                    FIRST_SWAP_COUNT.store(swaps, Ordering::Relaxed);
+                }
+            }
+        }
+    }
+}
+
 pub(crate) fn root_wait(pid: u64, rechecks: u64, start: Option<u64>) {
     if running() && rechecks != 0 {
         WAIT_EPISODES.fetch_add(1, Ordering::Relaxed);
@@ -313,6 +383,25 @@ pub(crate) fn finish() -> Result<(), &'static str> {
         measurement.units, measurement.checksum, read(&WAIT_EPISODES), read(&RECHECKS),
         read(&LOCK_WAIT), read(&LOCK_HOLD), read(&ROOT_WAIT), read(&IPIS), read(&RECLAIMS), read(&SWAPS)
     ).ok();
+    if SCOPED_HOLD.load(Ordering::Relaxed) {
+        writeln!(
+            Serial,
+            "smp-perf: fault-lock ata={} page-fault={}",
+            read(&ATA_LOCK_HOLD),
+            read(&FAULT_LOCK_HOLD)
+        )
+        .ok();
+    }
+    if SUSTAINED_HOLD.load(Ordering::Relaxed) {
+        writeln!(
+            Serial,
+            "smp-perf: fault-lock-first-swap ata={} page-fault={} swaps={}",
+            read(&FIRST_SWAP_ATA_HOLD),
+            read(&FIRST_SWAP_FAULT_HOLD),
+            read(&FIRST_SWAP_COUNT)
+        )
+        .ok();
+    }
     let cpus = CPUS.load(Ordering::Relaxed) as usize;
     let scaling = SCALING.load(Ordering::Relaxed);
     if scaling {

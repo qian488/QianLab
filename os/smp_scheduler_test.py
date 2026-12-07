@@ -314,7 +314,7 @@ def verify_process(cpus, lines):
     transfers = [int(match[1]) for line in lines if (match := re.fullmatch(
         rf"ata-async: transfer ticket={file_request} lba=(\d+) words=256", line))]
     require(transfers == list(range(8, 16)), "wrong disk-backed fault transfer")
-    swap_request = one(r"swap-in: block ticket=(\d+) pid=3 address=0x60001000 slot=0 joined=false")[1]
+    swap_request = one(r"swap-in: block ticket=(\d+) pid=3 address=0x60001000 slot=0(?: root-version=\d+)? joined=false")[1]
     one(rf"swap-in: complete ticket={swap_request} pid=3 address=0x60001000 slot=0 writable=true")
     sectors = [int(match[1]) for line in lines if (match := re.fullmatch(
         rf"ata-async: transfer ticket={swap_request} lba=(\d+) words=256", line))]

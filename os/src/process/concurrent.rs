@@ -3,20 +3,28 @@ use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::initramfs::Archive;
-use crate::memory::Memory;
+use crate::memory::{
+    CopiedCowPage, CopiedDiskFilePage, CopiedSwapPage, Frame, FrameAllocator, Memory,
+    PreparedCowCopy, PreparedDiskFilePage, PreparedSwapPage, ReclaimPolicy, ZeroedAnonymousPage,
+    PAGE_SIZE,
+};
 #[cfg(smp_performance_lab)]
 use crate::smp::performance;
 use crate::smp::{self, RangeBatch, RangeRequest, Scheduler, SpinLock, MAX_CPUS};
 use crate::spin::Guard;
 use crate::user::{Outcome, RemoteContext, RemoteSlice, Slice, Task};
-use crate::vmem::{LiveRange, RangeChange};
+use crate::vmem::{BackingFault, FaultRegion, LiveRange, RangeChange};
 use crate::{ata, interrupts, Serial};
 
-use super::{Processes, State, CAPACITY, EBUSY, INIT_PID, QUANTUM};
+use super::{DiskRead, Processes, State, CAPACITY, EBUSY, INIT_PID, QUANTUM};
 
+mod held_disk_test;
 mod locality;
 mod park_test;
+mod swap_replay_test;
+use held_disk_test::HeldDiskTest;
 pub(crate) use park_test::on_ipi as park_test_on_ipi;
+use swap_replay_test::SwapReplayTest;
 
 // A target CPU owns a bounded MPSC notification ring. The ready state remains
 // authoritative under RUNTIME. The ring carries only diagnostics and the
@@ -132,9 +140,17 @@ const RANGE_OBSERVER_PAGE: u64 = 0x60010000;
 
 #[derive(Clone, Copy)]
 pub(crate) enum ReadyPolicy {
-    Static { skewed: bool },
-    Steal { skewed: bool },
-    Affinity { skewed: bool, per_cpu: bool },
+    Static {
+        skewed: bool,
+    },
+    Steal {
+        skewed: bool,
+    },
+    Affinity {
+        skewed: bool,
+        per_cpu: bool,
+        busy_home_futex: bool,
+    },
 }
 
 impl ReadyPolicy {
@@ -156,7 +172,18 @@ impl ReadyPolicy {
                     Err("initramfs file not found") => true,
                     Err(error) => return Err(error),
                 };
-                Ok(Self::Affinity { skewed, per_cpu })
+                let busy_home_futex = match archive.find("/etc/smp-affinity-futex") {
+                    Ok(file) if file.data == b"busy-home" => true,
+                    Ok(file) if file.data == b"prefer-home" => false,
+                    Err("initramfs file not found") => false,
+                    Ok(_) => return Err("invalid SMP futex affinity mode"),
+                    Err(error) => return Err(error),
+                };
+                Ok(Self::Affinity {
+                    skewed,
+                    per_cpu,
+                    busy_home_futex,
+                })
             }
             Ok(_) => Err("invalid SMP ready policy"),
             Err("initramfs file not found") => Ok(Self::Steal { skewed }),
@@ -268,10 +295,34 @@ impl ProcessCpus {
     }
 }
 
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum DiskService {
+    Locked,
+    Split,
+    SplitBatch,
+    SplitCommand,
+    SplitCommandReclaim,
+}
+
+impl DiskService {
+    fn name(self) -> &'static str {
+        match self {
+            Self::Locked => "locked",
+            Self::Split => "split",
+            Self::SplitBatch => "split-batch",
+            Self::SplitCommand => "split-command",
+            Self::SplitCommandReclaim => "split-command-reclaim",
+        }
+    }
+}
+
 struct Runtime {
     memory: Memory,
     processes: Processes,
     kernel_root: u64,
+    disk_service: DiskService,
+    held_disk_test: HeldDiskTest,
+    swap_replay_test: SwapReplayTest,
     outcome: Option<Result<Outcome, &'static str>>,
 }
 
@@ -284,6 +335,44 @@ struct Work {
     kernel_root: u64,
     quantum: u8,
 }
+
+struct FaultRequest {
+    page: u64,
+    error: u64,
+    incarnation: u64,
+    version: u64,
+}
+
+struct AnonymousFault {
+    region: u64,
+    writable: bool,
+    pages_before: usize,
+}
+
+enum FaultPage<Cow, Anonymous, Backing> {
+    Cow(Cow),
+    Anonymous(Anonymous, AnonymousFault),
+    Backing(Backing, BackingFault, usize),
+}
+
+fn backing_fault_name(page: BackingFault) -> &'static str {
+    if page.shared {
+        "smp-shmem"
+    } else {
+        "smp-archive"
+    }
+}
+
+type PreparedFault = FaultPage<PreparedCowCopy, (), (PreparedDiskFilePage, &'static [u8])>;
+type InitializedFault = FaultPage<CopiedCowPage, ZeroedAnonymousPage, CopiedDiskFilePage>;
+
+enum DiskPage<Swap, File> {
+    Swap(Swap),
+    File(File),
+}
+
+type PreparedDiskPage = DiskPage<PreparedSwapPage, PreparedDiskFilePage>;
+type CopiedDiskPage = DiskPage<CopiedSwapPage, CopiedDiskFilePage>;
 
 struct PendingRange {
     root: u64,
@@ -442,6 +531,15 @@ pub(crate) fn run_concurrent(
     scheduler: &Scheduler,
     policy: Option<ReadyPolicy>,
 ) -> (Memory, Result<Outcome, &'static str>) {
+    let disk_service = match archive.find("/etc/smp-disk-service") {
+        Ok(file) if file.data == b"locked" => DiskService::Locked,
+        Ok(file) if file.data == b"split" => DiskService::Split,
+        Ok(file) if file.data == b"split-batch" => DiskService::SplitBatch,
+        Ok(file) if file.data == b"split-command" => DiskService::SplitCommand,
+        Ok(file) if file.data == b"split-command-reclaim" => DiskService::SplitCommandReclaim,
+        Err("initramfs file not found") => DiskService::Split,
+        _ => fatal("invalid SMP disk service mode"),
+    };
     smp::address_space::reset();
     let mut processes = match Processes::new(&mut memory, init, archive) {
         Ok(processes) => processes,
@@ -453,6 +551,18 @@ pub(crate) fn run_concurrent(
         }
     }
     let count = scheduler.cpu_count();
+    let held_disk_test = match archive.find("/etc/smp-test-held-disk") {
+        Ok(file)
+            if file.data == b"1"
+                && count == 2
+                && policy.is_none()
+                && disk_service == DiskService::SplitCommand =>
+        {
+            HeldDiskTest::AwaitingGate
+        }
+        Err("initramfs file not found") => HeldDiskTest::Disabled,
+        _ => fatal("invalid held-disk fixture configuration"),
+    };
     let stale_test = count >= 3
         && matches!(policy, Some(ReadyPolicy::Affinity { per_cpu: true, .. }))
         && archive
@@ -464,7 +574,10 @@ pub(crate) fn run_concurrent(
             .find("/etc/smp-test-stale-reuse")
             .is_ok_and(|file| file.data == b"1");
     // Keep the gated user slices active until their peers reach the fixture.
-    let quantum = if stale_reuse || archive.find("/etc/cow-rendezvous-test").is_ok() {
+    let quantum = if stale_reuse
+        || held_disk_test != HeldDiskTest::Disabled
+        || archive.find("/etc/cow-rendezvous-test").is_ok()
+    {
         0
     } else if archive.find("/etc/live-vmem-test").is_ok() {
         64
@@ -475,8 +588,19 @@ pub(crate) fn run_concurrent(
         .find("/etc/smp-stop-wait")
         .is_ok_and(|file| file.data == b"epoch");
     let mut cpus = ProcessCpus::new(count, quantum, epoch_wait, policy);
-    if let Some(ReadyPolicy::Affinity { per_cpu, .. }) = policy {
+    if let Some(ReadyPolicy::Affinity {
+        per_cpu,
+        busy_home_futex,
+        ..
+    }) = policy
+    {
         cpus.locality = Some(locality::Locality::new(per_cpu, stale_test, stale_reuse));
+        let placement = if busy_home_futex {
+            "busy-home"
+        } else {
+            "prefer-home"
+        };
+        writeln!(Serial, "smp-locality: futex placement={placement}").ok();
     }
     park_test::configure(archive, cpus.count, cpus.locality.is_some())
         .unwrap_or_else(|error| fatal(error));
@@ -494,11 +618,19 @@ pub(crate) fn run_concurrent(
             });
     }
     processes.concurrent = Some(cpus);
+    let mode = disk_service.name();
+    writeln!(Serial, "smp-disk: service mode={mode}").ok();
     NOTIFY_MAILBOX_ENABLED.store(policy.is_some(), Ordering::Release);
     *RUNTIME.lock() = Some(Box::new(Runtime {
         memory,
         processes,
         kernel_root: scheduler.kernel_root(),
+        disk_service,
+        held_disk_test,
+        swap_replay_test: SwapReplayTest::from_archive(
+            archive,
+            count == 2 && policy.is_none() && disk_service == DiskService::SplitCommand,
+        ),
         outcome: None,
     }));
     for mailbox in &NOTIFY_MAILBOX[..scheduler.cpu_count()] {
@@ -559,15 +691,254 @@ pub(crate) fn concurrent_ap(cpu: usize) -> ! {
     crate::halt()
 }
 
+type DiskCompletion = (u64, Result<usize, i64>);
+type WaitSnapshot = [Option<(u64, State)>; CAPACITY];
+
+fn finish_disk_service(
+    disk: ata::Disk,
+    swap: Option<super::swap::Wait>,
+    stage_swap: bool,
+    completion: Option<DiskCompletion>,
+    frames: &FrameAllocator,
+    reclaim_for_copy: bool,
+) -> (MeasuredGuard, WaitSnapshot) {
+    let mut publish_guard = None;
+    let staged = completion.and_then(|(ticket, result)| {
+        if result != Ok(PAGE_SIZE as usize) {
+            return None;
+        }
+        if let Some(wait) = swap {
+            // The issued request pins its slot through completion.
+            // Publication revalidates the waiter and mapping.
+            return (stage_swap && wait.ticket == ticket).then(|| {
+                (
+                    ticket,
+                    PreparedDiskPage::Swap(PreparedSwapPage::from_read(wait.key)),
+                )
+            });
+        }
+        let mut guard = MeasuredGuard::lock(true);
+        let page = guard
+            .guard
+            .as_mut()
+            .expect("active process scheduler")
+            .prepare_file_for_copy(ticket);
+        publish_guard = Some(guard);
+        page.map(|page| (ticket, PreparedDiskPage::File(page)))
+    });
+    let copied = if let Some((ticket, staged)) = staged {
+        drop(publish_guard.take());
+        let data = disk
+            .read_result(PAGE_SIZE as usize)
+            .try_into()
+            .expect("whole swap page");
+        let frame = frames
+            .try_allocate_data()
+            .map(|frame| (frame, false))
+            .or_else(|| {
+                let wait = swap.filter(|_| reclaim_for_copy)?;
+                let mut guard = MeasuredGuard::lock(true);
+                let runtime = guard.guard.as_mut().expect("active process scheduler");
+                let frame = reclaim_frame_for_swap(runtime, wait);
+                if frame.is_none() {
+                    publish_guard = Some(guard);
+                }
+                frame.map(|frame| (frame, true))
+            });
+        frame.map(|(frame, _reclaimed)| match staged {
+            PreparedDiskPage::Swap(page) => {
+                let page = page.copy(frame, data);
+                #[cfg(smp_performance_lab)]
+                if _reclaimed {
+                    performance::reclaimed();
+                    performance::event("swap-reclaim-staged", 0, ticket, 0);
+                }
+                writeln!(Serial, "swap-in: staged ticket={ticket}").ok();
+                CopiedDiskPage::Swap(page)
+            }
+            PreparedDiskPage::File(page) => {
+                let page = page.copy(frame, data);
+                writeln!(Serial, "disk-file: staged ticket={ticket}").ok();
+                CopiedDiskPage::File(page)
+            }
+        })
+    } else {
+        None
+    };
+    let mut guard = publish_guard.unwrap_or_else(|| MeasuredGuard::lock(true));
+    let runtime = guard.guard.as_mut().expect("active process scheduler");
+    let waiting = runtime.waiting();
+    #[cfg(smp_performance_lab)]
+    let _hold = performance::RuntimeHold::disk();
+    let service_ticket = runtime.processes.disk.service_ticket();
+    #[cfg(smp_performance_lab)]
+    let return_start = performance::trace_timestamp();
+    runtime.processes.disk.restore_after_service(disk);
+    if let Some((ticket, result)) = completion {
+        #[cfg(smp_performance_lab)]
+        if swap.is_some_and(|wait| wait.ticket == ticket) {
+            performance::trace_elapsed("swap-ata-return", 0, ticket, return_start);
+        }
+        assert!(runtime.processes.staged_swap.is_none());
+        assert!(runtime.processes.staged_file.is_none());
+        match copied {
+            Some(CopiedDiskPage::Swap(page)) => runtime.processes.staged_swap = Some(page),
+            Some(CopiedDiskPage::File(page)) => runtime.processes.staged_file = Some(page),
+            None => {}
+        }
+        runtime.publish_device_read(swap, (ticket, result));
+    }
+    if runtime.processes.pressure_swap {
+        if let Some(ticket) = service_ticket {
+            for process in runtime.processes.slots.iter_mut().flatten() {
+                if process.state == State::WaitingPressure(ticket) {
+                    process.state = State::Ready;
+                }
+            }
+        }
+    }
+    #[cfg(smp_performance_lab)]
+    drop(_hold);
+    (guard, waiting)
+}
+
+fn reclaim_frame_for_swap(runtime: &mut Runtime, wait: super::swap::Wait) -> Option<Frame> {
+    #[cfg(smp_performance_lab)]
+    let _hold = performance::RuntimeHold::disk();
+    let root = wait.key.root;
+    if runtime.outcome.is_some()
+        || runtime.processes.pressure_swap
+        || !matches!(runtime.processes.reclaim_policy, ReclaimPolicy::Fixed)
+        || runtime.processes.swap_read.map(|read| read.wait) != Some(wait)
+        || runtime.processes.has_address_space_owner(root)
+    {
+        return None;
+    }
+    let (index, _) = runtime.processes.swap_in_waiter(&runtime.memory, wait)?;
+    let task = runtime.processes.ready_task(index);
+    runtime.memory.take_fixed_swap_reclaim(task, wait.key)
+}
+
+struct ActiveDiskCommand {
+    disk: ata::Disk,
+    swap: Option<super::swap::Wait>,
+    reclaim_for_copy: bool,
+}
+
 fn run_cpu(cpu: usize) {
+    let frames = RUNTIME
+        .lock()
+        .as_ref()
+        .expect("active process scheduler")
+        .memory
+        .frame_allocator();
     let mut cursor = 0;
+    let mut command_disk: Option<ActiveDiskCommand> = None;
     loop {
+        let command_completion = command_disk.as_mut().and_then(|command| {
+            let disk = &mut command.disk;
+            if !disk.needs_poll() {
+                return None;
+            }
+            let gated_tick = if disk.has_gated_read() {
+                let (tick, release) = {
+                    let mut guard = MeasuredGuard::lock(true);
+                    let runtime = guard.guard.as_mut().expect("active process scheduler");
+                    let now = interrupts::ticks();
+                    let release = runtime.update_command_gate(disk);
+                    (now, release)
+                };
+                if release {
+                    disk.release_gate();
+                }
+                Some(tick)
+            } else {
+                None
+            };
+            let completion = disk.poll_read_at(gated_tick);
+            #[cfg(smp_performance_lab)]
+            if let Some((ticket, _)) = completion {
+                super::swap::trace_disk_completion(command.swap, ticket);
+            }
+            completion
+        });
+        let mut release_command_gate = false;
         let candidate = locality::snapshot(cpu, cursor);
         let (work, peer, polls_disk, waits_key, tick) = {
-            let mut guard = MeasuredGuard::lock(true);
+            let (mut guard, mut waiting) = if let Some(completion) = command_completion {
+                let command = command_disk.take().expect("completed command disk");
+                finish_disk_service(
+                    command.disk,
+                    command.swap,
+                    true,
+                    Some(completion),
+                    &frames,
+                    command.reclaim_for_copy,
+                )
+            } else {
+                let guard = MeasuredGuard::lock(true);
+                let waiting = guard
+                    .guard
+                    .as_ref()
+                    .expect("active process scheduler")
+                    .waiting();
+                (guard, waiting)
+            };
+            let runtime = guard.guard.as_mut().expect("active process scheduler");
+            if cpu == 0
+                && runtime.disk_service != DiskService::Locked
+                && command_completion.is_none()
+            {
+                let turn = if let Some(command) = &command_disk {
+                    release_command_gate = runtime.update_command_gate(&command.disk);
+                    None
+                } else {
+                    runtime.prepare_disk_service()
+                };
+                if let Some((mut disk, start)) = turn {
+                    let swap = runtime.processes.swap_read.map(|read| read.wait);
+                    let stage_swap = !runtime.processes.pressure_swap;
+                    let reclaim_for_copy = runtime.disk_service == DiskService::SplitCommandReclaim;
+                    let retain_command = stage_swap
+                        && (runtime.disk_service == DiskService::SplitCommand || reclaim_for_copy);
+                    let batch_swap = runtime.disk_service == DiskService::SplitBatch
+                        && stage_swap
+                        && swap.is_some();
+                    if runtime.waiting() != waiting {
+                        runtime.log_wakes(waiting);
+                        runtime.update_ready(waiting);
+                    }
+                    drop(guard);
+                    let completion = match start {
+                        Some(read) => read.start(&mut disk),
+                        None if batch_swap => disk.poll_swap_read_batch(),
+                        None => disk.poll_read(),
+                    };
+                    if retain_command && completion.is_none() {
+                        command_disk = Some(ActiveDiskCommand {
+                            disk,
+                            swap,
+                            reclaim_for_copy,
+                        });
+                        guard = MeasuredGuard::lock(true);
+                        let runtime = guard.guard.as_mut().expect("active process scheduler");
+                        waiting = runtime.waiting();
+                        release_command_gate = runtime.update_command_gate(
+                            &command_disk.as_ref().expect("retained command disk").disk,
+                        );
+                    } else {
+                        #[cfg(smp_performance_lab)]
+                        if let Some((ticket, _)) = completion {
+                            super::swap::trace_disk_completion(swap, ticket);
+                        }
+                        (guard, waiting) =
+                            finish_disk_service(disk, swap, stage_swap, completion, &frames, false);
+                    }
+                }
+            }
             let runtime = guard.guard.as_mut().expect("active process scheduler");
             let tick = interrupts::ticks();
-            runtime.service(cpu, tick);
+            runtime.service(cpu, tick, waiting);
             if runtime.outcome.is_some() {
                 break;
             }
@@ -582,6 +953,13 @@ fn run_cpu(cpu: usize) {
                 tick,
             )
         };
+        if release_command_gate {
+            command_disk
+                .as_mut()
+                .expect("active command disk")
+                .disk
+                .release_gate();
+        }
         notify_peers(cpu, peer);
         let Some(work) = work else {
             let mut park_probe = false;
@@ -595,7 +973,11 @@ fn run_cpu(cpu: usize) {
                     && (cpu != 0
                         || (tick == interrupts::ticks()
                             && (!waits_key || !interrupts::key_pending())
-                            && (!polls_disk || !ata::irq_pending())));
+                            && (!polls_disk || !ata::irq_pending())
+                            && command_disk
+                                .as_ref()
+                                .is_none_or(|command| !command.disk.needs_poll())
+                            && !runtime.processes.disk.service_gate_release_pending()));
                 drop(guard);
                 if idle {
                     park_probe = park_test::before_halt(cpu);
@@ -636,13 +1018,65 @@ fn run_cpu(cpu: usize) {
             if !runtime.processes.has_address_space_owner(root) {
                 #[cfg(smp_performance_lab)]
                 performance::root_wait(pid, rechecks, waiting_since);
-                runtime.complete(cpu, index, pid, sequence, result.take().unwrap());
+                let result = result.take().unwrap();
+                #[cfg(smp_performance_lab)]
+                let fault_start = result
+                    .page_fault()
+                    .and_then(|_| performance::trace_timestamp());
+                let prepared = runtime.prepare_fault(cpu, index, pid, sequence, &result);
+                #[cfg(smp_performance_lab)]
+                performance::trace_elapsed("fault-prepare", pid, sequence, fault_start);
+                let fault = if let Some((request, prepared)) = prepared {
+                    drop(guard);
+                    if let Some(frame) = frames.try_allocate_data() {
+                        let initialized = match prepared {
+                            PreparedFault::Cow(prepared) => {
+                                // The source is pinned and the destination has no user mapping.
+                                let copied = unsafe { prepared.copy(frame) };
+                                writeln!(Serial, "smp-cow: copied seq={sequence} cpu={cpu} pid={pid} root={root:#x} address={:#x}", request.page).ok();
+                                InitializedFault::Cow(copied)
+                            }
+                            PreparedFault::Anonymous((), fault) => {
+                                let frame = ZeroedAnonymousPage::zero(frame);
+                                writeln!(Serial, "smp-anon: zeroed seq={sequence} cpu={cpu} pid={pid} root={root:#x} address={:#x}", request.page).ok();
+                                InitializedFault::Anonymous(frame, fault)
+                            }
+                            PreparedFault::Backing((prepared, data), page, pages_before) => {
+                                let copied = prepared.copy(frame, data);
+                                let kind = backing_fault_name(page);
+                                writeln!(Serial, "{kind}: copied seq={sequence} cpu={cpu} pid={pid} root={root:#x} address={:#x}", request.page).ok();
+                                InitializedFault::Backing(copied, page, pages_before)
+                            }
+                        };
+                        guard = MeasuredGuard::lock(true);
+                        Some((request, initialized))
+                    } else {
+                        guard = MeasuredGuard::lock(true);
+                        let runtime = guard.guard.as_mut().expect("active process scheduler");
+                        runtime.fault_allocation_failed(cpu, index, sequence, request, prepared);
+                        None
+                    }
+                } else {
+                    None
+                };
+                let runtime = guard.guard.as_mut().expect("active process scheduler");
+                runtime.complete(cpu, index, pid, sequence, result, fault);
+                // Init runs on the BSP. Return the device at its trap boundary
+                // before cleanup or a switch to pressure-driven synchronous I/O.
+                if runtime.outcome.is_some() || runtime.processes.pressure_swap {
+                    if let Some(command) = command_disk.take() {
+                        runtime.processes.disk.restore_after_service(command.disk);
+                    }
+                }
                 if runtime.cpus().locality.is_none() {
                     runtime.refresh_ready();
                 }
                 break runtime.should_notify(cpu);
             }
-            if runtime.outcome.is_none() && runtime.cpus().live_change.is_none() {
+            if runtime.outcome.is_none()
+                && runtime.cpus().live_change.is_none()
+                && !runtime.fault_init_in_progress(root)
+            {
                 if let Some(change) = result.as_ref().and_then(RemoteSlice::range_change) {
                     #[cfg(smp_performance_lab)]
                     performance::root_wait(pid, rechecks, waiting_since);
@@ -682,11 +1116,14 @@ fn run_cpu(cpu: usize) {
         };
         notify_peers(cpu, peer);
     }
-    let targets = RUNTIME
-        .lock()
-        .as_mut()
-        .expect("active process scheduler")
-        .should_notify(cpu);
+    let targets = {
+        let mut guard = RUNTIME.lock();
+        let runtime = guard.as_mut().expect("active process scheduler");
+        if let Some(command) = command_disk {
+            runtime.processes.disk.restore_after_service(command.disk);
+        }
+        runtime.should_notify(cpu)
+    };
     notify_peers(cpu, targets);
 }
 
@@ -765,26 +1202,38 @@ impl Runtime {
         }
         if self.cpus().locality.is_some() {
             let tick = interrupts::ticks();
+            let busy_home_futex = matches!(
+                self.cpus().policy,
+                Some(ReadyPolicy::Affinity {
+                    busy_home_futex: true,
+                    ..
+                })
+            );
             for (index, previous) in waiting.into_iter().enumerate() {
                 let ready = self.processes.slots[index]
                     .as_ref()
                     .filter(|p| p.state == State::Ready)
                     .map(|process| {
-                        (
-                            process.pid,
-                            self.cpus().target(index, process.pid),
-                            self.ready_root(index),
-                            self.processes.schedule_key(index),
-                        )
+                        let waking = previous.filter(|(pid, _)| *pid == process.pid);
+                        let early_futex = busy_home_futex
+                            && waking.is_some_and(|(_, state)| {
+                                matches!(state, State::WaitingFutex { deadline: None, .. })
+                            });
+                        locality::ReadyState {
+                            pid: process.pid,
+                            home: self.cpus().target(index, process.pid),
+                            eligible: self.ready_root(index),
+                            key: self.processes.schedule_key(index),
+                            waking: waking.is_some(),
+                            early_futex_root: early_futex
+                                .then(|| self.processes.ready_task(index).root()),
+                        }
                     });
-                let waking = ready
-                    .zip(previous)
-                    .is_some_and(|(ready, (pid, _))| ready.0 == pid);
                 self.cpus_mut()
                     .locality
                     .as_mut()
                     .unwrap()
-                    .update(index, ready, waking, tick);
+                    .update(index, ready, tick);
             }
             return;
         }
@@ -823,18 +1272,19 @@ impl Runtime {
 
     fn affinity_pick(&self, cpu: usize) -> Option<locality::Ready> {
         let cpus = self.cpus();
-        let busy = cpus.roots.map(|root| root.is_some());
         cpus.locality
             .as_ref()?
-            .select(cpu, cpus.cursor[cpu], &busy, interrupts::ticks())
+            .select(cpu, cpus.cursor[cpu], &cpus.roots, interrupts::ticks())
     }
 
     fn ready_root(&self, index: usize) -> bool {
         let root = self.processes.ready_task(index).root();
         smp::address_space::register(root).unwrap_or_else(|error| fatal(error));
         !self.processes.slots.iter().flatten().any(|other| {
-            matches!(other.state, State::TrapPending { .. })
-                && other.task.as_ref().is_some_and(|task| task.root() == root)
+            matches!(
+                other.state,
+                State::TrapPending { .. } | State::PreparingFault { .. }
+            ) && other.task.as_ref().is_some_and(|task| task.root() == root)
         }) && !self
             .processes
             .disk_completion
@@ -912,6 +1362,17 @@ impl Runtime {
             .pid;
         let source = self.cpus().target(index, pid);
         let cpus = self.cpus_mut();
+        #[cfg(smp_performance_lab)]
+        if let Some(entry) = cpus
+            .locality
+            .as_ref()
+            .and_then(|queue| queue.item(index))
+            .filter(|entry| {
+                source != cpu && entry.early_futex_steal(&cpus.roots, interrupts::ticks())
+            })
+        {
+            performance::event("early-futex-steal", pid, entry.generation, source as u64);
+        }
         if cpus.policy.is_some() {
             cpus.ready[source] &= !(1 << index);
             cpus.placements[index] = (pid, cpu);
@@ -1087,32 +1548,253 @@ impl Runtime {
         })
     }
 
-    fn complete(&mut self, cpu: usize, index: usize, pid: u64, sequence: u64, result: RemoteSlice) {
+    fn fault_init_in_progress(&self, root: u64) -> bool {
+        self.processes.slots.iter().flatten().any(|process| {
+            matches!(process.state, State::PreparingFault { .. })
+                && process
+                    .task
+                    .as_ref()
+                    .is_some_and(|task| task.root() == root)
+        })
+    }
+
+    fn prepare_fault(
+        &mut self,
+        cpu: usize,
+        index: usize,
+        pid: u64,
+        sequence: u64,
+        result: &RemoteSlice,
+    ) -> Option<(FaultRequest, PreparedFault)> {
+        let (address, error) = result.page_fault()?;
+        if self.outcome.is_some() {
+            return None;
+        }
+        #[cfg(smp_performance_lab)]
+        let _hold = performance::RuntimeHold::fault(true);
+        let process = self.processes.slots[index].as_mut().expect("faulting task");
+        assert!(process.pid == pid && process.state == (State::TrapPending { cpu, sequence }));
+        let pages_before = self.memory.available_pages();
+        if pages_before <= FrameAllocator::LOCKED_MAPPING_RESERVE {
+            // Only the guarded handler may allocate from the reserve.
+            return None;
+        }
+        let task = process.task.as_ref().expect("faulting address space");
+        let root = task.root();
+        let page = address & !(PAGE_SIZE - 1);
+        let (kind, prepared) = if error == 7 {
+            let copy = self.memory.prepare_cow_copy(task.user_root(), address)?;
+            ("smp-cow", PreparedFault::Cow(copy))
+        } else {
+            let region = task.fault_region(address, error)?;
+            if self.memory.user_page_present(task.user_root(), address)
+                || self.memory.swap_key(task.user_root(), page).is_some()
+            {
+                return None;
+            }
+            match region {
+                FaultRegion::Anonymous { id, writable } => (
+                    "smp-anon",
+                    PreparedFault::Anonymous(
+                        (),
+                        AnonymousFault {
+                            region: id,
+                            writable,
+                            pages_before,
+                        },
+                    ),
+                ),
+                FaultRegion::Backing(backing) => {
+                    let source = self.memory.prepare_fault_backing(
+                        backing.backing,
+                        backing.offset,
+                        backing.shared,
+                    )?;
+                    (
+                        backing_fault_name(backing),
+                        PreparedFault::Backing(source, backing, pages_before),
+                    )
+                }
+            }
+        };
+        let (incarnation, version) = smp::address_space::stamp(root);
+        process.state = State::PreparingFault { cpu, sequence };
+        // Reserve the quiescent root against other trap commits, copyout and
+        // reclaim until this CPU publishes or cancels the copy.
+        self.cpus_mut().roots[cpu] = Some(root);
+        writeln!(Serial, "{kind}: prepare seq={sequence} cpu={cpu} pid={pid} root={root:#x} incarnation={incarnation} version={version} address={page:#x}").ok();
+        Some((
+            FaultRequest {
+                page,
+                error,
+                incarnation,
+                version,
+            },
+            prepared,
+        ))
+    }
+
+    fn fault_allocation_failed(
+        &mut self,
+        cpu: usize,
+        index: usize,
+        sequence: u64,
+        request: FaultRequest,
+        prepared: PreparedFault,
+    ) {
+        let kind = match prepared {
+            PreparedFault::Cow(prepared) => {
+                self.memory.cancel_cow_copy(prepared);
+                "smp-cow"
+            }
+            PreparedFault::Anonymous(..) => "smp-anon",
+            PreparedFault::Backing(_, backing, _) => backing_fault_name(backing),
+        };
+        let process = self.processes.slots[index].as_mut().expect("faulting task");
+        let pid = process.pid;
+        let root = process
+            .task
+            .as_ref()
+            .expect("faulting address space")
+            .root();
+        process.state = State::TrapPending { cpu, sequence };
+        self.cpus_mut().release_root(cpu);
+        let page = request.page;
+        writeln!(Serial, "{kind}: cancel seq={sequence} cpu={cpu} pid={pid} root={root:#x} address={page:#x} reason=frame-unavailable").ok();
+    }
+
+    fn complete(
+        &mut self,
+        cpu: usize,
+        index: usize,
+        pid: u64,
+        sequence: u64,
+        result: RemoteSlice,
+        initialized: Option<(FaultRequest, InitializedFault)>,
+    ) {
         let process = self.processes.slots[index]
             .as_ref()
             .expect("stopped process");
-        assert!(process.pid == pid && process.state == (State::TrapPending { cpu, sequence }));
-        if self.outcome.is_some() {
+        let expected = if initialized.is_some() {
+            State::PreparingFault { cpu, sequence }
+        } else {
+            State::TrapPending { cpu, sequence }
+        };
+        assert!(process.pid == pid && process.state == expected);
+        if self.outcome.is_some() && initialized.is_none() {
             return;
         }
-        let root = process.task.as_ref().expect("stopped task").root();
-        debug_assert!(!self.processes.has_address_space_owner(root));
+        let task = process.task.as_ref().expect("stopped task");
+        let root = task.root();
         writeln!(
             Serial,
             "smp-concurrent: process commit cpu={cpu} pid={pid} seq={sequence} root={root:#x}"
         )
         .ok();
         let waiting = self.waiting();
+        #[cfg(smp_performance_lab)]
+        let fault_hold = performance::RuntimeHold::fault(result.page_fault().is_some());
+        let mut fault_published = false;
+        if let Some((fault, initialized)) = initialized {
+            let current = smp::address_space::stamp(root);
+            let valid = self.outcome.is_none() && current == (fault.incarnation, fault.version);
+            let (kind, operation) = match initialized {
+                InitializedFault::Cow(copied) => {
+                    fault_published =
+                        self.memory
+                            .finish_cow_copy(task.user_root(), pid, copied, valid);
+                    ("smp-cow", "cow")
+                }
+                InitializedFault::Anonymous(
+                    frame,
+                    AnonymousFault {
+                        region,
+                        writable,
+                        pages_before,
+                    },
+                ) => {
+                    let error = fault.error;
+                    let permissions = (valid
+                        && task.fault_region(fault.page, error)
+                            == Some(FaultRegion::Anonymous {
+                                id: region,
+                                writable,
+                            })
+                        && self.memory.swap_key(task.user_root(), fault.page).is_none())
+                    .then_some(writable);
+                    fault_published = self.memory.finish_anonymous_page(
+                        task.user_root(),
+                        fault.page,
+                        permissions,
+                        frame,
+                    );
+                    if fault_published {
+                        writeln!(Serial, "vmem: commit pid={pid} address={:#x} error={error:#x} pages-before={pages_before} pages-after={}", fault.page, self.memory.available_pages()).ok();
+                    }
+                    ("smp-anon", "anonymous-fault")
+                }
+                InitializedFault::Backing(copied, backing, pages_before) => {
+                    if valid
+                        && task.fault_region(fault.page, fault.error)
+                            == Some(FaultRegion::Backing(backing))
+                    {
+                        if let Ok((frame, fresh)) = self.memory.map_copied_fault_backing(
+                            task.user_root(),
+                            fault.page,
+                            backing.writable,
+                            backing.shared,
+                            copied,
+                        ) {
+                            fault_published = true;
+                            if Serial::enabled() {
+                                let address = fault.page;
+                                let id = backing.backing;
+                                let mode = if fresh { "new" } else { "reuse" };
+                                let pages_after = self.memory.available_pages();
+                                if backing.shared {
+                                    writeln!(Serial, "shmem: fault pid={pid} address={address:#x} id={id} mode={mode} frame={frame:#x} pages-before={pages_before} pages-after={pages_after}").ok();
+                                } else {
+                                    let offset = backing.offset as u64 * PAGE_SIZE;
+                                    writeln!(Serial, "filemap: fault pid={pid} address={address:#x} offset={offset:#x} id={id} mode={mode} frame={frame:#x} pages-before={pages_before} pages-after={pages_after}").ok();
+                                }
+                            }
+                        }
+                    } else {
+                        self.memory.release_copied_disk_file_page(copied);
+                    }
+                    (
+                        backing_fault_name(backing),
+                        if backing.shared {
+                            "shared-fault"
+                        } else {
+                            "archive-fault"
+                        },
+                    )
+                }
+            };
+            if fault_published {
+                smp::address_space::bump(root, operation);
+            }
+            let disposition = if fault_published { "publish" } else { "cancel" };
+            writeln!(Serial, "{kind}: {disposition} seq={sequence} cpu={cpu} pid={pid} root={root:#x} address={:#x} version={}", fault.page, smp::address_space::version(root)).ok();
+            self.cpus_mut().release_root(cpu);
+        }
+        if self.outcome.is_some() {
+            return;
+        }
+        debug_assert!(!self.processes.has_address_space_owner(root));
         let range_observer = self.cpus().independent_root_test
             && pid == 4
             && result.page_fault() == Some((RANGE_OBSERVER_PAGE, 4));
         self.processes.record_concurrent_stop(index, result.ticks());
-        if let Some(outcome) = self
-            .processes
-            .complete_batch_slice(&mut self.memory, index, result)
+        if let Some(outcome) =
+            self.processes
+                .complete_batch_slice(&mut self.memory, index, result, fault_published)
         {
             self.outcome = Some(Ok(outcome));
         }
+        #[cfg(smp_performance_lab)]
+        drop(fault_hold);
         if range_observer {
             if cpu != 3
                 || self
@@ -1145,14 +1827,68 @@ impl Runtime {
         }
     }
 
-    fn service(&mut self, cpu: usize, tick: u64) {
+    fn prepare_disk_service(&mut self) -> Option<(ata::Disk, Option<DiskRead>)> {
+        #[cfg(smp_performance_lab)]
+        let _hold = performance::RuntimeHold::disk();
+        let processes = &mut self.processes;
+        if self.outcome.is_some() {
+            return None;
+        }
+        if !processes.commit_held_disk_read(&mut self.memory) {
+            self.release_held_disk_test_root();
+            return None;
+        }
+        let start = if processes.disk.busy() {
+            if !processes.disk.needs_poll() {
+                return None;
+            }
+            None
+        } else {
+            #[cfg(smp_performance_lab)]
+            let select_start = performance::trace_timestamp();
+            let read = processes.next_disk_read(&mut self.memory)?;
+            #[cfg(smp_performance_lab)]
+            if read.swap {
+                performance::trace_elapsed("swap-ata-select", 0, read.ticket, select_start);
+            }
+            Some(read)
+        };
+        #[cfg(smp_performance_lab)]
+        let loan_start = performance::trace_timestamp();
+        let disk = processes
+            .disk
+            .take_for_service(start.as_ref().map(|read| read.ticket));
+        #[cfg(smp_performance_lab)]
+        if let Some(read) = start.as_ref().filter(|read| read.swap) {
+            performance::trace_elapsed("swap-ata-loan", 0, read.ticket, loan_start);
+        }
+        Some((disk, start))
+    }
+
+    fn prepare_file_for_copy(&mut self, ticket: u64) -> Option<PreparedDiskFilePage> {
+        #[cfg(smp_performance_lab)]
+        let _hold = performance::RuntimeHold::disk();
+        // Anonymous reclaim may need the drive. Complete under the same
+        // guard when it is enabled so staging cannot reserve the last frame
+        // while another CPU still sees the drive as loaned out.
+        if self.outcome.is_some() || self.processes.pressure_swap {
+            return None;
+        }
+        self.processes
+            .prepare_file_completion(&mut self.memory, ticket)
+    }
+
+    fn service(&mut self, cpu: usize, tick: u64, waiting: [Option<(u64, State)>; CAPACITY]) {
         if self.outcome.is_some() {
             return;
         }
-        let waiting = self.waiting();
         let processes = &mut self.processes;
         if cpu == 0 {
-            processes.service_disk(&mut self.memory);
+            if self.disk_service == DiskService::Locked {
+                #[cfg(smp_performance_lab)]
+                let _hold = performance::RuntimeHold::disk();
+                processes.service_disk(&mut self.memory);
+            }
             while let Some((index, outcome)) = processes.next_page_read_failure() {
                 if let Some(outcome) = processes.finish_process(&mut self.memory, index, outcome) {
                     self.outcome = Some(Ok(outcome));
@@ -1264,21 +2000,12 @@ impl Runtime {
     }
 }
 
-impl State {
-    pub(super) fn disk_ticket(self) -> Option<u64> {
-        match self {
-            Self::WaitingDisk { ticket, .. } | Self::WaitingFilePage { ticket, .. } => Some(ticket),
-            Self::WaitingSwapIn(wait) => Some(wait.ticket),
-            _ => None,
-        }
-    }
-}
-
 fn wait_data(state: State) -> Option<(&'static str, u64)> {
     Some(match state {
         State::WaitingDisk { ticket, .. } => ("disk", ticket),
         State::WaitingFilePage { ticket, .. } => ("file-page", ticket),
         State::WaitingSwapIn(wait) => ("swap-in", wait.ticket),
+        State::WaitingPressure(ticket) => ("pressure", ticket),
         State::WaitingFutex { ticket, .. } => ("futex", ticket),
         State::WaitingMutex { ticket, .. } => ("mutex", ticket),
         State::WaitingKey(ticket) => ("key", ticket),

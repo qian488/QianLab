@@ -13,8 +13,13 @@ global _start
     %define CHECK_NX 0
 %endif
 
+%ifndef CHECK_READONLY
+    %define CHECK_READONLY 0
+%endif
+
 %define PAGE 4096
 %define TARGET 0x60001000
+%define WORKER_PAGE 0x60008000
 %define READER 2
 %define WORKER 3
 %define TICKS 4
@@ -51,7 +56,7 @@ _start:
 
     mov r15d, 202
     syscall 8, READER
-%if PERMANENT_ERROR || CHECK_NX
+%if PERMANENT_ERROR || CHECK_NX || CHECK_READONLY
     expect -5
 %else
     expect 0
@@ -88,6 +93,14 @@ reader:
     syscall 0, 'G'
 
     mov r15d, 204
+%if CHECK_READONLY
+    syscall 26, TARGET, PAGE, 1
+    expect 0
+    syscall 0, 'R'
+    ; The first access since swap-out is a write to a read-only region.
+    mov byte [abs TARGET + PAGE - 1], 0x5a
+    jmp fail
+%else
     syscall 0, 'R'
     mov edi, TARGET
     xor ecx, ecx
@@ -113,9 +126,21 @@ reader:
 %endif
     syscall 1, 0
     ud2
+%endif
 
 worker:
     mov r15d, 205
+%ifdef FAULT_DURING_IO
+.wait_irq:
+    syscall 42, 1
+    cmp rax, 1
+    jne .wait_irq
+    syscall 13, WORKER_PAGE, PAGE, 3
+    expect WORKER_PAGE
+    mov byte [abs WORKER_PAGE], 0x5d
+    cmp byte [abs WORKER_PAGE], 0x5d
+    jne fail
+%endif
     syscall 37, 0
     mov r12, rax
     syscall 0, 'B'

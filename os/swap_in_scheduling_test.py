@@ -19,6 +19,8 @@ CASES = (
     ("irq", "schedule", (), "irq"),
     ("irq-deferred", "schedule", (), "irq-deferred"),
     ("nx", "schedule", ("CHECK_NX=1",), "irq"),
+    ("readonly-sync", "schedule", ("CHECK_READONLY=1",), "sync"),
+    ("readonly-irq", "schedule", ("CHECK_READONLY=1",), "irq"),
     ("timeout", "schedule", ("HOLD_GATE=1",), "irq-deferred"),
     ("read-retry", "schedule", (), "irq-deferred"),
     ("permanent-read-error", "schedule", ("PERMANENT_ERROR=1",), "irq-deferred"),
@@ -104,7 +106,9 @@ def verify(image, release, target_dir, qemu_monitor, wait_for, *, linker):
                 slots.remove(slot)
         trace.require(not slots, "guest exited with occupied swap slots")
 
-        if fixture == "schedule":
+        if name in ("readonly-sync", "readonly-irq"):
+            summary = verify_readonly_swap(trace)
+        elif fixture == "schedule":
             summary = verify_schedule(trace, mode)
         elif fixture == "threads":
             summary = verify_threads(trace)
@@ -171,7 +175,7 @@ def verify_schedule(trace, mode):
     worker_start = r"user: write_byte=0x42"
     worker_done = r"user: write_byte=0x57"
     swap_in = rf"swap: in address={ADDRESS} slot=0 writable=true"
-    block = rf"swap-in: block ticket=1 pid=2 address={ADDRESS} slot=0 joined=false"
+    block = rf"swap-in: block ticket=1 pid=2 address={ADDRESS} slot=0(?: root-version=\d+)? joined=false"
     trace.ordered(r"user: write_byte=0x47", reader, worker_start, worker_done)
     expected_errors = {"read-retry": ["35"], "permanent-read-error": ["35", "35"]}
     errors = trace.values(r"ata: error lba=(\d+) status=0x[0-9a-f]+ error=0x[0-9a-f]+")
@@ -228,14 +232,34 @@ def verify_schedule(trace, mode):
             "worker_ticks_total": ticks, "tickets": ticket, "permanent_error": terminal_error}
 
 
+def verify_readonly_swap(trace, *, concurrent=False):
+    denied_address = "0x60001fff"
+    fault = (rf"smp-concurrent: process page-fault cpu=1 pid=2 address={denied_address} error=0x6"
+             if concurrent else rf"exception: vector=14 error=0x6 rip=0x[0-9a-f]+ cr2={denied_address}")
+    trace.ordered(
+        rf"swap: out address={ADDRESS} slot=0 .*",
+        rf"vmem: protect root=0x[0-9a-f]+ address={ADDRESS} length=0x1000 prot=1",
+        r"user: write_byte=0x52", fault, r"process: fault pid=2 vector=14", r"swap: discard slot=0",
+        r"process: reap parent=1 pid=2 result=-5",
+    )
+    trace.require(not trace.events(
+        r"swap-in: .*|swap: (?:in|read-failed|pin-read|unpin-read) .*|ata-async: .*|ata: (?:sector|error) .*"
+    ), "the denied first write reached swap-in or attempted an ATA read")
+    trace.require(not trace.events(r"user: write_byte=0x44"), "the denied first write returned to user code")
+    return {"fault_error": "0x6", "fault_address": denied_address, "swap_in_requests": 0}
+
+
 def verify_threads(trace):
     name = trace.name
-    start = rf"swap-in: block ticket=1 pid=2 address={ADDRESS} slot=0 joined=false"
+    start = rf"swap-in: block ticket=1 pid=2 address={ADDRESS} slot=0(?: root-version=\d+)? joined=false"
     release = r"ata-async: release ticket=1"
     trace.sectors(1, SWAP_SECTORS)
     if name == "remap":
-        trace.ordered(start, r"swap: discard slot=0", r"user: write_byte=0x4d", release,
+        pin = rf"swap: pin-read slot=0 address={ADDRESS} generation=(\d+)"
+        generation = trace.one(pin)[1]
+        trace.ordered(start, pin, r"swap: discard slot=0", r"user: write_byte=0x4d", release,
                       rf"swap-in: stale ticket=1 pid=2 address={ADDRESS} slot=0",
+                      rf"swap: unpin-read slot=0 address={ADDRESS} generation={generation}",
                       r"user: write_byte=0x44")
         trace.require(not trace.events(r"swap: in .*") and not trace.events(r"swap-in: complete .*"),
                       "stale completion was installed after remapping")
@@ -244,7 +268,7 @@ def verify_threads(trace):
         if name == "mprotect":
             trace.ordered(start, r"user: write_byte=0x50", release)
         else:
-            trace.ordered(start, rf"swap-in: block ticket=1 pid=3 address={ADDRESS} slot=0 joined=true",
+            trace.ordered(start, rf"swap-in: block ticket=1 pid=3 address={ADDRESS} slot=0(?: root-version=\d+)? joined=true",
                           release)
         install = rf"swap: in address={ADDRESS} slot=0 writable={writable}"
         trace.ordered(release, install,
@@ -266,27 +290,35 @@ def verify_threads(trace):
     return {"hardware_reads": 1, "joined_waiters": 2 if name == "joined" else 1}
 
 
-def verify_pressure(trace):
+def verify_pressure(trace, *, direct_reclaim=False):
     name = trace.name
-    block = rf"swap-in: block ticket=1 pid=1 address={PRESSURE_ADDRESS} slot=0 joined=false"
+    block = rf"swap-in: block ticket=1 pid=1 address={PRESSURE_ADDRESS} slot=0(?: root-version=\d+)? joined=false"
     trace.sectors(1, SWAP_SECTORS)
     committed = trace.events(r"shmem: fault pid=1 .* pages-before=1 pages-after=0")
     reclaim = name == "pressure-reclaim"
     if reclaim:
         trace.one(r"filemap: fault pid=1 address=0x40011000 .* pages-before=1 pages-after=0")
-        trace.ordered(block, r"page-cache: reclaim frame=0x[0-9a-f]+ offset=0",
-                      rf"swap-in: reclaim retry ticket=1 pid=1 address={PRESSURE_ADDRESS} pages=1",
+        reuse = (rf"swap-in: reclaim staged ticket=1 address={PRESSURE_ADDRESS}" if direct_reclaim
+                 else rf"swap-in: reclaim retry ticket=1 pid=1 address={PRESSURE_ADDRESS} pages=1")
+        pin = rf"swap: pin-read slot=0 address={PRESSURE_ADDRESS} generation=(\d+)"
+        generation = trace.one(pin)[1]
+        trace.ordered(block, pin, r"ata-async: transfer ticket=1 lba=39 words=256",
+                      r"page-cache: reclaim frame=0x[0-9a-f]+ offset=0", reuse,
                       rf"swap: in address={PRESSURE_ADDRESS} slot=0 writable=true",
+                      rf"swap: unpin-read slot=0 address={PRESSURE_ADDRESS} generation={generation}",
                       r"user: write_byte=0x44")
     elif name == "pressure-anonymous":
         trace.sectors(2, list(range(40, 48)))
+        pin = rf"swap: pin-read slot=0 address={PRESSURE_ADDRESS} generation=(\d+)"
+        generation = trace.one(pin)[1]
         trace.ordered(rf"vmem: commit pid=1 address={DONOR_ADDRESS} .* pages-before=1 pages-after=0",
-                      block, r"ata-async: transfer ticket=1 lba=39 words=256",
+                      block, pin, r"ata-async: transfer ticket=1 lba=39 words=256",
                       rf"swap: out address={DONOR_ADDRESS} slot=1 frame=0x[0-9a-f]+ pages=0->1",
                       rf"swap-in: reclaim retry ticket=1 pid=1 address={PRESSURE_ADDRESS} pages=1",
                       rf"swap: in address={PRESSURE_ADDRESS} slot=0 writable=true",
+                      rf"swap: unpin-read slot=0 address={PRESSURE_ADDRESS} generation={generation}",
                       r"user: write_byte=0x44",
-                      rf"swap-in: block ticket=2 pid=1 address={DONOR_ADDRESS} slot=1 joined=false",
+                      rf"swap-in: block ticket=2 pid=1 address={DONOR_ADDRESS} slot=1(?: root-version=\d+)? joined=false",
                       rf"swap: in address={DONOR_ADDRESS} slot=1 writable=true",
                       r"user: write_byte=0x4f")
         trace.require(not trace.events(r"page-cache: reclaim .*"), "anonymous donor reclaimed an archive page")
