@@ -5,8 +5,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use crate::initramfs::Archive;
 use crate::memory::{
     CopiedCowPage, CopiedDiskFilePage, CopiedSwapPage, Frame, FrameAllocator, Memory,
-    PreparedCowCopy, PreparedDiskFilePage, PreparedSwapPage, ReclaimPolicy, ZeroedAnonymousPage,
-    PAGE_SIZE,
+    PreparedCowCopy, PreparedDiskFilePage, PreparedSwapPage, ReclaimPolicy, SwapReclaimProbe,
+    ZeroedAnonymousPage, PAGE_SIZE,
 };
 #[cfg(smp_performance_lab)]
 use crate::smp::performance;
@@ -240,6 +240,7 @@ pub(super) struct ProcessCpus {
     shootdown_test: Option<bool>,
     independent_root_test: bool,
     live_change: Option<u64>,
+    swap_probe_root: Option<u64>,
     quantum: u8,
     epoch_wait: bool,
     next_sequence: u64,
@@ -259,6 +260,7 @@ impl ProcessCpus {
             shootdown_test: None,
             independent_root_test: false,
             live_change: None,
+            swap_probe_root: None,
             quantum,
             epoch_wait,
             next_sequence: 0,
@@ -302,6 +304,7 @@ enum DiskService {
     SplitBatch,
     SplitCommand,
     SplitCommandReclaim,
+    SplitCommandProbe,
 }
 
 impl DiskService {
@@ -312,6 +315,7 @@ impl DiskService {
             Self::SplitBatch => "split-batch",
             Self::SplitCommand => "split-command",
             Self::SplitCommandReclaim => "split-command-reclaim",
+            Self::SplitCommandProbe => "split-command-probe",
         }
     }
 }
@@ -537,6 +541,7 @@ pub(crate) fn run_concurrent(
         Ok(file) if file.data == b"split-batch" => DiskService::SplitBatch,
         Ok(file) if file.data == b"split-command" => DiskService::SplitCommand,
         Ok(file) if file.data == b"split-command-reclaim" => DiskService::SplitCommandReclaim,
+        Ok(file) if file.data == b"split-command-probe" => DiskService::SplitCommandProbe,
         Err("initramfs file not found") => DiskService::Split,
         _ => fatal("invalid SMP disk service mode"),
     };
@@ -700,7 +705,7 @@ fn finish_disk_service(
     stage_swap: bool,
     completion: Option<DiskCompletion>,
     frames: &FrameAllocator,
-    reclaim_for_copy: bool,
+    mode: DiskService,
 ) -> (MeasuredGuard, WaitSnapshot) {
     let mut publish_guard = None;
     let staged = completion.and_then(|(ticket, result)| {
@@ -736,7 +741,7 @@ fn finish_disk_service(
             .try_allocate_data()
             .map(|frame| (frame, false))
             .or_else(|| {
-                let wait = swap.filter(|_| reclaim_for_copy)?;
+                let wait = swap.filter(|_| mode == DiskService::SplitCommandReclaim)?;
                 let mut guard = MeasuredGuard::lock(true);
                 let runtime = guard.guard.as_mut().expect("active process scheduler");
                 let frame = reclaim_frame_for_swap(runtime, wait);
@@ -766,10 +771,42 @@ fn finish_disk_service(
         None
     };
     let mut guard = publish_guard.unwrap_or_else(|| MeasuredGuard::lock(true));
+    let mut reserved_root = None;
+    let probed = if mode == DiskService::SplitCommandProbe && copied.is_none() {
+        let runtime = guard.guard.as_mut().expect("active process scheduler");
+        let probe = swap
+            .filter(|wait| completion == Some((wait.ticket, Ok(PAGE_SIZE as usize))))
+            .and_then(|wait| runtime.reserve_swap_probe(wait).map(|probe| (wait, probe)));
+        if let Some((wait, probe)) = probe {
+            drop(guard);
+            // The waiting task keeps the root alive. The scheduler reservation
+            // excludes dispatch, range edits, reclaim and copyout to this root.
+            let probed = unsafe { probe.walk() };
+            #[cfg(smp_performance_lab)]
+            performance::event(
+                "swap-reclaim-probe",
+                0,
+                wait.ticket,
+                u64::from(probed.is_some()),
+            );
+            guard = MeasuredGuard::lock(true);
+            reserved_root = Some(wait.key.root);
+            probed
+        } else {
+            None
+        }
+    } else {
+        None
+    };
     let runtime = guard.guard.as_mut().expect("active process scheduler");
     let waiting = runtime.waiting();
     #[cfg(smp_performance_lab)]
     let _hold = performance::RuntimeHold::disk();
+    if let Some(root) = reserved_root {
+        let cpus = runtime.cpus_mut();
+        assert_eq!(cpus.swap_probe_root.take(), Some(root));
+        cpus.release_root(0);
+    }
     let service_ticket = runtime.processes.disk.service_ticket();
     #[cfg(smp_performance_lab)]
     let return_start = performance::trace_timestamp();
@@ -786,7 +823,15 @@ fn finish_disk_service(
             Some(CopiedDiskPage::File(page)) => runtime.processes.staged_file = Some(page),
             None => {}
         }
-        if matches!(runtime.swap_replay_test, SwapReplayTest::Disabled) {
+        if probed.is_some() {
+            // Keep the root quiesced through the commit under this same guard.
+            assert!(
+                swap.is_some_and(|wait| !runtime.processes.has_address_space_owner(wait.key.root))
+            );
+            runtime
+                .processes
+                .finish_disk_read(&mut runtime.memory, ticket, result, probed);
+        } else if matches!(runtime.swap_replay_test, SwapReplayTest::Disabled) {
             runtime
                 .processes
                 .publish_disk_read(&mut runtime.memory, ticket, result);
@@ -828,7 +873,7 @@ fn reclaim_frame_for_swap(runtime: &mut Runtime, wait: super::swap::Wait) -> Opt
 struct ActiveDiskCommand {
     disk: ata::Disk,
     swap: Option<super::swap::Wait>,
-    reclaim_for_copy: bool,
+    mode: DiskService,
 }
 
 fn run_cpu(cpu: usize) {
@@ -879,7 +924,7 @@ fn run_cpu(cpu: usize) {
                     true,
                     Some(completion),
                     &frames,
-                    command.reclaim_for_copy,
+                    command.mode,
                 )
             } else {
                 let guard = MeasuredGuard::lock(true);
@@ -904,12 +949,16 @@ fn run_cpu(cpu: usize) {
                 if let Some((mut disk, start)) = turn {
                     let swap = runtime.processes.swap_read.map(|read| read.wait);
                     let stage_swap = !runtime.processes.pressure_swap;
-                    let reclaim_for_copy = runtime.disk_service == DiskService::SplitCommandReclaim;
+                    let mode = runtime.disk_service;
                     let retain_command = stage_swap
-                        && (runtime.disk_service == DiskService::SplitCommand || reclaim_for_copy);
-                    let batch_swap = runtime.disk_service == DiskService::SplitBatch
-                        && stage_swap
-                        && swap.is_some();
+                        && matches!(
+                            mode,
+                            DiskService::SplitCommand
+                                | DiskService::SplitCommandReclaim
+                                | DiskService::SplitCommandProbe
+                        );
+                    let batch_swap =
+                        mode == DiskService::SplitBatch && stage_swap && swap.is_some();
                     if runtime.waiting() != waiting {
                         runtime.log_wakes(waiting);
                         runtime.update_ready(waiting);
@@ -921,11 +970,7 @@ fn run_cpu(cpu: usize) {
                         None => disk.poll_read(),
                     };
                     if retain_command && completion.is_none() {
-                        command_disk = Some(ActiveDiskCommand {
-                            disk,
-                            swap,
-                            reclaim_for_copy,
-                        });
+                        command_disk = Some(ActiveDiskCommand { disk, swap, mode });
                         guard = MeasuredGuard::lock(true);
                         let runtime = guard.guard.as_mut().expect("active process scheduler");
                         waiting = runtime.waiting();
@@ -938,7 +983,7 @@ fn run_cpu(cpu: usize) {
                             super::swap::trace_disk_completion(swap, ticket);
                         }
                         (guard, waiting) =
-                            finish_disk_service(disk, swap, stage_swap, completion, &frames, false);
+                            finish_disk_service(disk, swap, stage_swap, completion, &frames, mode);
                     }
                 }
             }
@@ -1190,6 +1235,31 @@ fn fatal(error: &'static str) -> ! {
 }
 
 impl Runtime {
+    fn reserve_swap_probe(&mut self, wait: super::swap::Wait) -> Option<SwapReclaimProbe> {
+        #[cfg(smp_performance_lab)]
+        let _hold = performance::RuntimeHold::disk();
+        let root = wait.key.root;
+        if self.outcome.is_some()
+            || self.processes.pressure_swap
+            || !matches!(self.processes.reclaim_policy, ReclaimPolicy::Fixed)
+            || self.processes.has_address_space_owner(root)
+        {
+            return None;
+        }
+        let read = self.processes.swap_read.filter(|read| read.wait == wait)?;
+        let process = self.processes.slots[read.first_waiter].as_ref()?;
+        if !process.state.waits_for_swap(&wait) {
+            return None;
+        }
+        let task = process.task.as_ref()?;
+        let probe = self.memory.prepare_swap_reclaim_probe(task, wait.key)?;
+        let cpus = self.cpus_mut();
+        assert!(cpus.swap_probe_root.is_none() && cpus.roots[0].is_none());
+        cpus.swap_probe_root = Some(root);
+        cpus.roots[0] = Some(root);
+        Some(probe)
+    }
+
     fn cpus(&self) -> &ProcessCpus {
         self.processes.concurrent.as_ref().expect("concurrent CPUs")
     }
@@ -1286,15 +1356,17 @@ impl Runtime {
     fn ready_root(&self, index: usize) -> bool {
         let root = self.processes.ready_task(index).root();
         smp::address_space::register(root).unwrap_or_else(|error| fatal(error));
-        !self.processes.slots.iter().flatten().any(|other| {
-            matches!(
-                other.state,
-                State::TrapPending { .. } | State::PreparingFault { .. }
-            ) && other.task.as_ref().is_some_and(|task| task.root() == root)
-        }) && !self
-            .processes
-            .disk_completion
-            .is_some_and(|(ticket, _)| self.processes.disk_wait_uses_root(ticket, root))
+        self.cpus().swap_probe_root != Some(root)
+            && !self.processes.slots.iter().flatten().any(|other| {
+                matches!(
+                    other.state,
+                    State::TrapPending { .. } | State::PreparingFault { .. }
+                ) && other.task.as_ref().is_some_and(|task| task.root() == root)
+            })
+            && !self
+                .processes
+                .disk_completion
+                .is_some_and(|(ticket, _)| self.processes.disk_wait_uses_root(ticket, root))
     }
 
     fn pick_task(&self, source: usize, cpu: usize, migrating: bool) -> Option<usize> {
@@ -1555,13 +1627,14 @@ impl Runtime {
     }
 
     fn fault_init_in_progress(&self, root: u64) -> bool {
-        self.processes.slots.iter().flatten().any(|process| {
-            matches!(process.state, State::PreparingFault { .. })
-                && process
-                    .task
-                    .as_ref()
-                    .is_some_and(|task| task.root() == root)
-        })
+        self.cpus().swap_probe_root == Some(root)
+            || self.processes.slots.iter().flatten().any(|process| {
+                matches!(process.state, State::PreparingFault { .. })
+                    && process
+                        .task
+                        .as_ref()
+                        .is_some_and(|task| task.root() == root)
+            })
     }
 
     fn prepare_fault(

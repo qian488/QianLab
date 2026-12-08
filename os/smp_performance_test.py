@@ -35,7 +35,7 @@ LOCALITY_METRICS = re.compile(
     r"^smp-locality: metrics queued=(\d+) notifications=(\d+) coalesced=(\d+) empty=(\d+) steal-attempts=(\d+)$"
 )
 LOCALITY_FIELDS = ("queued", "notifications", "coalesced", "empty", "steal_attempts")
-DISK_SERVICE = re.compile(r"^smp-disk: service mode=(locked|split|split-batch|split-command|split-command-reclaim)$", re.MULTILINE)
+DISK_SERVICE = re.compile(r"^smp-disk: service mode=(locked|split|split-batch|split-command|split-command-reclaim|split-command-probe)$", re.MULTILINE)
 FUTEX_PLACEMENT = re.compile(r"^smp-locality: futex placement=(prefer-home|busy-home)$", re.MULTILINE)
 FAULT_LOCK = re.compile(r"smp-perf: fault-lock ata=(\d+) page-fault=(\d+)")
 FIRST_SWAP_HOLD = re.compile(r"smp-perf: fault-lock-first-swap ata=(\d+) page-fault=(\d+) swaps=(\d+)")

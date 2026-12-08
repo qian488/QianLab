@@ -214,6 +214,48 @@ impl SwapKey {
 }
 
 #[cfg(smp_scheduler_lab)]
+pub(crate) struct SwapReclaimProbe {
+    key: SwapKey,
+    donor: ResidentPage,
+}
+
+#[cfg(smp_scheduler_lab)]
+pub(crate) struct ProbedSwapReclaim {
+    probe: SwapReclaimProbe,
+    table: u64,
+    donor_entry: u64,
+    target_entry: u64,
+}
+
+#[cfg(smp_scheduler_lab)]
+impl SwapReclaimProbe {
+    /// Inspect the shared leaf table without changing mappings or cache state.
+    ///
+    /// # Safety
+    /// The scheduler must keep the root quiesced and retain all of its page
+    /// tables until the probe is committed or discarded.
+    pub(crate) unsafe fn walk(self) -> Option<ProbedSwapReclaim> {
+        let table = unsafe { walk_user_leaf_table(self.key.root, self.key.address, false)? };
+        let donor_slot = unsafe { leaf_in_table(table, self.donor.mapped_address) };
+        let target_slot = unsafe { leaf_in_table(table, self.key.address) };
+        let donor_entry = donor_slot.load(Ordering::Relaxed);
+        let target_entry = target_slot.load(Ordering::Relaxed);
+        if donor_entry & (PAGE_ADDRESS | PRESENT | USER | DIRTY)
+            != self.donor.frame | PRESENT | USER
+            || target_entry & PRESENT != 0
+        {
+            return None;
+        }
+        Some(ProbedSwapReclaim {
+            probe: self,
+            table,
+            donor_entry,
+            target_entry,
+        })
+    }
+}
+
+#[cfg(smp_scheduler_lab)]
 #[must_use = "initialize a frame and finish its swap transaction"]
 pub(crate) struct PreparedSwapPage {
     key: SwapKey,
@@ -1603,6 +1645,110 @@ impl Memory {
         Some(self.backings.resident[0])
     }
 
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn prepare_swap_reclaim_probe(
+        &self,
+        task: &Task,
+        key: SwapKey,
+    ) -> Option<SwapReclaimProbe> {
+        let donor = self.fixed_swap_reclaim_candidate(key)?;
+        self.validate_swap_slot(task.user_root(), key).ok()?;
+        if donor.mapped_root != key.root
+            || donor.mapped_address == key.address
+            || donor.mapped_address / LARGE_SIZE != key.address / LARGE_SIZE
+            || self.shared_frames.references(donor.frame) != 2
+        {
+            return None;
+        }
+        Some(SwapReclaimProbe { key, donor })
+    }
+
+    /// Replace a clean cache alias with a swap-in mapping in the same table.
+    /// An eligibility mismatch leaves the mappings, slot and cache untouched.
+    ///
+    /// # Safety
+    /// From the probe through this call, the caller must keep the root stopped
+    /// and retain its page tables. The caller holds RUNTIME during this call.
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) unsafe fn install_probed_swap_page(
+        &mut self,
+        root: &UserRoot,
+        key: SwapKey,
+        writable: bool,
+        data: &[u8; PAGE_SIZE as usize],
+        probed: ProbedSwapReclaim,
+    ) -> Result<bool, &'static str> {
+        let donor = probed.probe.donor;
+        if probed.probe.key != key
+            || self.validate_swap_slot(root, key).is_err()
+            || self.fixed_swap_reclaim_candidate(key) != Some(donor)
+            || self.shared_frames.references(donor.frame) != 2
+        {
+            return Ok(false);
+        }
+        let donor_slot = unsafe { leaf_in_table(probed.table, donor.mapped_address) };
+        let target_slot = unsafe { leaf_in_table(probed.table, key.address) };
+        if donor_slot.load(Ordering::Relaxed) != probed.donor_entry
+            || target_slot.load(Ordering::Relaxed) != probed.target_entry
+        {
+            return Ok(false);
+        }
+
+        #[cfg(smp_performance_lab)]
+        use crate::smp::performance;
+        #[cfg(smp_performance_lab)]
+        let start = performance::trace_timestamp();
+        let Some(physical) = self.backings.take_only_resident_frame(donor) else {
+            return Ok(false);
+        };
+        #[cfg(smp_performance_lab)]
+        let backing_elapsed = start.map(|start| performance::timestamp().saturating_sub(start));
+        #[cfg(smp_performance_lab)]
+        performance::event("file-reclaim-selected", 0, physical, 1);
+
+        // Leave the table linked. The target and donor are distinct entries
+        // beneath it and the scheduler keeps the root private to this commit.
+        donor_slot.store(0, Ordering::Release);
+        self.release_unmapped_user_page(
+            root,
+            donor.mapped_address,
+            UnmappedUserPage {
+                data: Frame(physical),
+                table: None,
+                directory: None,
+            },
+        );
+        writeln!(
+            Serial,
+            "page-cache: unmap root={:#x} address={:#x} frame={physical:#x}",
+            key.root, donor.mapped_address,
+        )
+        .ok();
+        #[cfg(smp_performance_lab)]
+        {
+            performance::event("file-reclaim-unmapped", 0, physical, 1);
+            if let Some(duration) = backing_elapsed {
+                performance::event("file-reclaim-backing", 0, physical, duration);
+            }
+            performance::reclaimed();
+        }
+        writeln!(
+            Serial,
+            "page-cache: reclaim frame={physical:#x} offset={}",
+            donor.offset
+        )
+        .ok();
+
+        Frame(physical).copy_page_data(data);
+        let flags = USER | NX | if writable { WRITABLE } else { 0 };
+        target_slot.store(physical | PRESENT | flags, Ordering::Release);
+        if read_cr3() == key.root {
+            invalidate(key.address);
+        }
+        self.record_swap_in(key, writable);
+        Ok(true)
+    }
+
     /// Try the sole Fixed-policy candidate after validating the live swap
     /// key and absent target PTE in this lock hold with the root quiescent.
     /// The returned frame has no user or cache owner.
@@ -2676,6 +2822,12 @@ impl Memory {
 
 /// The root and all linked page tables must remain valid during the walk.
 unsafe fn walk_user_leaf_slot(root: u64, address: u64, writable: bool) -> Option<*mut u64> {
+    let table = unsafe { walk_user_leaf_table(root, address, writable)? };
+    Some(unsafe { table_pointer(table).add(page_index(address, 12)) })
+}
+
+/// The root and all linked page tables must remain valid during the walk.
+unsafe fn walk_user_leaf_table(root: u64, address: u64, writable: bool) -> Option<u64> {
     if !(ALIAS_A..USER_END).contains(&address) {
         return None;
     }
@@ -2690,7 +2842,13 @@ unsafe fn walk_user_leaf_slot(root: u64, address: u64, writable: bool) -> Option
         }
         physical = entry & PAGE_ADDRESS;
     }
-    Some(unsafe { table_pointer(physical).add(page_index(address, 12)) })
+    Some(physical)
+}
+
+/// The physical table must belong to a quiesced root retained by the caller.
+#[cfg(smp_scheduler_lab)]
+unsafe fn leaf_in_table<'a>(table: u64, address: u64) -> &'a AtomicU64 {
+    unsafe { AtomicU64::from_ptr(table_pointer(table).add(page_index(address, 12))) }
 }
 
 fn table_pointer(physical: u64) -> *mut u64 {

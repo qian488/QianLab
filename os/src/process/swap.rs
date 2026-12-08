@@ -3,7 +3,7 @@ use core::fmt::Write;
 use crate::ata::ReadMode;
 use crate::initramfs::Archive;
 #[cfg(smp_scheduler_lab)]
-use crate::memory::{CopiedSwapPage, ReclaimPolicy};
+use crate::memory::{CopiedSwapPage, ProbedSwapReclaim, ReclaimPolicy};
 use crate::memory::{Memory, SwapKey, OUT_OF_FRAMES, PAGE_SIZE};
 use crate::Serial;
 
@@ -164,6 +164,7 @@ impl Processes {
         result: Result<usize, i64>,
         validated_waiter: Option<(usize, bool)>,
         #[cfg(smp_scheduler_lab)] mut staged: Option<CopiedSwapPage>,
+        #[cfg(smp_scheduler_lab)] probed: Option<ProbedSwapReclaim>,
     ) {
         let Wait {
             ticket,
@@ -203,6 +204,8 @@ impl Processes {
                 writable,
                 #[cfg(smp_scheduler_lab)]
                 staged.take(),
+                #[cfg(smp_scheduler_lab)]
+                probed,
             )
         });
         #[cfg(smp_scheduler_lab)]
@@ -298,6 +301,7 @@ impl Processes {
         wait: Wait,
         writable: bool,
         #[cfg(smp_scheduler_lab)] mut staged: Option<CopiedSwapPage>,
+        #[cfg(smp_scheduler_lab)] mut probed: Option<ProbedSwapReclaim>,
     ) -> Result<(), i64> {
         let Wait { ticket, key, .. } = wait;
         let address = key.address;
@@ -313,6 +317,22 @@ impl Processes {
                     .read_result(PAGE_SIZE as usize)
                     .try_into()
                     .expect("whole swap page");
+                #[cfg(smp_scheduler_lab)]
+                if let Some(probe) = probed.take() {
+                    // This completion kept the root reserved while walking
+                    // the tables and still holds RUNTIME since ending the reservation.
+                    if unsafe {
+                        memory.install_probed_swap_page(
+                            task.user_root(),
+                            key,
+                            writable,
+                            data,
+                            probe,
+                        )
+                    }? {
+                        return Ok(());
+                    }
+                }
                 #[cfg(smp_scheduler_lab)]
                 let direct_reclaim = self.concurrent.is_some()
                     && !self.pressure_swap

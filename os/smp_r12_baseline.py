@@ -437,7 +437,7 @@ def main():
     parser.add_argument("--smoke", action="store_true", help="run one short timed and diagnostic pair")
     parser.add_argument("--timed-hold", nargs="?", choices=("diagnostic", "sustained"), const="diagnostic",
                         help="measure aggregate holds without trace events using the diagnostic or timed workload")
-    parser.add_argument("--disk-service", choices=("split", "split-batch", "split-command", "split-command-reclaim"), default="split",
+    parser.add_argument("--disk-service", choices=("split", "split-batch", "split-command", "split-command-reclaim", "split-command-probe"), default="split",
                         help="ATA service mode for the R12 kernel")
     parser.add_argument("--output", type=Path, help="directory for logs, boot images, and reports")
     args = parser.parse_args()

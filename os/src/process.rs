@@ -6,7 +6,7 @@ use crate::files::{Descriptor, OpenFiles, EBADF, EMFILE, MAX_OPEN};
 use crate::initramfs::Archive;
 use crate::memory::{BackingId, Memory, ReclaimPolicy, UserRoot, OUT_OF_FRAMES, PAGE_SIZE};
 #[cfg(smp_scheduler_lab)]
-use crate::memory::{CopiedDiskFilePage, CopiedSwapPage, PreparedDiskFilePage};
+use crate::memory::{CopiedDiskFilePage, CopiedSwapPage, PreparedDiskFilePage, ProbedSwapReclaim};
 use crate::pipe::{Call, End, Pipes, Request, POLLERR, POLLHUP, POLLIN, POLLNVAL};
 #[cfg(smp_performance_lab)]
 use crate::smp::performance;
@@ -1504,6 +1504,8 @@ impl Processes {
                             None,
                             #[cfg(smp_scheduler_lab)]
                             None,
+                            #[cfg(smp_scheduler_lab)]
+                            None,
                         );
                         continue;
                     };
@@ -1541,7 +1543,7 @@ impl Processes {
             return false;
         }
         self.disk_completion = None;
-        self.finish_disk_read(memory, ticket, result);
+        self.finish_disk_read(memory, ticket, result, None);
         true
     }
 
@@ -1560,7 +1562,13 @@ impl Processes {
             writeln!(Serial, "disk-request: hold ticket={ticket}").ok();
             return false;
         }
-        self.finish_disk_read(memory, ticket, result);
+        self.finish_disk_read(
+            memory,
+            ticket,
+            result,
+            #[cfg(smp_scheduler_lab)]
+            None,
+        );
         true
     }
 
@@ -1592,7 +1600,13 @@ impl Processes {
         })
     }
 
-    fn finish_disk_read(&mut self, memory: &mut Memory, ticket: u64, result: Result<usize, i64>) {
+    fn finish_disk_read(
+        &mut self,
+        memory: &mut Memory,
+        ticket: u64,
+        result: Result<usize, i64>,
+        #[cfg(smp_scheduler_lab)] probed: Option<ProbedSwapReclaim>,
+    ) {
         // An issued swap request has a unique ticket and owns the in-flight slot
         // even after its last waiter exits.
         if let Some(swap::InFlightRead { wait, first_waiter }) =
@@ -1636,6 +1650,8 @@ impl Processes {
                 validated_waiter,
                 #[cfg(smp_scheduler_lab)]
                 staged,
+                #[cfg(smp_scheduler_lab)]
+                probed,
             );
             memory.unpin_swap_read(wait.key);
             return;
