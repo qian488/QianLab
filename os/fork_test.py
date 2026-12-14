@@ -223,7 +223,9 @@ def verify_records(records):
         PARENT_WAIT,
         KEY_WAKE,
         ("cow", "write", 2, BASE, "copy", (7, BASE + 8), 1),
-        ("cow", "copyout", 2, BASE + PAGE, "copy", None, 1),
+        # copy_to_task reserves replacement frames before publishing the COW
+        # copy, so the allocator count no longer drops inside this event.
+        ("cow", "copyout", 2, BASE + PAGE, "copy", None, 0),
         ("commit", 2, BASE + 2 * PAGE, 4, BASE + 2 * PAGE + 8, 1),
         CHILD_EXIT,
         CHILD_REAP,
