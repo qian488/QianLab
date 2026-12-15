@@ -1,5 +1,7 @@
 # R12 QianOS 多核缺页与异步换入事务化
 
+R12 的实现已完成。2026 年 12 月 15 日在 `be0f9ba` 上复测通过正确性短矩阵，四页诊断的 50% 性能门槛未能稳定复现。 [阶段结论](#阶段结论)
+
 ## 研究问题
 
 R11 已经为页表根建立版本、事务 ID 和远端 TLB 确认记录。普通缺页、COW 和异步换入仍然在进程运行时锁内完成状态转移，磁盘等待、帧回收和用户页表更新共享同一条提交路径。一个地址空间的慢速换入会放大其他地址空间的 `RUNTIME` 锁等待，也会让设备完成事件必须重新扫描进程表。
@@ -237,7 +239,7 @@ R7 混合负载对照从 `66de4ed` 构建历史 `static` 和 `steal`，并与当
 
 随后同批次对比 R7 的四组九轮实验中，实验策略的计算吞吐达到 R7 `steal` 的 106.3%，恢复 p95 为 R7 `static` 的 0.124 倍，两项都通过门槛。常规 `affinity` 的计算吞吐为 88.8%，恢复 p95 为 1.026 倍。实验策略由 initramfs 的 `/etc/smp-affinity-futex` 设置为 `busy-home` 启用。结果保存在 `os/target/smp-r12-mixed-blocking-busy-home/release/`。
 
-## 待验收
+## 四页诊断的历史对照
 
 50% 门槛使用相对于历史 R11 的 ATA 服务与缺页处理合计持锁时间。早期镜像的 32 页持续负载已超过门槛。提交 `2c04dd5` 的四页跟踪口径仍差 15.4 个百分点，关闭跟踪时差 9.9 个百分点。双核 4 MiB 用例首轮耗尽空闲帧，之后的换入复用前一轮换出释放的内存。首个请求的选择和回收提交仍占主要开销。全窗口持锁还包括 `SYS_SWAP_OUT` 的同步扇区写入和刷新，约占历史诊断样本全窗口持锁时间的 97%，单独记录在全窗口指标中。
 
@@ -254,3 +256,30 @@ R12 的首个换入先把八个扇区读入内核 `ReadBuffer`，完成后再复
 命令对象必须独占记录 `ticket`、换页键和帧。PIO 处理扇区时临时借用该帧，设备成功返回整页后转移所有权。根暂时活跃时保留已读帧，短读、超时复位、重试、任务退出和调度器清理由当前所有者归还帧。目标根、根版本、换页槽和目标 PTE 仍在发布前重新验证。测试需要覆盖 deferred IRQ、取消、读错、根交接、同址重映射和最终物理页基线。
 
 Release 四页九轮对照中，九次首个换入均记录 `swap-ata-direct`。首个完成从分派到 PTE 发布的中位数降到 278 万 TSC。回收提前进入设备启动阶段，计入该阶段后合计持锁相对 R11 下降 24.5%，关闭跟踪后下降 31.9%。原型保留在独立工作树，补丁在 `os/target/r13-frame-draft.patch`，完整结果在 `os/target/r13-frame-full/`。
+
+## 阶段结论
+
+2026 年 12 月 15 日以 `be0f9ba` 的内核和夹具完成 R12 阶段复验。Windows 本地 QEMU 11.1.0 TCG 的 Debug 和 Release 短矩阵均通过，覆盖跨根换入、同根写时复制、换入期间 `exec`、文件页和共享页缺页，以及 `split-command` 的挂起 I/O 清理和旧票号重放。该提交的 CI 另通过两种构建的 `fork-test` 与 R12 短矩阵。100,000 轮跨根换入和 10,000 轮写时复制的完整验证沿用前一版内核的实验记录。 [CI 记录](https://github.com/qian488/QianLab/actions/runs/49202635776/job/151363515118)
+
+换入对照使用 Release、双 vCPU、4 MiB 来宾内存。R11 固定在 `136cc48`，由脚本添加测量补丁。R12 显式选择 `split-command`。每批以九组交替执行的 R11/R12 样本比较中位数，统计 ATA 服务与缺页处理持有 `RUNTIME` 锁的合计 TSC。
+
+| 负载 | 跟踪设置 | 相对 R11 的合计持锁降幅 | 四页跟踪门槛 |
+| --- | --- | ---: | --- |
+| 四页诊断，第一批 | 开启 | 51.9% | 达到 50% |
+| 四页诊断，第二批 | 开启 | 33.5% | 低于 50% |
+| 四页诊断 | 关闭 | 43.9% | 对照样本 |
+| 32 页持续负载 | 关闭 | 70.3% | 对照样本 |
+
+两批四页跟踪使用相同的 R12 镜像和 R11 测量补丁。R11 两次构建的镜像哈希不同。R12 的每页中位数分别为 477 万和 462 万 TSC，R11 分别为 990 万和 695 万 TSC。32 页负载中首个换入的合计持锁下降 36.5%，随后 31 页的每页合计下降 85.5%。两批 32 页常规计时的换入吞吐相对 R11 的变动均小于 0.2%。四页性能门槛记为未稳定达到，`split-command` 继续由实验显式启用。
+
+混合负载使用四 vCPU、32 MiB 来宾内存和强制阻塞的 futex 夹具。常规 `affinity` 的计算吞吐为 R7 `steal` 的 99.8%，futex 恢复 p95 为 R7 `static` 的 0.878 倍，两项均过线。`busy-home` 的对应结果为 73.8% 和 0.178 倍，计算吞吐低于 90% 门槛，保留为显式实验配置。
+
+复测命令从仓库根目录串行执行。基准目录中的 `report.md`、`summary.json` 和串口日志包含构建标识与原始样本。此次短矩阵摘要保存在 `os/target/r12-closeout-be0f9ba/smp-r12/{debug,release}/smoke/summary.json`。
+
+```powershell
+python os/build.py smp-r12-test --smoke
+python os/build.py smp-r12-test --release --smoke
+python os/smp_r12_baseline.py --release --disk-service split-command --timed-hold diagnostic --output os/target/smp-r12-baseline/release/closeout-be0f9ba-four-page
+python os/smp_r12_baseline.py --release --disk-service split-command --timed-hold sustained --output os/target/smp-r12-baseline/release/closeout-be0f9ba-32-page
+python os/smp_r12_mixed_baseline.py --release --require-blocking --output os/target/smp-r12-mixed-blocking-busy-home/release/closeout-be0f9ba
+```

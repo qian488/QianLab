@@ -2,7 +2,7 @@
 
 ## 项目结论
 
-当前基线为提交 `76ee80c`。Qian Lab 已经具备从 `.qian`、编译器和 Qian VM 到 WebGL、QEMU 和 QianOS 的可复现实验链路。QianOS 的 20 项基础实验在 Windows QEMU TCG 的 Debug 与 Release 配置通过，并由 CI 重复执行。
+Qian Lab 已经具备从 `.qian`、编译器和 Qian VM 到 WebGL、QEMU 和 QianOS 的可复现实验链路。QianOS 的 20 项基础实验以提交 `76ee80c` 为验证基线，在 Windows QEMU TCG 的 Debug 与 Release 配置通过，并由 CI 重复执行。
 
 QianOS 用于研究页表、进程、设备和调度机制。它是研究型实验内核，支持的设备模型、地址范围和资源规模由各实验夹具定义，当前结果不代表通用生产级操作系统能力。
 
@@ -188,6 +188,10 @@ R10 已实现有界帧批量分配、每核 SMP 辅助帧缓存和大范围 CR3 
 
 R9 与 R10 的当前实现通过了 Debug、Release 的 `smp-test`、`smp-scheduler-test`、`smp-concurrency-test` 和 R8 locality 的 17 项验收。Release locality 短基准完成 72 次启动，包含计算、偏斜计算、futex、换入和混合负载。完整 R9 尾延迟矩阵和 R10 低内存性能矩阵仍按各自计划单独采样。
 
-下一项大需求已设计为 R11 多核地址空间事务与全局锁拆分，目标是让不同页表根并行推进，同时保证同根版本顺序、TLB 确认和旧帧回收安全。 [R11 设计](29-address-space-transactions-plan.md)
+## R11 地址空间事务与 R12 多核缺页
 
-R12 已完成设计，目标是把缺页、COW 和异步换入变成带根版本与请求票号的三阶段事务，覆盖迟到设备完成、同址重映射、低内存取消和同页缺页合并。 [R12 设计](30-page-fault-transaction-plan.md)
+R11 建立了按页表根登记的身份、版本、活动 CPU 位图和事务 ID。`mprotect` 与 `munmap` 在发布范围失效前登记事务。需要回收的旧帧在收到匹配的远端 TLB 确认后归还。 [R11 实现](29-address-space-transactions-plan.md#当前实现状态)
+
+R12 将并发缺页、写时复制（COW）和异步换入拆为准备、执行和发布。数据帧复制和异步 ATA 服务可在 `RUNTIME` 锁外推进，发布前复核页表根、版本和请求身份。已有 Release 长跑完成 10,000 轮同根 COW 和 100,000 轮跨根换入，两组均恢复到 7,646 个空闲物理页，换入组的换页槽占用归零。 [R12 实验记录](30-page-fault-transaction-plan.md#当前实现状态)
+
+R12 在提交 `be0f9ba` 完成阶段复验。本地 Debug 和 Release 短矩阵通过，GitHub Actions 另通过两种构建的 `fork-test`。两批四页跟踪的合计持锁降幅为 51.9% 和 33.5%，50% 门槛未稳定达到。 [CI 记录](https://github.com/qian488/QianLab/actions/runs/49202635776/job/151363515118) · [R12 阶段结论](30-page-fault-transaction-plan.md#阶段结论)

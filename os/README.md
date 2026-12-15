@@ -328,9 +328,17 @@ R9 已把跨核唤醒和迁移通知送入固定容量的每核事件邮箱。R1
 
 R10 的 SMP 辅助分配路径使用有界每核帧缓存，并在延迟确认夹具中使用四帧批量探针。日志中的 `smp: memory: frame-cache` 给出缓存命中、补充、溢出归还和缓存页数量。大范围失效会使用当前 `CR3` 刷新，小范围继续使用逐页 `invlpg`。性能矩阵暂时保持原有分配语义，避免改变历史吞吐基线。
 
-下一项大需求是 R11 多核地址空间事务与全局锁拆分。它把 COW、`mprotect`、`munmap`、异步换入、`fork` 和 `exec` 纳入按页表根提交的事务，使用版本号、根事件邮箱和批量 TLB 确认降低跨地址空间阻塞。 [R11 设计](../docs/29-address-space-transactions-plan.md)
+## R11 地址空间事务与 R12 多核缺页
 
-R12 将继续处理缺页和异步换入事务化。请求记录会保存 PID、任务代数、页表根版本、换页槽和设备票号，设备等待期间释放 `RUNTIME`，提交前重新验证根版本与映射身份。 [R12 设计](../docs/30-page-fault-transaction-plan.md)
+R11 为页表根登记身份、版本、活动 CPU 和事务 ID。撤销映射后，旧帧要等到收到匹配的远端 TLB 确认才归还。R12 的并发缺页和异步换入记录根版本和请求身份。ATA 异步服务可在 `RUNTIME` 锁外运行，安装页表项前会再次核对映射和请求。 [R11 实现](../docs/29-address-space-transactions-plan.md#当前实现状态) · [R12 阶段结论](../docs/30-page-fault-transaction-plan.md#阶段结论)
+
+```powershell
+python os/build.py smp-r12-test --smoke
+python os/build.py smp-r12-test --release --smoke
+python os/build.py smp-r12-test --release
+```
+
+短矩阵覆盖同根 COW、跨根换入、换入期间 `exec`、文件页与共享页缺页、迟到的设备完成及资源清理。完整 Release 运行将 COW 和跨根换入分别扩展到 10,000 轮和 100,000 轮。`os/target/smp-r12/{debug,release}/` 保存 `summary.json` 和串口日志，短矩阵写入对应的 `smoke/` 子目录。 [更多复现命令](../docs/30-page-fault-transaction-plan.md#复现入口)
 
 ## 双核性能基准
 
