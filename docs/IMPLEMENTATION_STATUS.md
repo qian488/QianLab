@@ -195,3 +195,14 @@ R11 建立了按页表根登记的身份、版本、活动 CPU 位图和事务 I
 R12 将并发缺页、写时复制（COW）和异步换入拆为准备、执行和发布。数据帧复制和异步 ATA 服务可在 `RUNTIME` 锁外推进，发布前复核页表根、版本和请求身份。已有 Release 长跑完成 10,000 轮同根 COW 和 100,000 轮跨根换入，两组均恢复到 7,646 个空闲物理页，换入组的换页槽占用归零。 [R12 实验记录](30-page-fault-transaction-plan.md#当前实现状态)
 
 R12 在提交 `be0f9ba` 完成阶段复验。本地 Debug 和 Release 短矩阵通过，GitHub Actions 另通过两种构建的 `fork-test`。两批四页跟踪的合计持锁降幅为 51.9% 和 33.5%，50% 门槛未稳定达到。 [CI 记录](https://github.com/qian488/QianLab/actions/runs/49202635776/job/151363515118) · [R12 阶段结论](30-page-fault-transaction-plan.md#阶段结论)
+
+## 内核模块化、R10/R11 深化与 R12/R13 性能进阶
+
+在 `ba81cd8` 之后完成了内核核心热点文件的模块化拆分与多核锁路径深化：
+
+- **内核结构减负**：将 `os/src/memory.rs` 拆为 `frames`、`reclaim`、`swap`、`user_io`、`backing_map` 五个子模块；将 `os/src/user.rs` 拆出 `user/abi.rs`；将 `os/src/process.rs` 拆出 `fault`、`ipc`、`lifecycle`；将 `os/src/process/concurrent.rs` 拆出 `mailbox.rs`。全部 5 组 `cfg` 矩阵在 `RUSTFLAGS="-D warnings"` 与 `cargo fmt --check` 下通过。
+- **R10 与 R11 推进**：将每核 `SpinLock<FrameCache>` 与无锁 `total_available` 原子计数下沉到 `FrameAllocator`，接入 SMP 缺页无锁热路径 `try_allocate_data` / `release_cached`（全局池耗尽时自动回流缓存帧，保持精确帧复用探针与零误报 `ENOMEM`）；在 `smp/shootdown.rs` 落地同根相邻区间合并器 `RangeCoalescer`；在 `smp/address_space.rs` 为每个 `RootRecord` 引入独立根锁。
+- **R12/R13 性能攻坚**：在非 `locked` 模式下将 `SYS_SWAP_OUT` 的 8 扇区 ATA PIO 写出与 `FLUSH_CACHE` 移出全局 `RUNTIME` 锁，并将 `prepare_fault` 的无锁 `swap_key` 判定前置。与历史 R11（`136cc48`）的正式九轮 Release 对照实测如下：
+  - **全窗口 `RUNTIME` 每页持锁（p50）**：两批九轮均下降 **96.8%**（`3.312e8 → 1.053e7`、`3.292e8 → 1.062e7` TSC）；全窗口 `RUNTIME` 锁等待下降 **50.4%～60.2%**。
+  - **32 页持续换入（无逐事件跟踪）**：合计持锁下降 **70.5%**（ATA 下降 **79.8%**）；其中第 2～32 页合计下降 **86.5%**（ATA **-91.2%**，缺页完成 **-4.4%**）。四页诊断口径仍受首页冷翻译与 0 空闲帧供体回收主导（关闭跟踪降 **41.3%**，开启跟踪降 **29.9%～41.7%**），`split-command` 继续保留为显式实验开关。
+  - **四核混合负载（强制阻塞 futex，九轮对照 R7 `66de4ed`）**：改进 `busy-home` 为瞬态借核（不改写 `placements` 永久亲和）后，计算吞吐由 `be0f9ba` 的 73.8% 升至 R7 `steal` 的 **108.1%**，futex 恢复 p95 为 R7 `static` 的 **0.217×**；常规 `affinity` 为 **109.6%** 与 **0.958×**，两种配置均双项通过验收门槛。 [混合负载报告](../os/target/smp-r12-mixed-blocking/release/wave3-mixed/report.md) · [32 页基线报告](../os/target/smp-r12-baseline/release/wave3-32-page/report.md)

@@ -1257,20 +1257,24 @@ impl Runtime {
             .pid;
         let source = self.cpus().target(index, pid);
         let cpus = self.cpus_mut();
-        #[cfg(smp_performance_lab)]
-        if let Some(entry) = cpus
+        let early_futex_steal = cpus
             .locality
             .as_ref()
             .and_then(|queue| queue.item(index))
             .filter(|entry| {
                 source != cpu && entry.early_futex_steal(&cpus.roots, interrupts::ticks())
-            })
-        {
+            });
+        #[cfg(smp_performance_lab)]
+        if let Some(entry) = early_futex_steal {
             performance::event("early-futex-steal", pid, entry.generation, source as u64);
         }
         if cpus.policy.is_some() {
             cpus.ready[source] &= !(1 << index);
-            cpus.placements[index] = (pid, cpu);
+            // Borrow an idle CPU transiently for a blocked-home futex wake
+            // without permanently scattering its home affinity onto compute cores.
+            if early_futex_steal.is_none() {
+                cpus.placements[index] = (pid, cpu);
+            }
         }
         assert!(cpus.roots[cpu].is_none());
         cpus.roots[cpu] = Some(root);
