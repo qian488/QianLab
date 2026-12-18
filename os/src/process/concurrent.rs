@@ -4,38 +4,42 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 
 use crate::initramfs::Archive;
 use crate::memory::{
-    CopiedCowPage, CopiedDiskFilePage, CopiedSwapPage, Frame, FrameAllocator, Memory,
-    PreparedCowCopy, PreparedDiskFilePage, PreparedSwapOut, PreparedSwapPage, ReclaimPolicy,
-    SwapReclaimProbe, ZeroedAnonymousPage, PAGE_SIZE,
+    CopiedCowPage, CopiedDiskFilePage, FrameAllocator, Memory, PreparedCowCopy,
+    PreparedDiskFilePage, PreparedSwapOut, ReclaimPolicy, SwapReclaimProbe, ZeroedAnonymousPage,
+    PAGE_SIZE,
 };
 #[cfg(smp_performance_lab)]
 use crate::smp::performance;
 use crate::smp::{self, RangeBatch, RangeRequest, Scheduler, SpinLock, MAX_CPUS};
 use crate::spin::Guard;
 use crate::user::{Outcome, RemoteContext, RemoteSlice, Slice, Task};
-use crate::vmem::{BackingFault, FaultRegion, LiveRange, RangeChange};
+use crate::vmem::{BackingFault, FaultRegion, RangeChange};
 use crate::{ata, interrupts, Serial};
 
 use super::{DiskRead, Processes, State, CAPACITY, EBUSY, INIT_PID, QUANTUM};
 
+mod disk;
 mod held_disk_test;
 mod locality;
 mod mailbox;
 mod park_test;
+mod range;
 mod swap_replay_test;
+use disk::{finish_disk_service, ActiveDiskCommand, DiskCompletion, DiskService};
 use held_disk_test::HeldDiskTest;
 pub(crate) use mailbox::{notify_ipi, ReadyPolicy};
 use mailbox::{notify_peers, Notifications};
 pub(crate) use park_test::on_ipi as park_test_on_ipi;
+use range::{
+    DeferredRangeTest, PendingRange, PendingRequest, RANGE_OBSERVER_FRAME, RANGE_OBSERVER_PAGE,
+    RANGE_TEST_GATE,
+};
 use swap_replay_test::SwapReplayTest;
 
 static RUNTIME: SpinLock<Option<Box<Runtime>>> = SpinLock::new(None);
 static PUBLISHED: AtomicBool = AtomicBool::new(false);
 static STOPPED: AtomicU32 = AtomicU32::new(0);
 static STOP_EPOCH: AtomicU64 = AtomicU64::new(0);
-static RANGE_OBSERVER_FRAME: AtomicU64 = AtomicU64::new(0);
-const RANGE_TEST_GATE: u64 = 0x60400000;
-const RANGE_OBSERVER_PAGE: u64 = 0x60010000;
 
 struct MeasuredGuard {
     guard: Guard<'static, Option<Box<Runtime>>>,
@@ -142,29 +146,6 @@ impl ProcessCpus {
     }
 }
 
-#[derive(Clone, Copy, PartialEq, Eq)]
-enum DiskService {
-    Locked,
-    Split,
-    SplitBatch,
-    SplitCommand,
-    SplitCommandReclaim,
-    SplitCommandProbe,
-}
-
-impl DiskService {
-    fn name(self) -> &'static str {
-        match self {
-            Self::Locked => "locked",
-            Self::Split => "split",
-            Self::SplitBatch => "split-batch",
-            Self::SplitCommand => "split-command",
-            Self::SplitCommandReclaim => "split-command-reclaim",
-            Self::SplitCommandProbe => "split-command-probe",
-        }
-    }
-}
-
 struct Runtime {
     memory: Memory,
     processes: Processes,
@@ -214,164 +195,6 @@ fn backing_fault_name(page: BackingFault) -> &'static str {
 
 type PreparedFault = FaultPage<PreparedCowCopy, (), (PreparedDiskFilePage, &'static [u8])>;
 type InitializedFault = FaultPage<CopiedCowPage, ZeroedAnonymousPage, CopiedDiskFilePage>;
-
-enum DiskPage<Swap, File> {
-    Swap(Swap),
-    File(File),
-}
-
-type PreparedDiskPage = DiskPage<PreparedSwapPage, PreparedDiskFilePage>;
-type CopiedDiskPage = DiskPage<CopiedSwapPage, CopiedDiskFilePage>;
-
-struct PendingRange {
-    root: u64,
-    transaction: smp::address_space::Transaction,
-    range: LiveRange,
-    request: PendingRequest,
-    operation: &'static str,
-}
-
-enum PendingRequest {
-    Peer(RangeRequest),
-    Targets(RangeBatch, u8, Option<DeferredRangeTest>),
-}
-
-enum DeferredRangeTest {
-    Legacy { release: bool },
-    IndependentRoot { gate: *const AtomicU64 },
-}
-
-impl PendingRange {
-    fn finish(self, cpu: usize, index: usize, pid: u64) {
-        let Self {
-            root,
-            transaction,
-            range,
-            request,
-            operation,
-        } = self;
-        // Keep interrupts enabled and release the runtime lock during the wait.
-        let (targets, generation, invalidated, legacy) = match request {
-            PendingRequest::Peer(request) => {
-                let targets = 1 << request.target;
-                let generation = request.generation;
-                request.send().unwrap_or_else(|error| fatal(error));
-                let invalidated = request.finish().unwrap_or_else(|error| fatal(error));
-                (
-                    targets,
-                    generation,
-                    if invalidated { targets } else { 0 },
-                    true,
-                )
-            }
-            PendingRequest::Targets(request, targets, test) => {
-                let generation = request.generation;
-                request.send().unwrap_or_else(|error| fatal(error));
-                if let Some(DeferredRangeTest::Legacy { release }) = test {
-                    let previous = request
-                        .test_deferred(3)
-                        .unwrap_or_else(|error| fatal(error));
-                    {
-                        let mut guard = RUNTIME.lock();
-                        let memory = &mut guard.as_mut().expect("active process scheduler").memory;
-                        let probe = memory
-                            .smp_allocate_page()
-                            .unwrap_or_else(|error| fatal(error));
-                        if range.retired_frames().any(|frame| frame == probe) {
-                            fatal("allocator returned a frame before all confirmations");
-                        }
-                        writeln!(Serial, "smp-scale: vmem held generation={generation} target=3 frame={probe:#x} retired={} previous={previous} deliveries=2", range.retired_frames().count()).ok();
-                        memory.smp_release_frame(probe);
-                    }
-                    if release {
-                        let deadline = interrupts::ticks() + 100;
-                        while RUNTIME
-                            .lock()
-                            .as_ref()
-                            .expect("active process scheduler")
-                            .cpus()
-                            .roots[3]
-                            == Some(root)
-                        {
-                            if interrupts::ticks() >= deadline {
-                                fatal("test target did not leave the user root");
-                            }
-                            core::hint::spin_loop();
-                        }
-                        request
-                            .release_deferred(3)
-                            .unwrap_or_else(|error| fatal(error));
-                    }
-                }
-                if let Some(DeferredRangeTest::IndependentRoot { gate }) = test {
-                    request
-                        .test_deferred(2)
-                        .unwrap_or_else(|error| fatal(error));
-                    // The initiator's root and its shared gate remain pinned.
-                    unsafe { (*gate).store(1, Ordering::Release) };
-                    let deadline = interrupts::ticks() + 100;
-                    let frame = loop {
-                        let frame = RANGE_OBSERVER_FRAME.load(Ordering::Acquire);
-                        if frame != 0 {
-                            break frame;
-                        }
-                        if interrupts::ticks() >= deadline {
-                            fatal("independent root did not allocate during range shootdown");
-                        }
-                        core::hint::spin_loop();
-                    };
-                    if range.retired_frames().any(|retired| retired == frame) {
-                        fatal("independent root reused a frame before all confirmations");
-                    }
-                    {
-                        let _guard = RUNTIME.lock();
-                        writeln!(Serial, "smp-locality: range retained generation={generation} frame={frame:#x} retired={}", range.retired_frames().count()).ok();
-                    }
-                    request
-                        .release_deferred(2)
-                        .unwrap_or_else(|error| fatal(error));
-                }
-                (
-                    targets,
-                    generation,
-                    request.finish().unwrap_or_else(|error| fatal(error)),
-                    false,
-                )
-            }
-        };
-
-        let mut guard = RUNTIME.lock();
-        let runtime = guard.as_mut().expect("active process scheduler");
-        assert_eq!(runtime.cpus().live_change, Some(root));
-        let retired = range.retired_frames().count();
-        let address = range.first();
-        let pages = range.pages();
-        for target in 0..MAX_CPUS {
-            if targets & (1 << target) != 0 {
-                let ack = if invalidated & (1 << target) != 0 {
-                    "invlpg"
-                } else {
-                    "cr3"
-                };
-                writeln!(Serial, "smp-concurrent: vmem ack cpu={cpu} target={target} pid={pid} root={root:#x} address={address:#x} pages={pages} generation={generation} op={operation} ack={ack}").ok();
-            }
-        }
-        unsafe { range.finish(&mut runtime.memory, pid) };
-        smp::address_space::complete(transaction, targets);
-        if legacy {
-            let target = targets.trailing_zeros();
-            writeln!(Serial, "smp-concurrent: vmem complete cpu={cpu} target={target} pid={pid} root={root:#x} address={address:#x} pages={pages} generation={generation} op={operation} retired={retired}").ok();
-        } else {
-            writeln!(Serial, "smp-scale: vmem complete cpu={cpu} targets={targets:#x} pid={pid} root={root:#x} address={address:#x} pages={pages} generation={generation} op={operation} retired={retired}").ok();
-        }
-        runtime.processes.slots[index]
-            .as_mut()
-            .expect("mapping caller")
-            .reply(0);
-        runtime.cpus_mut().release_root(cpu);
-        runtime.cpus_mut().live_change = None;
-    }
-}
 
 pub(crate) fn run_concurrent(
     mut memory: Memory,
@@ -537,186 +360,6 @@ pub(crate) fn concurrent_ap(cpu: usize) -> ! {
     run_cpu(cpu);
     STOPPED.fetch_or(1 << cpu, Ordering::Release);
     crate::halt()
-}
-
-type DiskCompletion = (u64, Result<usize, i64>);
-type WaitSnapshot = [Option<(u64, State)>; CAPACITY];
-
-fn finish_disk_service(
-    disk: ata::Disk,
-    swap: Option<super::swap::Wait>,
-    stage_swap: bool,
-    completion: Option<DiskCompletion>,
-    frames: &FrameAllocator,
-    mode: DiskService,
-) -> (MeasuredGuard, WaitSnapshot) {
-    let mut publish_guard = None;
-    let staged = completion.and_then(|(ticket, result)| {
-        if result != Ok(PAGE_SIZE as usize) {
-            return None;
-        }
-        if let Some(wait) = swap {
-            // The issued request pins its slot through completion.
-            // Publication revalidates the waiter and mapping.
-            return (stage_swap && wait.ticket == ticket).then(|| {
-                (
-                    ticket,
-                    PreparedDiskPage::Swap(PreparedSwapPage::from_read(wait.key)),
-                )
-            });
-        }
-        let mut guard = MeasuredGuard::lock(true);
-        let page = guard
-            .guard
-            .as_mut()
-            .expect("active process scheduler")
-            .prepare_file_for_copy(ticket);
-        publish_guard = Some(guard);
-        page.map(|page| (ticket, PreparedDiskPage::File(page)))
-    });
-    let copied = if let Some((ticket, staged)) = staged {
-        drop(publish_guard.take());
-        let data = disk
-            .read_result(PAGE_SIZE as usize)
-            .try_into()
-            .expect("whole swap page");
-        let frame = frames
-            .try_allocate_data()
-            .map(|frame| (frame, false))
-            .or_else(|| {
-                let wait = swap.filter(|_| mode == DiskService::SplitCommandReclaim)?;
-                let mut guard = MeasuredGuard::lock(true);
-                let runtime = guard.guard.as_mut().expect("active process scheduler");
-                let frame = reclaim_frame_for_swap(runtime, wait);
-                if frame.is_none() {
-                    publish_guard = Some(guard);
-                }
-                frame.map(|frame| (frame, true))
-            });
-        frame.map(|(frame, _reclaimed)| match staged {
-            PreparedDiskPage::Swap(page) => {
-                let page = page.copy(frame, data);
-                #[cfg(smp_performance_lab)]
-                if _reclaimed {
-                    performance::reclaimed();
-                    performance::event("swap-reclaim-staged", 0, ticket, 0);
-                }
-                writeln!(Serial, "swap-in: staged ticket={ticket}").ok();
-                CopiedDiskPage::Swap(page)
-            }
-            PreparedDiskPage::File(page) => {
-                let page = page.copy(frame, data);
-                writeln!(Serial, "disk-file: staged ticket={ticket}").ok();
-                CopiedDiskPage::File(page)
-            }
-        })
-    } else {
-        None
-    };
-    let mut guard = publish_guard.unwrap_or_else(|| MeasuredGuard::lock(true));
-    let mut reserved_root = None;
-    let probed = if mode == DiskService::SplitCommandProbe && copied.is_none() {
-        let runtime = guard.guard.as_mut().expect("active process scheduler");
-        let probe = swap
-            .filter(|wait| completion == Some((wait.ticket, Ok(PAGE_SIZE as usize))))
-            .and_then(|wait| runtime.reserve_swap_probe(wait).map(|probe| (wait, probe)));
-        if let Some((wait, probe)) = probe {
-            drop(guard);
-            // The waiting task keeps the root alive. The scheduler reservation
-            // excludes dispatch, range edits, reclaim and copyout to this root.
-            let probed = unsafe { probe.walk() };
-            #[cfg(smp_performance_lab)]
-            performance::event(
-                "swap-reclaim-probe",
-                0,
-                wait.ticket,
-                u64::from(probed.is_some()),
-            );
-            guard = MeasuredGuard::lock(true);
-            reserved_root = Some(wait.key.root);
-            probed
-        } else {
-            None
-        }
-    } else {
-        None
-    };
-    let runtime = guard.guard.as_mut().expect("active process scheduler");
-    let waiting = runtime.waiting();
-    #[cfg(smp_performance_lab)]
-    let _hold = performance::RuntimeHold::disk();
-    if let Some(root) = reserved_root {
-        let cpus = runtime.cpus_mut();
-        assert_eq!(cpus.swap_probe_root.take(), Some(root));
-        cpus.release_root(0);
-    }
-    let service_ticket = runtime.processes.disk.service_ticket();
-    #[cfg(smp_performance_lab)]
-    let return_start = performance::trace_timestamp();
-    runtime.processes.disk.restore_after_service(disk);
-    if let Some((ticket, result)) = completion {
-        #[cfg(smp_performance_lab)]
-        if swap.is_some_and(|wait| wait.ticket == ticket) {
-            performance::trace_elapsed("swap-ata-return", 0, ticket, return_start);
-        }
-        assert!(runtime.processes.staged_swap.is_none());
-        assert!(runtime.processes.staged_file.is_none());
-        match copied {
-            Some(CopiedDiskPage::Swap(page)) => runtime.processes.staged_swap = Some(page),
-            Some(CopiedDiskPage::File(page)) => runtime.processes.staged_file = Some(page),
-            None => {}
-        }
-        if probed.is_some() {
-            // Keep the root quiesced through the commit under this same guard.
-            assert!(
-                swap.is_some_and(|wait| !runtime.processes.has_address_space_owner(wait.key.root))
-            );
-            runtime
-                .processes
-                .finish_disk_read(&mut runtime.memory, ticket, result, probed);
-        } else if matches!(runtime.swap_replay_test, SwapReplayTest::Disabled) {
-            runtime
-                .processes
-                .publish_disk_read(&mut runtime.memory, ticket, result);
-        } else {
-            runtime.publish_device_read(swap, (ticket, result));
-        }
-    }
-    if runtime.processes.pressure_swap {
-        if let Some(ticket) = service_ticket {
-            for process in runtime.processes.slots.iter_mut().flatten() {
-                if process.state == State::WaitingPressure(ticket) {
-                    process.state = State::Ready;
-                }
-            }
-        }
-    }
-    #[cfg(smp_performance_lab)]
-    drop(_hold);
-    (guard, waiting)
-}
-
-fn reclaim_frame_for_swap(runtime: &mut Runtime, wait: super::swap::Wait) -> Option<Frame> {
-    #[cfg(smp_performance_lab)]
-    let _hold = performance::RuntimeHold::disk();
-    let root = wait.key.root;
-    if runtime.outcome.is_some()
-        || runtime.processes.pressure_swap
-        || !matches!(runtime.processes.reclaim_policy, ReclaimPolicy::Fixed)
-        || runtime.processes.swap_read.map(|read| read.wait) != Some(wait)
-        || runtime.processes.has_address_space_owner(root)
-    {
-        return None;
-    }
-    let (index, _) = runtime.processes.swap_in_waiter(&runtime.memory, wait)?;
-    let task = runtime.processes.ready_task(index);
-    runtime.memory.take_fixed_swap_reclaim(task, wait.key)
-}
-
-struct ActiveDiskCommand {
-    disk: ata::Disk,
-    swap: Option<super::swap::Wait>,
-    mode: DiskService,
 }
 
 fn run_cpu(cpu: usize) {
@@ -1688,20 +1331,25 @@ impl Runtime {
                 InitializedFault::Anonymous(
                     frame,
                     AnonymousFault {
-                        region,
+                        region: _region,
                         writable,
                         pages_before,
                     },
                 ) => {
                     let error = fault.error;
-                    let permissions = (valid
-                        && task.fault_region(fault.page, error)
-                            == Some(FaultRegion::Anonymous {
-                                id: region,
-                                writable,
-                            })
-                        && self.memory.swap_key(task.user_root(), fault.page).is_none())
-                    .then_some(writable);
+                    // While PreparingFault pins this root via `cpus.roots[cpu]`,
+                    // no peer task, range edit, or reclaim can mutate its VMAs
+                    // or swap slots. Verify the invariant in debug builds.
+                    debug_assert!(
+                        !valid
+                            || (task.fault_region(fault.page, error)
+                                == Some(FaultRegion::Anonymous {
+                                    id: _region,
+                                    writable,
+                                })
+                                && self.memory.swap_key(task.user_root(), fault.page).is_none())
+                    );
+                    let permissions = valid.then_some(writable);
                     fault_published = self.memory.finish_anonymous_page(
                         task.user_root(),
                         fault.page,
@@ -1714,10 +1362,12 @@ impl Runtime {
                     ("smp-anon", "anonymous-fault")
                 }
                 InitializedFault::Backing(copied, backing, pages_before) => {
-                    if valid
-                        && task.fault_region(fault.page, fault.error)
-                            == Some(FaultRegion::Backing(backing))
-                    {
+                    debug_assert!(
+                        !valid
+                            || task.fault_region(fault.page, fault.error)
+                                == Some(FaultRegion::Backing(backing))
+                    );
+                    if valid {
                         if let Ok((frame, fresh)) = self.memory.map_copied_fault_backing(
                             task.user_root(),
                             fault.page,
