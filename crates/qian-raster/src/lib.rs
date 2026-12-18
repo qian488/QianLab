@@ -6,6 +6,46 @@ use std::io::{self, Write};
 
 pub type Rgba = [u8; 4];
 
+pub const CONSOLE_WIDTH: u16 = 32;
+pub const CONSOLE_HEIGHT: u16 = 20;
+
+/// 16-color QianLab / VGA palette from `spec/console.md`.
+pub const CONSOLE_PALETTE: [[u8; 3]; 16] = [
+    [0x00, 0x00, 0x00],
+    [0x00, 0x00, 0xaa],
+    [0x00, 0xaa, 0x00],
+    [0x00, 0xaa, 0xaa],
+    [0xaa, 0x00, 0x00],
+    [0xaa, 0x00, 0xaa],
+    [0xaa, 0x55, 0x00],
+    [0xaa, 0xaa, 0xaa],
+    [0x55, 0x55, 0x55],
+    [0x55, 0x55, 0xff],
+    [0x55, 0xff, 0x55],
+    [0x55, 0xff, 0xff],
+    [0xff, 0x55, 0x55],
+    [0xff, 0x55, 0xff],
+    [0xff, 0xff, 0x55],
+    [0xff, 0xff, 0xff],
+];
+
+/// Maps an RGBA color to its nearest index in the 16-color VGA console palette.
+pub fn quantize_vga16(color: Rgba) -> u8 {
+    let mut best_index = 0u8;
+    let mut best_distance = i32::MAX;
+    for (index, &[pr, pg, pb]) in CONSOLE_PALETTE.iter().enumerate() {
+        let dr = i32::from(color[0]) - i32::from(pr);
+        let dg = i32::from(color[1]) - i32::from(pg);
+        let db = i32::from(color[2]) - i32::from(pb);
+        let distance = dr * dr + dg * dg + db * db;
+        if distance < best_distance {
+            best_distance = distance;
+            best_index = index as u8;
+        }
+    }
+    best_index
+}
+
 const SUBPIXEL: i64 = 256;
 const CLIP_PLANES: [(usize, f64); 6] = [
     (0, -1.0),
@@ -113,6 +153,57 @@ impl Framebuffer {
             output.write_all(&pixel[..3])?;
         }
         Ok(())
+    }
+
+    /// Quantizes every pixel to a 0..=15 QianLab / VGA palette index.
+    pub fn quantize_vga16(&self) -> Vec<u8> {
+        self.color.iter().copied().map(quantize_vga16).collect()
+    }
+
+    /// Returns a copy of this framebuffer whose pixels are quantized to `CONSOLE_PALETTE`.
+    pub fn quantized_vga16_framebuffer(&self) -> Self {
+        let color = self
+            .color
+            .iter()
+            .copied()
+            .map(|pixel| {
+                let [r, g, b] = CONSOLE_PALETTE[usize::from(quantize_vga16(pixel))];
+                [r, g, b, 255]
+            })
+            .collect();
+        Self {
+            width: self.width,
+            height: self.height,
+            color,
+            depth: self.depth.clone(),
+        }
+    }
+
+    /// Downsamples at pixel centers to the 32×20 console grid and quantizes to 16 VGA colors.
+    pub fn to_console_pixels(&self) -> [u8; CONSOLE_WIDTH as usize * CONSOLE_HEIGHT as usize] {
+        let mut pixels = [0u8; CONSOLE_WIDTH as usize * CONSOLE_HEIGHT as usize];
+        let src_w = usize::from(self.width);
+        let src_h = usize::from(self.height);
+        for y in 0..usize::from(CONSOLE_HEIGHT) {
+            let sy = ((y * 2 + 1) * src_h) / (usize::from(CONSOLE_HEIGHT) * 2);
+            let sy = sy.min(src_h - 1);
+            for x in 0..usize::from(CONSOLE_WIDTH) {
+                let sx = ((x * 2 + 1) * src_w) / (usize::from(CONSOLE_WIDTH) * 2);
+                let sx = sx.min(src_w - 1);
+                pixels[y * usize::from(CONSOLE_WIDTH) + x] =
+                    quantize_vga16(self.color[sy * src_w + sx]);
+            }
+        }
+        pixels
+    }
+
+    /// Computes the 32-bit FNV-1a hash of the 32×20 console-quantized pixels.
+    pub fn console_frame_hash(&self) -> u32 {
+        self.to_console_pixels()
+            .into_iter()
+            .fold(0x811c_9dc5_u32, |hash, byte| {
+                (hash ^ u32::from(byte)).wrapping_mul(0x0100_0193)
+            })
     }
 
     fn rasterize(&mut self, mut vertices: [ScreenVertex; 3], color: Rgba) {

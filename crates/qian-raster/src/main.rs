@@ -1,11 +1,20 @@
 use qian_raster::{render_cube, render_qian_frame, render_triangles};
 use std::env;
+use std::ffi::OsString;
 use std::fs::{self, File};
 use std::io::{BufWriter, Write};
 use std::process::ExitCode;
 
 fn run() -> Result<(), String> {
-    let arguments: Vec<_> = env::args_os().skip(1).collect();
+    let mut vga16 = false;
+    let mut arguments: Vec<OsString> = Vec::new();
+    for arg in env::args_os().skip(1) {
+        if arg == "--vga16" {
+            vga16 = true;
+        } else {
+            arguments.push(arg);
+        }
+    }
     let (frame, output) = match arguments.as_slice() {
         [command, output] if command == "triangles" => (render_triangles(), output),
         [command, output] if command == "cube" => (render_cube(), output),
@@ -17,7 +26,17 @@ fn run() -> Result<(), String> {
             let source = fs::read_to_string(source).map_err(|error| error.to_string())?;
             (render_qian_frame(&source, frame)?, output)
         }
-        _ => return Err("usage: qian-raster triangles <out.ppm> | cube <out.ppm> | scene <source.qian> <frame> <out.ppm>".into()),
+        _ => {
+            return Err(
+                "usage: qian-raster [--vga16] triangles <out.ppm> | cube <out.ppm> | scene <source.qian> <frame> <out.ppm>"
+                    .into(),
+            )
+        }
+    };
+    let frame = if vga16 {
+        frame.quantized_vga16_framebuffer()
+    } else {
+        frame
     };
     let file = File::create(output).map_err(|error| error.to_string())?;
     let mut writer = BufWriter::new(file);

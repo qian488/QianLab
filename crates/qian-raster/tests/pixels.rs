@@ -1,4 +1,7 @@
-use qian_raster::{render_cube, render_qian_frame, render_triangles, Framebuffer, Rgba};
+use qian_raster::{
+    quantize_vga16, render_cube, render_qian_frame, render_triangles, Framebuffer, Rgba,
+    CONSOLE_HEIGHT, CONSOLE_PALETTE, CONSOLE_WIDTH,
+};
 
 const EMPTY: Rgba = [0, 0, 0, 255];
 const BLUE: Rgba = [50, 130, 255, 255];
@@ -195,4 +198,34 @@ fn demonstration_images_have_expected_interior_colors() {
             .count()
             > 500
     );
+}
+
+#[test]
+fn vga16_palette_quantization_and_console_bridge() {
+    for (index, [r, g, b]) in CONSOLE_PALETTE.iter().copied().enumerate() {
+        assert_eq!(quantize_vga16([r, g, b, 255]), index as u8);
+    }
+    assert_eq!(quantize_vga16([12, 18, 32, 255]), 0);
+    assert_eq!(quantize_vga16([180, 90, 10, 255]), 6);
+    assert_eq!(quantize_vga16([242, 159, 70, 255]), 12);
+    assert_eq!(quantize_vga16([0, 255, 255, 255]), 11);
+    assert_eq!(quantize_vga16([255, 255, 255, 255]), 15);
+
+    let triangles = render_triangles();
+    let quantized = triangles.quantized_vga16_framebuffer();
+    assert_eq!(quantized.dimensions(), triangles.dimensions());
+    for pixel in quantized.pixels() {
+        assert!(CONSOLE_PALETTE.contains(&[pixel[0], pixel[1], pixel[2]]));
+    }
+
+    let cube = render_cube();
+    let console = cube.to_console_pixels();
+    assert_eq!(
+        console.len(),
+        usize::from(CONSOLE_WIDTH) * usize::from(CONSOLE_HEIGHT)
+    );
+    assert!(console.iter().all(|&color| color < 16));
+    assert!(console.iter().filter(|&&color| color != 0).count() > 50);
+    assert_eq!(cube.console_frame_hash(), cube.console_frame_hash());
+    assert_ne!(cube.console_frame_hash(), triangles.console_frame_hash());
 }

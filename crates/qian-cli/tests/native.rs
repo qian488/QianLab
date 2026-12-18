@@ -154,12 +154,8 @@ fn unsupported_source_reports_position_without_creating_assembly() {
             "sample.qian:1:12: native compilation: Array(1) is outside the native subset",
         ),
         (
-            "fn f() { return 1; }\nprint(f());",
-            "sample.qian:2:7: native compilation: Call(",
-        ),
-        (
-            "print(1 / 2);",
-            "sample.qian:1:7: native compilation: Div is outside the native subset",
+            "fn bad(x) { if x > 0 { return 1; } }\nprint(bad(1));",
+            "native compilation: function returns inconsistent types",
         ),
         (
             "print(1, 2);",
@@ -181,6 +177,42 @@ fn unsupported_source_reports_position_without_creating_assembly() {
         assert!(stderr.contains(expected), "{source}: {stderr}");
         assert!(!fixture.dir.join("sample.asm").exists());
     }
+}
+
+#[test]
+fn generates_division_function_calls_and_recursion_for_both_targets() {
+    let source = concat!(
+        "fn fib(n) {\n",
+        "  if n <= 1 { return n; }\n",
+        "  return fib(n - 1) + fib(n - 2);\n",
+        "}\n",
+        "fn div_mix(a, b, c) {\n",
+        "  return (a + b) / c;\n",
+        "}\n",
+        "print(div_mix(fib(10), 1, -2));\n",
+    );
+    let fixture = Fixture::new(source);
+    success(fixture.generate());
+    let linux = fs::read_to_string(fixture.dir.join("sample.asm")).unwrap();
+    assert!(linux.contains("cqo\n    idiv rcx"));
+    assert!(linux.contains("push r12\n    push r13"));
+    assert!(linux.contains("call qian_fn_"));
+    assert!(linux.contains("main.division_by_zero"));
+    assert!(linux.contains("main.call_depth_exceeded"));
+
+    success(fixture.cli(&[
+        "native",
+        "sample.qian",
+        "-o",
+        "sample.asm",
+        "--target",
+        "qian-os",
+    ]));
+    let qianos = fs::read_to_string(fixture.dir.join("sample.asm")).unwrap();
+    assert!(qianos.contains("cqo\n    idiv rcx"));
+    assert!(qianos.contains("call qian_fn_"));
+    assert!(qianos.contains("qian_os_entry.division_by_zero"));
+    assert!(qianos.contains("qian_os_entry.call_depth_exceeded"));
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]
@@ -208,6 +240,24 @@ fn linux_elf_matches_vm_and_contains_native_arithmetic_and_branches() {
             0,
         ),
         ("if 0 { print(0); } else { print(7); }", "7\n", 0),
+        ("print(-7 / 2);", "-3\n", 0),
+        ("print(1 / 0);", "", 4),
+        ("print((-9223372036854775807 - 1) / -1);", "", 4),
+        (
+            "fn fact(n) { if n <= 1 { return 1; } return n * fact(n - 1); } print(fact(10));",
+            "3628800\n",
+            0,
+        ),
+        (
+            "fn gcd(a, b) { if b == 0 { return a; } let q = a / b; return gcd(b, a - q * b); } print(gcd(1071, 462));",
+            "21\n",
+            0,
+        ),
+        (
+            "fn inf(n) { return inf(n + 1); } print(inf(0));",
+            "",
+            5,
+        ),
         ("print(9223372036854775807 + 1);", "", 4),
         ("print((-9223372036854775807 - 1) - 1);", "", 4),
         ("print(4611686018427387904 * 2);", "", 4),
