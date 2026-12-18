@@ -1248,10 +1248,20 @@ impl<const DEBUG: bool> Compiler<DEBUG> {
                         require_type(kind, expected, expr_span(argument))?;
                     }
                     (Instruction::Builtin(function), Some(function.result()))
+                } else if name == "sprite" {
+                    require_arity(name, argc, 3, span)?;
+                    require_type(kinds[0], &[ValueType::Number], expr_span(&arguments[0]))?;
+                    require_type(kinds[1], &[ValueType::Number], expr_span(&arguments[1]))?;
+                    require_type(kinds[2], &[ValueType::Array], expr_span(&arguments[2]))?;
+                    (
+                        Instruction::Render(name.into(), argc),
+                        Some(ValueType::Null),
+                    )
                 } else {
                     let expected = match name {
                         "move" => 4,
                         "pixel" => 3,
+                        "tone" => 2,
                         "screen" => 1,
                         "present" => 0,
                         _ => {
@@ -1679,8 +1689,67 @@ mod tests {
                 "fn color_value(c) { return c; } screen(color_value(false));",
                 "screen color must be an integer in 0..15",
             ),
+            (
+                "tone(4001, 50);",
+                "tone frequency must be an integer in 0..4000",
+            ),
+            (
+                "tone(440, 0);",
+                "tone duration must be an integer in 1..1000",
+            ),
+            ("save(16, 1);", "save slot must be an integer in 0..15"),
+            ("load(-1);", "save slot must be an integer in 0..15"),
+            (
+                "sprite(0, 0, [\"z\"]);",
+                "invalid sprite pixel `z` (expected 0-9, a-f, or .)",
+            ),
         ] {
             assert_eq!(run(source).err().unwrap().0, message);
         }
+    }
+
+    #[test]
+    fn console_m3_sprite_tone_and_save_slots_round_trip() {
+        use qian_vm::{format_save_slots, parse_save_slots, DisplayCommand, Execution, Vm};
+
+        let source = concat!(
+            "let prev = load(0);\n",
+            "save(0, prev + 10);\n",
+            "screen(0);\n",
+            "sprite(1, 2, [\".e\", \"f.\"]);\n",
+            "tone(880, 75);\n",
+            "present();\n",
+            "print(load(0));\n",
+        );
+        let bytecode = compile(source).unwrap();
+        let mut execution = Execution::start(&bytecode).unwrap();
+        execution.set_save_slots(parse_save_slots("5").unwrap());
+        let mut vm = Vm::default();
+        vm.set_display_capture(true);
+        while execution.step(&mut vm).unwrap().is_none() {}
+        assert_eq!(vm.output, ["15"]);
+        assert_eq!(execution.save_slots()[0], 15);
+        assert!(format_save_slots(execution.save_slots()).starts_with("15,0,0,"));
+        assert_eq!(
+            vm.take_display(),
+            [
+                DisplayCommand::Screen(0),
+                DisplayCommand::Pixel {
+                    x: 2,
+                    y: 2,
+                    color: 14,
+                },
+                DisplayCommand::Pixel {
+                    x: 1,
+                    y: 3,
+                    color: 15,
+                },
+                DisplayCommand::Tone {
+                    freq: 880,
+                    duration_ms: 75,
+                },
+                DisplayCommand::Present,
+            ]
+        );
     }
 }

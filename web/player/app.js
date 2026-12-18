@@ -1,11 +1,31 @@
-import { createConsoleControls, createConsoleDisplay } from "./console.js";
+import { createConsoleControls, createConsoleDisplay, playConsoleTone } from "./console.js";
 import { encodeCartridge, readCartridge } from "./cartridge.js";
 
 const ui = Object.fromEntries([
   "gameCanvas", "gameControls", "gameTitle", "gameDescription", "gameStatus", "gameFrame", "gameError",
   "gameOutput", "runButton", "pauseButton", "frameButton", "resetButton", "fileInput", "downloadButton",
-  "lanternButton", "offlineStatus",
+  "lanternButton", "starfallButton", "offlineStatus",
 ].map((name) => [name, document.getElementById(name)]));
+
+const encoder = new TextEncoder();
+const saveStorageKey = (title) => `qian-player:save:${title}`;
+
+function readStoredSave(title) {
+  try {
+    return localStorage.getItem(saveStorageKey(title)) ?? "";
+  } catch {
+    return "";
+  }
+}
+
+function writeStoredSave(title, value) {
+  if (!title || !value || /^0(,0)*$/.test(value)) return;
+  try {
+    localStorage.setItem(saveStorageKey(title), value);
+  } catch {
+    // Ignore storage quota or disabled storage errors.
+  }
+}
 
 const display = createConsoleDisplay(ui.gameCanvas);
 const controls = createConsoleControls(ui.gameCanvas, ui.gameControls);
@@ -71,6 +91,10 @@ function applyResult(result) {
   status = result.status;
   if (Number.isInteger(result.frame)) ui.gameFrame.textContent = String(result.frame);
   if (result.pixels) display.update(result.pixels);
+  if (Array.isArray(result.tones)) {
+    for (const [freq, durationMs] of result.tones) playConsoleTone(freq, durationMs);
+  }
+  if (result.save && cartridge) writeStoredSave(cartridge.title, result.save);
   if (result.output?.length) {
     const text = ui.gameOutput.textContent + result.output.join("\n") + "\n";
     ui.gameOutput.textContent = text.slice(-16000);
@@ -129,6 +153,14 @@ async function loadCartridge(read) {
     ui.gameOutput.hidden = true;
     display.reset();
     applyResult(result);
+    if (status === "ready") {
+      const saved = readStoredSave(cartridge.title);
+      if (saved) {
+        const restored = await requestRuntime("load_save", encoder.encode(saved));
+        if (activeGeneration !== generation) return;
+        applyResult(restored);
+      }
+    }
     exportable = status === "ready";
     if (status === "ready") await advance(0);
   } catch (error) {
@@ -147,6 +179,17 @@ async function loadLantern() {
   return {
     title: "灯径 · Lantern",
     description: "收集三盏灯，再穿过出口。",
+    type: "bytecode",
+    bytes: new Uint8Array(await response.arrayBuffer()),
+  };
+}
+
+async function loadStarfall() {
+  const response = await fetch("./starfall.qbc");
+  if (!response.ok) throw new Error(`无法载入《星匣》（HTTP ${response.status}）。`);
+  return {
+    title: "星匣 · Star Vault",
+    description: "操控飞船收集三枚星晶；空格随时存档，进度自动恢复。",
     type: "bytecode",
     bytes: new Uint8Array(await response.arrayBuffer()),
   };
@@ -182,6 +225,7 @@ ui.downloadButton.addEventListener("click", () => {
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
 ui.lanternButton.addEventListener("click", () => void loadCartridge(loadLantern));
+ui.starfallButton?.addEventListener("click", () => void loadCartridge(loadStarfall));
 
 if ("serviceWorker" in navigator) {
   const script = new URL("./service-worker.js", import.meta.url);

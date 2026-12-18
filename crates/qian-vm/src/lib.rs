@@ -222,16 +222,53 @@ struct Frame {
 pub const SCREEN_WIDTH: u8 = 32;
 pub const SCREEN_HEIGHT: u8 = 20;
 pub const PALETTE_SIZE: u8 = 16;
+pub const SAVE_SLOTS: usize = 16;
+pub const MAX_TONE_FREQ: u16 = 4000;
+pub const MAX_TONE_MS: u16 = 1000;
 pub const CONSOLE_INSTRUCTIONS_PER_FRAME: usize = 100_000;
 pub const CONSOLE_MAX_CALL_DEPTH: usize = 64;
 const BUTTON_MASK: u8 = 0b0001_1111;
 
-/// Commands for the indexed-color display, in program order.
+/// Commands for the indexed-color display and audio, in program order.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub enum DisplayCommand {
     Screen(u8),
     Pixel { x: u8, y: u8, color: u8 },
+    Tone { freq: u16, duration_ms: u16 },
     Present,
+}
+
+/// Parses comma-separated signed 64-bit save slot values (missing trailing slots default to 0).
+pub fn parse_save_slots(text: &str) -> Result<[i64; SAVE_SLOTS], VmError> {
+    let mut slots = [0i64; SAVE_SLOTS];
+    let trimmed = text.trim();
+    if trimmed.is_empty() {
+        return Ok(slots);
+    }
+    for (index, part) in trimmed.split(',').enumerate() {
+        if index >= SAVE_SLOTS {
+            return Err(VmError(format!(
+                "save data supports at most {SAVE_SLOTS} slots"
+            )));
+        }
+        slots[index] = part
+            .trim()
+            .parse::<i64>()
+            .map_err(|_| VmError(format!("invalid save value at slot {index}")))?;
+    }
+    Ok(slots)
+}
+
+/// Formats all 16 save slots as a canonical comma-separated string.
+pub fn format_save_slots(slots: &[i64; SAVE_SLOTS]) -> String {
+    let mut out = String::new();
+    for (index, value) in slots.iter().enumerate() {
+        if index != 0 {
+            out.push(',');
+        }
+        out.push_str(&value.to_string());
+    }
+    out
 }
 
 pub struct Vm {
@@ -271,6 +308,7 @@ pub struct Execution<'a> {
     stopped: bool,
     buttons: u8,
     frame: i64,
+    save_slots: [i64; SAVE_SLOTS],
 }
 
 /// State immediately before the next instruction.
@@ -349,12 +387,23 @@ impl<'a> Execution<'a> {
             stopped: false,
             buttons: 0,
             frame: 0,
+            save_slots: [0; SAVE_SLOTS],
         })
     }
 
     /// Replace the button state observed by the next instruction.
     pub fn set_buttons(&mut self, buttons: u8) {
         self.buttons = buttons & BUTTON_MASK;
+    }
+
+    /// Read the persistent cartridge save slots.
+    pub fn save_slots(&self) -> &[i64; SAVE_SLOTS] {
+        &self.save_slots
+    }
+
+    /// Preload cartridge save slots (for deterministic replay or host restore).
+    pub fn set_save_slots(&mut self, slots: [i64; SAVE_SLOTS]) {
+        self.save_slots = slots;
     }
 
     /// Number of completed `present()` calls in this execution.
@@ -595,7 +644,12 @@ impl<'a> Execution<'a> {
                     .checked_sub(*argc)
                     .ok_or_else(|| VmError("stack underflow".into()))?;
                 let args = &stack[start..];
-                if let Some(command) = display_command(kind, args)? {
+                if kind == "sprite" {
+                    let pixels = sprite_commands(args)?;
+                    if let Some(commands) = &mut vm.display_commands {
+                        commands.extend(pixels);
+                    }
+                } else if let Some(command) = display_command(kind, args)? {
                     if command == DisplayCommand::Present {
                         self.frame = self
                             .frame
@@ -637,7 +691,13 @@ impl<'a> Execution<'a> {
                 let args = take_args(stack, function.arguments().len())?;
                 push_checked(
                     stack,
-                    function.run(args, self.instructions, self.buttons, self.frame)?,
+                    function.run(
+                        args,
+                        self.instructions,
+                        self.buttons,
+                        self.frame,
+                        &mut self.save_slots,
+                    )?,
                 )?;
             }
             Instruction::CheckType(expected) => {
@@ -687,10 +747,76 @@ fn display_command(kind: &str, args: &[Value]) -> Result<Option<DisplayCommand>,
             color: display_number(color, PALETTE_SIZE, "pixel color")?,
         },
         ("pixel", _) => return Err(VmError("pixel expects three arguments".into())),
+        ("tone", [freq, duration]) => DisplayCommand::Tone {
+            freq: tone_number(freq, 0, MAX_TONE_FREQ, "tone frequency")?,
+            duration_ms: tone_number(duration, 1, MAX_TONE_MS, "tone duration")?,
+        },
+        ("tone", _) => return Err(VmError("tone expects two arguments".into())),
         ("present", []) => DisplayCommand::Present,
         _ => return Ok(None),
     };
     Ok(Some(command))
+}
+
+fn tone_number(value: &Value, min: u16, max: u16, name: &str) -> Result<u16, VmError> {
+    let number = match value {
+        Value::Number(number) => u16::try_from(*number)
+            .ok()
+            .filter(|number| (*number >= min) && (*number <= max)),
+        _ => None,
+    };
+    number.ok_or_else(|| VmError(format!("{name} must be an integer in {min}..{max}")))
+}
+
+fn sprite_commands(args: &[Value]) -> Result<Vec<DisplayCommand>, VmError> {
+    let [Value::Number(origin_x), Value::Number(origin_y), Value::Array(rows)] = args else {
+        return Err(VmError(
+            "sprite expects (number, number, array of strings)".into(),
+        ));
+    };
+    if rows.len() > usize::from(SCREEN_HEIGHT) {
+        return Err(VmError(format!(
+            "sprite height must be at most {SCREEN_HEIGHT}"
+        )));
+    }
+    let mut commands = Vec::new();
+    for (dy, row) in rows.iter().enumerate() {
+        let Value::String(text) = row else {
+            return Err(VmError("sprite rows must be strings".into()));
+        };
+        for (dx, ch) in text.chars().enumerate() {
+            if dx >= usize::from(SCREEN_WIDTH) {
+                return Err(VmError(format!(
+                    "sprite width must be at most {SCREEN_WIDTH}"
+                )));
+            }
+            let color = match ch {
+                '.' | ' ' => None,
+                '0'..='9' => Some(ch as u8 - b'0'),
+                'a'..='f' => Some(ch as u8 - b'a' + 10),
+                'A'..='F' => Some(ch as u8 - b'A' + 10),
+                _ => {
+                    return Err(VmError(format!(
+                        "invalid sprite pixel `{ch}` (expected 0-9, a-f, or .)"
+                    )))
+                }
+            };
+            if let Some(color) = color {
+                let x = origin_x.saturating_add(dx as i64);
+                let y = origin_y.saturating_add(dy as i64);
+                if (0..i64::from(SCREEN_WIDTH)).contains(&x)
+                    && (0..i64::from(SCREEN_HEIGHT)).contains(&y)
+                {
+                    commands.push(DisplayCommand::Pixel {
+                        x: x as u8,
+                        y: y as u8,
+                        color,
+                    });
+                }
+            }
+        }
+    }
+    Ok(commands)
 }
 
 fn display_number(value: &Value, limit: u8, name: &str) -> Result<u8, VmError> {

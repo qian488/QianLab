@@ -255,7 +255,7 @@ R12 的首个换入先把八个扇区读入内核 `ReadBuffer`，完成后再复
 
 命令对象必须独占记录 `ticket`、换页键和帧。PIO 处理扇区时临时借用该帧，设备成功返回整页后转移所有权。根暂时活跃时保留已读帧，短读、超时复位、重试、任务退出和调度器清理由当前所有者归还帧。目标根、根版本、换页槽和目标 PTE 仍在发布前重新验证。测试需要覆盖 deferred IRQ、取消、读错、根交接、同址重映射和最终物理页基线。
 
-Release 四页九轮对照中，九次首个换入均记录 `swap-ata-direct`。首个完成从分派到 PTE 发布的中位数降到 278 万 TSC。回收提前进入设备启动阶段，计入该阶段后合计持锁相对 R11 下降 24.5%，关闭跟踪后下降 31.9%。原型保留在独立工作树，补丁在 `os/target/r13-frame-draft.patch`，完整结果在 `os/target/r13-frame-full/`。
+Release 四页九轮对照中，九次首个换入均记录 `swap-ata-direct`。首个完成从分派到 PTE 发布的中位数降到 278 万 TSC。回收提前进入设备启动阶段，计入该阶段后合计持锁相对 R11 下降 24.5%，关闭跟踪后下降 31.9%。该模式现已移植到模块化后的 `main` 主线（显式 opt-in `split-command-frame`），在 9 轮正式复测中全窗口 `RUNTIME` 每页持锁下降 **97.0%**、首个 `completion-dispatch-to-publish` 降至 **309 万 TSC**，但因回收前移至提交前，四页合计持锁下降为 **31.2%**（关闭跟踪 **32.2%**），因此保持显式实验开关。结果见 [r13-frame-diag-full 报告](../os/target/smp-r12-baseline/release/r13-frame-diag-full/report.md)。
 
 ## 阶段结论
 

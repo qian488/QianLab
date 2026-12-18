@@ -13,6 +13,25 @@ function readResult(runtime) {
   return JSON.parse(decoder.decode(bytes));
 }
 
+function readTones(runtime) {
+  if (typeof runtime.qian_tones_len !== "function") return [];
+  const count = runtime.qian_tones_len();
+  if (!count) return [];
+  const raw = new Uint16Array(runtime.memory.buffer, runtime.qian_tones_ptr(), count);
+  const tones = [];
+  for (let i = 0; i + 1 < raw.length; i += 2) {
+    tones.push([raw[i], raw[i + 1]]);
+  }
+  return tones;
+}
+
+function readSave(runtime) {
+  if (typeof runtime.qian_save_len !== "function") return "";
+  const length = runtime.qian_save_len();
+  if (!length) return "";
+  return decoder.decode(new Uint8Array(runtime.memory.buffer, runtime.qian_save_ptr(), length));
+}
+
 self.addEventListener("message", async ({ data: { id, operation, argument } }) => {
   try {
     initialization ??= instantiate().catch((error) => {
@@ -33,11 +52,17 @@ self.addEventListener("message", async ({ data: { id, operation, argument } }) =
         runtime.qian_load_source();
       } else if (operation === "bytecode") {
         runtime.qian_load_bytecode();
+      } else if (operation === "load_save") {
+        runtime.qian_load_save();
       } else {
         throw new Error("无法识别游戏操作。");
       }
     }
     const result = readResult(runtime);
+    const tones = readTones(runtime);
+    if (tones.length) result.tones = tones;
+    const save = readSave(runtime);
+    if (save) result.save = save;
     if (result.status === "presented") {
       result.pixels = new Uint8Array(runtime.memory.buffer, runtime.qian_pixels_ptr(), 32 * 20).slice();
       self.postMessage({ id, result }, [result.pixels.buffer]);

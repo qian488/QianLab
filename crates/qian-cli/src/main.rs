@@ -64,9 +64,21 @@ fn main() {
             },
             None => Err((2, "usage: qian debug <file.qian> [--json]".into())),
         },
-        "replay" => match (args.next(), args.next(), args.next()) {
-            (Some(path), Some(masks), None) => replay::run(&path, &masks),
-            _ => Err((2, "usage: qian replay <file.qbc> <mask,mask,...>".into())),
+        "replay" => match (
+            args.next(),
+            args.next(),
+            args.next().as_deref(),
+            args.next(),
+            args.next(),
+        ) {
+            (Some(path), Some(masks), None, None, None) => replay::run(&path, &masks, None),
+            (Some(path), Some(masks), Some("--save"), Some(save), None) => {
+                replay::run(&path, &masks, Some(&save))
+            }
+            _ => Err((
+                2,
+                "usage: qian replay <file.qbc> <mask,mask,...> [--save <v0,v1,...>]".into(),
+            )),
         },
         "repl" => repl(),
         _ => {

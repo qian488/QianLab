@@ -113,7 +113,8 @@ def check(require_qemu):
 def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, native_programs=None,
           scheduler_lab=False, keyboard_case=None, elf_programs=None, elf_failure_test=False,
           initramfs=None, advanced_lab=False, smp_lab=False, smp_scheduler_lab=False,
-          smp_concurrent_default=False, smp_performance_lab=False, smp_balanced_default=False):
+          smp_concurrent_default=False, smp_performance_lab=False, smp_balanced_default=False,
+          save=None):
     profile = "release" if release else "debug"
     image = CONSOLE_IMAGE if cartridge else IMAGE
     if replay:
@@ -143,6 +144,7 @@ def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, nativ
     environment = os.environ.copy()
     environment.pop("QIAN_OS_CARTRIDGE", None)
     environment.pop("QIAN_OS_REPLAY", None)
+    environment.pop("QIAN_OS_SAVE", None)
     environment.pop("QIAN_OS_MEMORY", None)
     environment.pop("QIAN_OS_NATIVE_PROGRAMS", None)
     environment.pop("QIAN_OS_SCHEDULER", None)
@@ -170,6 +172,8 @@ def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, nativ
         environment["QIAN_OS_CARTRIDGE"] = str(cartridge)
     if replay:
         environment["QIAN_OS_REPLAY"] = ",".join(map(str, replay))
+    if save is not None:
+        environment["QIAN_OS_SAVE"] = save
     if memory_lab:
         environment["QIAN_OS_MEMORY"] = "1"
     if native_programs is not None:
@@ -499,6 +503,14 @@ def native_test(objcopy, release, source, linux):
             extra = {
                 "negative": "let x = -4; if x < -3 { print(x * 2 - 1); } else { print(0); }",
                 "minimum": "print(-9223372036854775807 - 1);",
+                "division": "print(-43 / 5);",
+                "div-zero": "print(10 / 0);",
+                "div-overflow": "print((-9223372036854775807 - 1) / -1);",
+                "call-args": "fn mix(a, b, c) { return (a * b + c) / 2; } print(mix(7, -3, 5));",
+                "recursion-gcd": "fn gcd(a, b) { if b == 0 { return a; } let q = a / b; return gcd(b, a - q * b); } print(gcd(1071, 462));",
+                "recursion-fib": "fn fib(n) { if n <= 1 { return n; } return fib(n - 1) + fib(n - 2); } print(fib(10));",
+                "recursion-depth-ok": "fn deep(n) { if n == 0 { return 0; } return deep(n - 1) + 1; } print(deep(30));",
+                "call-depth": "fn inf(n) { return inf(n + 1); } print(inf(0));",
                 "overflow": "print(9223372036854775807 + 1);",
                 "discard-output": "print(1); 9223372036854775807 + 1;",
                 "budget": "while true {}",
@@ -634,6 +646,9 @@ def replay_console(image, masks):
             raise RuntimeError("Final VGA screenshot does not match the cartridge frame hash")
         for frame, mask, digest in frames:
             print(f"console: frame={frame} buttons={mask} hash={digest}")
+        for line in data.splitlines():
+            if line.startswith("console: save="):
+                print(line)
 
 
 def replay_masks(value):
@@ -703,6 +718,8 @@ def main():
                         help="embed a .qian or .qbc cartridge (default: examples/lantern.qian)")
     parser.add_argument("--buttons", type=replay_masks, metavar="MASK,MASK,...",
                         help="button masks for deterministic cartridge replay")
+    parser.add_argument("--save", metavar="V0,V1,...",
+                        help="initial comma-separated cartridge save slots for build, run, or replay")
     parser.add_argument("--source", type=Path, metavar="FILE.qian",
                         help="run an integer script instead of the default native-test cases")
     parser.add_argument("--linux", action="store_true",
@@ -729,6 +746,8 @@ def main():
         args.cartridge = DEFAULT_CARTRIDGE
     if args.action not in ("build", "run", "smoke", "replay") and args.cartridge is not None:
         parser.error("--cartridge requires build, run, smoke, or replay")
+    if args.action not in ("build", "run", "replay") and args.save is not None:
+        parser.error("--save requires build, run, or replay")
     if args.action != "native-test" and (args.source is not None or args.linux):
         parser.error("--source and --linux require native-test")
     if args.elf is not None and (args.action != "run" or args.cartridge is not None):
@@ -836,7 +855,8 @@ def main():
         image = build(args.release, objcopy, args.cartridge, args.buttons,
                       memory_lab=args.action == "memory-test", scheduler_lab=args.action == "scheduler-test",
                       initramfs=args.initramfs, smp_scheduler_lab=args.smp is not None,
-                      smp_concurrent_default=args.smp_concurrent, smp_balanced_default=args.smp_balanced)
+                      smp_concurrent_default=args.smp_concurrent, smp_balanced_default=args.smp_balanced,
+                      save=args.save)
         if args.action == "run":
             return subprocess.call(qemu_args(image, cpus=args.smp or 1,
                                              threaded_tcg=(args.smp or 1) > 2 or

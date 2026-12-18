@@ -1,6 +1,6 @@
 use qian_vm::{
-    DisplayCommand, Execution, Vm, CONSOLE_INSTRUCTIONS_PER_FRAME, CONSOLE_MAX_CALL_DEPTH,
-    SCREEN_HEIGHT, SCREEN_WIDTH,
+    format_save_slots, parse_save_slots, DisplayCommand, Execution, Vm,
+    CONSOLE_INSTRUCTIONS_PER_FRAME, CONSOLE_MAX_CALL_DEPTH, SCREEN_HEIGHT, SCREEN_WIDTH,
 };
 use std::io::{self, Write};
 
@@ -14,7 +14,7 @@ pub(crate) fn configure_console(vm: &mut Vm) {
     vm.max_call_depth = CONSOLE_MAX_CALL_DEPTH;
 }
 
-pub(crate) fn run(path: &str, masks: &str) -> Result<(), (i32, String)> {
+pub(crate) fn run(path: &str, masks: &str, save: Option<&str>) -> Result<(), (i32, String)> {
     let masks = masks
         .split(',')
         .take(4097)
@@ -22,8 +22,15 @@ pub(crate) fn run(path: &str, masks: &str) -> Result<(), (i32, String)> {
         .collect::<Option<Vec<_>>>()
         .filter(|masks| masks.len() <= 4096)
         .ok_or((2, "provide up to 4096 button masks, each in 0..31".into()))?;
+    let initial_save = match save {
+        Some(text) => Some(parse_save_slots(text).map_err(|error| (2, error.to_string()))?),
+        None => None,
+    };
     let bytecode = super::load_bytecode(path)?;
     let mut execution = Execution::start(&bytecode).map_err(super::runtime_error)?;
+    if let Some(slots) = initial_save {
+        execution.set_save_slots(slots);
+    }
     let mut vm = Vm {
         capture_render_events: false,
         ..Vm::default()
@@ -44,7 +51,7 @@ pub(crate) fn run(path: &str, masks: &str) -> Result<(), (i32, String)> {
                     DisplayCommand::Pixel { x, y, color } => {
                         pixels[usize::from(y) * usize::from(SCREEN_WIDTH) + usize::from(x)] = color;
                     }
-                    DisplayCommand::Present => {}
+                    DisplayCommand::Tone { .. } | DisplayCommand::Present => {}
                 }
             }
             vm.output.clear();
@@ -64,6 +71,11 @@ pub(crate) fn run(path: &str, masks: &str) -> Result<(), (i32, String)> {
                 return Err((4, "cartridge stopped before the replay finished".into()));
             }
         }
+    }
+    let slots = execution.save_slots();
+    if initial_save.is_some() || slots.iter().any(|&value| value != 0) {
+        writeln!(output, "console: save={}", format_save_slots(slots))
+            .map_err(|error| (2, error.to_string()))?;
     }
     output.flush().map_err(|error| (2, error.to_string()))
 }

@@ -22,9 +22,19 @@ async function createHost() {
   return {
     loadSource: (source) => load(source, api.qian_load_source),
     loadBytecode: (bytes) => load(bytes, api.qian_load_bytecode),
+    loadSave: (csv) => load(csv, api.qian_load_save),
     compile: (source) => load(source, api.qian_compile_source),
     framebuffer: () => read(api.qian_pixels_ptr(), 640).slice(),
     bytecode: () => read(api.qian_bytecode_ptr(), api.qian_bytecode_len()).slice(),
+    tones() {
+      const len = api.qian_tones_len();
+      if (!len) return [];
+      const raw = new Uint16Array(api.memory.buffer, api.qian_tones_ptr(), len);
+      const out = [];
+      for (let i = 0; i + 1 < raw.length; i += 2) out.push([raw[i], raw[i + 1]]);
+      return out;
+    },
+    save: () => decoder.decode(read(api.qian_save_ptr(), api.qian_save_len())),
     frame(mask) {
       api.qian_frame(mask);
       return result();
@@ -81,4 +91,35 @@ test("returns structured load, runtime and instruction budget diagnostics", asyn
 
   assert.equal(host.loadSource("while true {}").status, "ready");
   assert.equal(host.frame(0).kind, "budget");
+});
+
+test("supports M3 sprite drawing, tone queue, and deterministic save restore", async () => {
+  const host = await createHost();
+  const source = `
+    let count = load(0);
+    while true {
+      count = count + 1;
+      save(0, count);
+      screen(0);
+      sprite(2, 3, [".e", "f."]);
+      tone(440 + count * 10, 50);
+      present();
+    }
+  `;
+
+  assert.deepEqual(host.loadSource(source), { status: "ready", frame: 0, output: [] });
+  assert.deepEqual(host.frame(0), { status: "presented", frame: 1, output: [] });
+  assert.deepEqual(host.tones(), [[450, 50]]);
+  const pixels = host.framebuffer();
+  assert.equal(pixels[3 * 32 + 3], 14);
+  assert.equal(pixels[4 * 32 + 2], 15);
+  const saved = host.save();
+  assert.ok(saved.startsWith("1,0,0,"));
+
+  // Reload cartridge with saved state and verify continuation.
+  assert.deepEqual(host.loadSource(source), { status: "ready", frame: 0, output: [] });
+  assert.deepEqual(host.loadSave(saved), { status: "ready", frame: 0, output: [] });
+  assert.deepEqual(host.frame(0), { status: "presented", frame: 1, output: [] });
+  assert.deepEqual(host.tones(), [[460, 50]]);
+  assert.ok(host.save().startsWith("2,0,0,"));
 });

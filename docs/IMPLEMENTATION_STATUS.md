@@ -15,11 +15,11 @@ QianOS 用于研究页表、进程、设备和调度机制。它是研究型实�
 
 浏览器自动化覆盖 Chromium 的软件 WebGL。跨平台 CI 和发布入口见 [测试计划](09-test-plan.md) 和 [发布手册](10-release-runbook.md)。QEMU 操作与本地日志位置见 [裸机实验说明](../os/README.md)。
 
-## 虚拟游戏机首张卡带
+## 虚拟游戏机（里程碑 1–3）
 
 《灯径》可在网页或 QEMU 通关。Windows 本地运行 9 项 Chromium 端到端用例，覆盖整局游戏、逐帧核对画面、自制卡带的空白首帧和文件导入导出。用同一份预编译卡带、同一组输入回放，浏览器实际 Canvas 和 QEMU 都与 CLI 的 40 帧哈希逐帧一致。QEMU 另通过两次卡带冷启动，覆盖按键按下和松开、VGA 缩放和画面变化。 [路线图](14-console-roadmap.md)
 
-独立播放器完成 4 项 Chromium 测试，覆盖 WebAssembly 通关回放、版本化卡带导出和导入、移动端触控、断网刷新及离线编译。构建生成的静态目录可作为单独的试玩站点部署。 [构建命令](../README.md#分发独立播放器)
+独立播放器完成 4 项 Chromium 测试，覆盖 WebAssembly 通关回放、版本化卡带导出和导入、移动端触控、断网刷新及离线编译。M3 阶段现已补齐 `sprite(x, y, rows)` 像素精灵、`tone(freq, duration)` 短音效（浏览器 Web Audio 方波 + QEMU PC Speaker PIT 通道 2）、16 槽位确定性存档 `save(slot, value)`/`load(slot)`（浏览器 `localStorage` + CLI/QEMU `--save`）及第二款示例卡带 [《星匣 · Star Vault》](../examples/starfall.qian)。`tests/console-parity.py` 实测 Desktop CLI、Wasm 运行时与 QEMU VGA 在《灯径》40 帧（终帧 `b88f43b9`）与《星匣》首次运行 10 帧（终帧 `6ab5f716`、存档 `1,10,8,1,8,...`）及载入存档后续跑 8 帧（终帧 `f1b2eb40`、存档 `1,10,6,2,10,...`）全部逐帧一致。 [构建命令](../README.md#分发独立播放器)
 
 ## 底层实验
 
@@ -27,8 +27,8 @@ QianOS 用于研究页表、进程、设备和调度机制。它是研究型实�
 | --- | --- |
 | 内存管理 | Debug 和 Release 镜像都在 32 MiB 与 64 MiB QEMU 中运行，分别识别 7,648 与 15,840 个可分配页。双映射读回同值，回收的物理页可以复用。撤销映射后，`#PF` 的 `CR2` 为 `0x40001000`。 |
 | 用户态 | 两个 ring 3 程序在同一虚拟地址得到各自的数据，经系统调用输出 `A` 和 `B`，退出状态均为 `7`。CPU 拦截读取内核页、写只读页和从不可执行页取指，错误码分别为 `0x5`、`0x7` 和 `0x15`。 |
-| 原生编译 | NASM 生成的 11 个 Linux x86-64 ELF 在 QEMU 的 Alpine Linux 内运行，标准输出、标准错误与退出状态均和 VM 一致。反汇编确认了原生算术和跳转。 |
-| CPU 软件渲染 | 9 项像素测试通过。比较《像素轨道》第 1 和第 16 帧时，所有平坦区域像素与 Chromium WebGL 的各 RGB 通道差均不超过 1。 |
+| 原生编译 | 支持有符号除法（含除零与 `i64::MIN / -1` 检查）、多参数函数调用、递归、调用深度保护与 16 字节栈对齐；`os/build.py native-test` 全部 15 项用例在 Qian VM 与 QianOS ring 3 中输出与退出状态逐一一致。 |
+| CPU 软件渲染 | 10 项像素测试通过，含 16 色 VGA 调色板量化（`CONSOLE_PALETTE`/`--vga16`）与 32×20 像素屏桥接。比较《像素轨道》第 1 和第 16 帧时，所有平坦区域像素与 Chromium WebGL 的各 RGB 通道差均不超过 1。 |
 
 原有 10 次 QEMU 设备冷启动、两次《灯径》卡带冷启动、QEMU 与 CLI 的 40 帧回放对照，以及 10 项 Playground 浏览器测试均通过。 [实验路线](16-low-level-roadmap.md) · [查看命令](../README.md#继续探索底层)
 
@@ -200,9 +200,9 @@ R12 在提交 `be0f9ba` 完成阶段复验。本地 Debug 和 Release 短矩阵�
 
 在 `ba81cd8` 之后完成了内核核心热点文件的模块化拆分与多核锁路径深化：
 
-- **内核结构减负**：将 `os/src/memory.rs` 拆为 `frames`、`reclaim`、`swap`、`user_io`、`backing_map` 五个子模块；将 `os/src/user.rs` 拆出 `user/abi.rs`；将 `os/src/process.rs` 拆出 `fault`、`ipc`、`lifecycle`；将 `os/src/process/concurrent.rs` 拆出 `mailbox.rs`。全部 5 组 `cfg` 矩阵在 `RUSTFLAGS="-D warnings"` 与 `cargo fmt --check` 下通过。
+- **内核结构减负**：将 `os/src/memory.rs` 拆为 `frames`、`reclaim`、`swap`、`user_io`、`backing_map` 五个子模块；将 `os/src/user.rs` 拆出 `user/abi.rs`；将 `os/src/process.rs` 拆出 `fault`、`ipc`、`lifecycle`；将 `os/src/process/concurrent.rs` 拆出 `mailbox.rs`、`disk.rs`、`range.rs`。全部 5 组 `cfg` 矩阵在 `RUSTFLAGS="-D warnings"` 与 `cargo fmt --check` 下通过，Debug 与 Release 的 `smp-r12-test --smoke`（12/12）均通过。
 - **R10 与 R11 推进**：将每核 `SpinLock<FrameCache>` 与无锁 `total_available` 原子计数下沉到 `FrameAllocator`，接入 SMP 缺页无锁热路径 `try_allocate_data` / `release_cached`（全局池耗尽时自动回流缓存帧，保持精确帧复用探针与零误报 `ENOMEM`）；在 `smp/shootdown.rs` 落地同根相邻区间合并器 `RangeCoalescer`；在 `smp/address_space.rs` 为每个 `RootRecord` 引入独立根锁。
-- **R12/R13 性能攻坚**：在非 `locked` 模式下将 `SYS_SWAP_OUT` 的 8 扇区 ATA PIO 写出与 `FLUSH_CACHE` 移出全局 `RUNTIME` 锁，并将 `prepare_fault` 的无锁 `swap_key` 判定前置。与历史 R11（`136cc48`）的正式九轮 Release 对照实测如下：
-  - **全窗口 `RUNTIME` 每页持锁（p50）**：两批九轮均下降 **96.8%**（`3.312e8 → 1.053e7`、`3.292e8 → 1.062e7` TSC）；全窗口 `RUNTIME` 锁等待下降 **50.4%～60.2%**。
-  - **32 页持续换入（无逐事件跟踪）**：合计持锁下降 **70.5%**（ATA 下降 **79.8%**）；其中第 2～32 页合计下降 **86.5%**（ATA **-91.2%**，缺页完成 **-4.4%**）。四页诊断口径仍受首页冷翻译与 0 空闲帧供体回收主导（关闭跟踪降 **41.3%**，开启跟踪降 **29.9%～41.7%**），`split-command` 继续保留为显式实验开关。
-  - **四核混合负载（强制阻塞 futex，九轮对照 R7 `66de4ed`）**：改进 `busy-home` 为瞬态借核（不改写 `placements` 永久亲和）后，计算吞吐由 `be0f9ba` 的 73.8% 升至 R7 `steal` 的 **108.1%**，futex 恢复 p95 为 R7 `static` 的 **0.217×**；常规 `affinity` 为 **109.6%** 与 **0.958×**，两种配置均双项通过验收门槛。 [混合负载报告](../os/target/smp-r12-mixed-blocking/release/wave3-mixed/report.md) · [32 页基线报告](../os/target/smp-r12-baseline/release/wave3-32-page/report.md)
+- **R12/R13 性能攻坚**：在非 `locked` 模式下将 `SYS_SWAP_OUT` 的 8 扇区 ATA PIO 写出与 `FLUSH_CACHE` 移出全局 `RUNTIME` 锁，前置 `prepare_fault` 的无锁 `swap_key` 判定，并在 `complete()` 对已钉住的匿名/文件缺页省去冗余 `regions.lock()` 重扫；同时将 R13 `split-command-frame`（ATA PIO 直写目标物理帧）移植为显式 opt-in 模式。与历史 R11（`136cc48`）的正式九轮 Release 对照实测如下：
+  - **全窗口 `RUNTIME` 每页持锁（p50）**：`split-command` 下降 **96.8%**，`split-command-frame` 下降 **97.0%**（`3.30e8 → 9.996e6` TSC）；全窗口 `RUNTIME` 锁等待下降 **44.6%～60.2%**。
+  - **32 页持续换入（无逐事件跟踪）**：合计持锁下降 **70.5%**（ATA 下降 **79.8%**）；其中第 2～32 页合计下降 **86.5%**（ATA **-91.2%**，缺页完成 **-4.4%**）。四页诊断口径仍受首页冷翻译与 0 空闲帧供体回收主导（`split-command` 关闭跟踪降 **41.3%**；`split-command-frame` 将首次 `completion-dispatch-to-publish` 压低至 **3.09M TSC**，但回收前移导致合并降幅为 **31.2%/32.2%**），两者均保持显式实验开关。
+  - **四核混合负载（强制阻塞 futex，九轮对照 R7 `66de4ed`）**：改进 `busy-home` 为瞬态借核（不改写 `placements` 永久亲和）后，计算吞吐由 `be0f9ba` 的 73.8% 升至 R7 `steal` 的 **108.1%**，futex 恢复 p95 为 R7 `static` 的 **0.217×**；常规 `affinity` 为 **109.6%** 与 **0.958×**，两种配置均双项通过验收门槛。 [混合负载报告](../os/target/smp-r12-mixed-blocking/release/wave3-mixed/report.md) · [32 页基线报告](../os/target/smp-r12-baseline/release/wave3-32-page/report.md) · [R13 直写帧报告](../os/target/smp-r12-baseline/release/r13-frame-diag-full/report.md)

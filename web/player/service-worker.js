@@ -12,6 +12,8 @@ const assets = new Set([
   "runtime-worker.js",
   "lantern.qbc",
   "lantern.qcart",
+  "starfall.qbc",
+  "starfall.qcart",
   "qian_wasm.wasm",
 ].map((path) => new URL(path, scope).href));
 

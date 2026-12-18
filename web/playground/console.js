@@ -5,6 +5,31 @@ const palette = [
   [255, 85, 85], [255, 85, 255], [255, 255, 85], [255, 255, 255],
 ];
 
+let audioContext;
+
+export function playConsoleTone(freq, durationMs) {
+  if (!Number.isFinite(freq) || freq <= 0 || !Number.isFinite(durationMs) || durationMs <= 0) return;
+  const AudioCtx = globalThis.AudioContext ?? globalThis.webkitAudioContext;
+  if (!AudioCtx) return;
+  try {
+    audioContext ??= new AudioCtx();
+    if (audioContext.state === "suspended") void audioContext.resume().catch(() => {});
+    const now = audioContext.currentTime;
+    const osc = audioContext.createOscillator();
+    const gain = audioContext.createGain();
+    osc.type = "square";
+    osc.frequency.setValueAtTime(freq, now);
+    gain.gain.setValueAtTime(0.06, now);
+    gain.gain.exponentialRampToValueAtTime(0.001, now + durationMs / 1000);
+    osc.connect(gain);
+    gain.connect(audioContext.destination);
+    osc.start(now);
+    osc.stop(now + durationMs / 1000);
+  } catch {
+    // Ignore audio unavailability in headless or restricted environments.
+  }
+}
+
 export function createConsoleDisplay(canvas) {
   const width = canvas.width;
   const height = canvas.height;
@@ -67,6 +92,32 @@ export function createConsoleDisplay(canvas) {
             pixels[second * width + first] = third;
             pendingDraws += 1;
             dirty = true;
+          }
+          break;
+        case "render.sprite":
+          if (Number.isInteger(first) && Number.isInteger(second) && Array.isArray(third)) {
+            for (let dy = 0; dy < third.length; dy += 1) {
+              const row = third[dy];
+              if (typeof row !== "string") continue;
+              for (let dx = 0; dx < row.length; dx += 1) {
+                const ch = row[dx];
+                if (ch === "." || ch === " ") continue;
+                const color = Number.parseInt(ch, 16);
+                const px = first + dx;
+                const py = second + dy;
+                if (Number.isInteger(color) && color >= 0 && color < palette.length &&
+                    px >= 0 && px < width && py >= 0 && py < height) {
+                  pixels[py * width + px] = color;
+                  pendingDraws += 1;
+                  dirty = true;
+                }
+              }
+            }
+          }
+          break;
+        case "render.tone":
+          if (Number.isInteger(first) && Number.isInteger(second)) {
+            playConsoleTone(first, second);
           }
           break;
         case "render.present":

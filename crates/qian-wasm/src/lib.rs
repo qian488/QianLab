@@ -5,8 +5,8 @@
 
 use qian_frontend::{compile, Span};
 use qian_vm::{
-    escape_json, Bytecode, DisplayCommand, Execution, Vm, CONSOLE_INSTRUCTIONS_PER_FRAME,
-    CONSOLE_MAX_CALL_DEPTH, SCREEN_HEIGHT, SCREEN_WIDTH,
+    escape_json, format_save_slots, parse_save_slots, Bytecode, DisplayCommand, Execution, Vm,
+    CONSOLE_INSTRUCTIONS_PER_FRAME, CONSOLE_MAX_CALL_DEPTH, SCREEN_HEIGHT, SCREEN_WIDTH,
 };
 use std::cell::RefCell;
 use std::fmt::Write;
@@ -56,6 +56,7 @@ struct Cartridge {
     execution: Execution<'static>,
     pending: [u8; PIXELS],
     displayed: [u8; PIXELS],
+    tones: Vec<u16>,
     state: CartridgeState,
 }
 
@@ -82,6 +83,7 @@ impl Cartridge {
             execution,
             pending: BLACK_SCREEN,
             displayed: BLACK_SCREEN,
+            tones: Vec::new(),
             state: CartridgeState::Running,
         })
     }
@@ -91,6 +93,7 @@ impl Cartridge {
         buttons: u8,
         output: &mut Vec<String>,
     ) -> Result<&'static str, Diagnostic> {
+        self.tones.clear();
         match &self.state {
             CartridgeState::Finished => return Ok("finished"),
             CartridgeState::Failed(error) => return Err(error.clone()),
@@ -122,6 +125,12 @@ impl Cartridge {
                         self.pending[usize::from(y) * usize::from(SCREEN_WIDTH) + usize::from(x)] =
                             color;
                     }
+                    DisplayCommand::Tone { freq, duration_ms } => {
+                        if freq > 0 && self.tones.len() < 32 {
+                            self.tones.push(freq);
+                            self.tones.push(duration_ms);
+                        }
+                    }
                     DisplayCommand::Present => {
                         self.displayed = self.pending;
                         return Ok("presented");
@@ -141,10 +150,19 @@ struct Host {
     input: Vec<u8>,
     result: String,
     bytecode: Vec<u8>,
+    save_text: String,
     cartridge: Option<Cartridge>,
 }
 
 impl Host {
+    fn sync_save_text(&mut self) {
+        self.save_text = self
+            .cartridge
+            .as_ref()
+            .map(|cartridge| format_save_slots(cartridge.execution.save_slots()))
+            .unwrap_or_default();
+    }
+
     fn frame(&self) -> i64 {
         self.cartridge
             .as_ref()
@@ -192,7 +210,26 @@ impl Host {
             self.cartridge = Some(cartridge);
             "ready"
         });
+        self.sync_save_text();
         self.write_result(result, 0, &[]);
+    }
+
+    fn load_save(&mut self) {
+        let result = std::str::from_utf8(&self.input)
+            .map_err(|_| Diagnostic::new("input", "save data is not valid UTF-8"))
+            .and_then(|text| {
+                parse_save_slots(text).map_err(|error| Diagnostic::new("input", error.to_string()))
+            })
+            .and_then(|slots| {
+                let cartridge = self.cartridge.as_mut().ok_or_else(|| {
+                    Diagnostic::new("state", "load a cartridge before restoring save data")
+                })?;
+                cartridge.execution.set_save_slots(slots);
+                Ok("ready")
+            });
+        self.sync_save_text();
+        let frame = self.frame();
+        self.write_result(result, frame, &[]);
     }
 
     fn advance(&mut self, buttons: u32) {
@@ -211,6 +248,7 @@ impl Host {
                 "load a cartridge before running a frame",
             ))
         };
+        self.sync_save_text();
         let frame = self.frame();
         self.write_result(result, frame, &output);
     }
@@ -292,4 +330,37 @@ pub extern "C" fn qian_bytecode_ptr() -> *const u8 {
 #[no_mangle]
 pub extern "C" fn qian_bytecode_len() -> usize {
     HOST.with_borrow(|host| host.bytecode.len())
+}
+
+#[no_mangle]
+pub extern "C" fn qian_tones_ptr() -> *const u16 {
+    HOST.with_borrow(|host| {
+        host.cartridge
+            .as_ref()
+            .map_or(core::ptr::null(), |cartridge| cartridge.tones.as_ptr())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn qian_tones_len() -> usize {
+    HOST.with_borrow(|host| {
+        host.cartridge
+            .as_ref()
+            .map_or(0, |cartridge| cartridge.tones.len())
+    })
+}
+
+#[no_mangle]
+pub extern "C" fn qian_save_ptr() -> *const u8 {
+    HOST.with_borrow(|host| host.save_text.as_ptr())
+}
+
+#[no_mangle]
+pub extern "C" fn qian_save_len() -> usize {
+    HOST.with_borrow(|host| host.save_text.len())
+}
+
+#[no_mangle]
+pub extern "C" fn qian_load_save() {
+    HOST.with_borrow_mut(Host::load_save);
 }

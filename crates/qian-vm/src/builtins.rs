@@ -20,10 +20,12 @@ pub enum Builtin {
     Clock,
     Buttons,
     Frame,
+    Save,
+    Load,
 }
 
 impl Builtin {
-    const ALL: [Self; 14] = [
+    const ALL: [Self; 16] = [
         Self::Len,
         Self::Push,
         Self::Keys,
@@ -38,6 +40,8 @@ impl Builtin {
         Self::Clock,
         Self::Buttons,
         Self::Frame,
+        Self::Save,
+        Self::Load,
     ];
 
     pub fn named(name: &str) -> Option<Self> {
@@ -66,6 +70,8 @@ impl Builtin {
             Self::Clock => "clock",
             Self::Buttons => "buttons",
             Self::Frame => "frame",
+            Self::Save => "save",
+            Self::Load => "load",
         }
     }
 
@@ -79,8 +85,8 @@ impl Builtin {
             Self::Set => &[&[Object], &[String], &[]],
             Self::SetAt => &[&[Array], &[Number], &[]],
             Self::Str | Self::Type => &[&[]],
-            Self::Abs => &[&[Number]],
-            Self::Min | Self::Max => &[&[Number], &[Number]],
+            Self::Abs | Self::Load => &[&[Number]],
+            Self::Min | Self::Max | Self::Save => &[&[Number], &[Number]],
             Self::Clock | Self::Buttons | Self::Frame => &[],
         }
     }
@@ -94,7 +100,9 @@ impl Builtin {
             | Self::Max
             | Self::Clock
             | Self::Buttons
-            | Self::Frame => Number,
+            | Self::Frame
+            | Self::Save
+            | Self::Load => Number,
             Self::Push | Self::Keys | Self::SetAt => Array,
             Self::Has => Bool,
             Self::Set => Object,
@@ -108,6 +116,7 @@ impl Builtin {
         instructions: usize,
         buttons: u8,
         frame: i64,
+        save_slots: &mut [i64; super::SAVE_SLOTS],
     ) -> Result<Value, VmError> {
         match (self, arguments.as_mut_slice()) {
             (Self::Len, [value]) => {
@@ -160,6 +169,31 @@ impl Builtin {
             )),
             (Self::Buttons, []) => Ok(Value::Number(i64::from(buttons))),
             (Self::Frame, []) => Ok(Value::Number(frame)),
+            (Self::Save, [Value::Number(slot), Value::Number(value)]) => {
+                let index = usize::try_from(*slot)
+                    .ok()
+                    .filter(|index| *index < save_slots.len())
+                    .ok_or_else(|| {
+                        VmError(format!(
+                            "save slot must be an integer in 0..{}",
+                            save_slots.len() - 1
+                        ))
+                    })?;
+                save_slots[index] = *value;
+                Ok(Value::Number(*value))
+            }
+            (Self::Load, [Value::Number(slot)]) => {
+                let index = usize::try_from(*slot)
+                    .ok()
+                    .filter(|index| *index < save_slots.len())
+                    .ok_or_else(|| {
+                        VmError(format!(
+                            "save slot must be an integer in 0..{}",
+                            save_slots.len() - 1
+                        ))
+                    })?;
+                Ok(Value::Number(save_slots[index]))
+            }
             _ => Err(self.type_error()),
         }
     }

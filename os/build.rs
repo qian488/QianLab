@@ -88,6 +88,19 @@ fn main() {
         Err(_) => Vec::new(),
     };
     fs::write(out.join("replay.bin"), masks).expect("embed replay buttons");
+    println!("cargo:rerun-if-env-changed=QIAN_OS_SAVE");
+    let save_bytes: Vec<u8> = match env::var("QIAN_OS_SAVE") {
+        Ok(text) if !text.trim().is_empty() => {
+            let slots = qian_vm::parse_save_slots(&text).expect("parse QIAN_OS_SAVE slots");
+            let mut bytes = Vec::with_capacity(qian_vm::SAVE_SLOTS * 8);
+            for value in slots {
+                bytes.extend_from_slice(&value.to_le_bytes());
+            }
+            bytes
+        }
+        _ => Vec::new(),
+    };
+    fs::write(out.join("save.bin"), save_bytes).expect("embed cartridge save state");
     println!("cargo:rerun-if-env-changed=QIAN_OS_SMP");
     println!("cargo:rustc-check-cfg=cfg(smp_lab)");
     println!("cargo:rerun-if-env-changed=QIAN_OS_SMP_SCHEDULER");

@@ -1,0 +1,205 @@
+// 星匣 · Star Vault. Arrows/WASD move. Space saves checkpoint (or restarts after win).
+// Collect all three star crystals. Progress persists in cartridge save slots 0..4.
+
+fn pressed(mask: number, key: number): bool {
+  let bit = mask / key;
+  return bit - (bit / 2) * 2 == 1;
+}
+
+fn box(x: number, y: number, width: number, height: number, ink: number) {
+  let row = 0;
+  while row < height {
+    let col = 0;
+    while col < width {
+      pixel(x + col, y + row, ink);
+      col = col + 1;
+    }
+    row = row + 1;
+  }
+}
+
+fn save_state(px: number, py: number, stars: number, steps: number) {
+  save(0, 1);
+  save(1, px);
+  save(2, py);
+  save(3, stars);
+  save(4, steps);
+}
+
+fn star_x(index: number): number {
+  if index == 0 { return 10; }
+  if index == 1 { return 10; }
+  return 22;
+}
+
+fn star_y(index: number): number {
+  if index == 0 { return 10; }
+  if index == 1 { return 5; }
+  return 5;
+}
+
+let ship_sprite = [
+  ".b.",
+  "bfb",
+  "9.9"
+];
+
+let star_sprite = [
+  ".e.",
+  "efe",
+  ".e."
+];
+
+let beacon_idle = [
+  "888",
+  "8e8",
+  "888"
+];
+
+let beacon_saved = [
+  "aaa",
+  "aea",
+  "aaa"
+];
+
+let px = 4;
+let py = 10;
+let stars = 0;
+let steps = 0;
+let restored = false;
+
+if load(0) == 1 {
+  px = min(max(load(1), 1), 28);
+  py = min(max(load(2), 3), 16);
+  stars = min(max(load(3), 0), 3);
+  steps = max(load(4), 0);
+  restored = true;
+}
+
+if restored {
+  tone(659, 60);
+} else {
+  tone(523, 60);
+}
+
+let last_action = false;
+let flash = 0;
+
+while true {
+  let mask = buttons();
+  let action = pressed(mask, 16);
+  let moved = false;
+
+  if stars < 3 {
+    if pressed(mask, 1) {
+      if py > 3 {
+        py = py - 1;
+        moved = true;
+      }
+    }
+    if pressed(mask, 2) {
+      if py < 16 {
+        py = py + 1;
+        moved = true;
+      }
+    }
+    if pressed(mask, 4) {
+      if px > 1 {
+        px = px - 1;
+        moved = true;
+      }
+    }
+    if pressed(mask, 8) {
+      if px < 28 {
+        px = px + 1;
+        moved = true;
+      }
+    }
+    if moved {
+      steps = steps + 1;
+      tone(240 + (steps - (steps / 4) * 4) * 30, 25);
+    }
+
+    let sx = star_x(stars);
+    let sy = star_y(stars);
+    if abs(px - sx) <= 1 {
+      if abs(py - sy) <= 1 {
+        stars = stars + 1;
+        flash = 3;
+        save_state(px, py, stars, steps);
+        if stars == 3 {
+          tone(1046, 120);
+        } else {
+          tone(880, 70);
+        }
+      }
+    }
+  }
+
+  if action {
+    if !last_action {
+      if stars == 3 {
+        px = 4;
+        py = 10;
+        stars = 0;
+        steps = 0;
+        save_state(px, py, stars, steps);
+        tone(523, 60);
+      } else {
+        save_state(px, py, stars, steps);
+        flash = 2;
+        tone(660, 80);
+      }
+    }
+  }
+  last_action = action;
+
+  screen(0);
+  box(0, 2, 32, 1, 1);
+  box(0, 19, 32, 1, 1);
+  box(0, 3, 1, 16, 1);
+  box(31, 3, 1, 16, 1);
+
+  // Subtle background starfield
+  pixel(6, 5, 8);
+  pixel(16, 8, 8);
+  pixel(25, 13, 8);
+  pixel(8, 15, 8);
+  pixel(20, 16, 8);
+
+  // HUD: star slots + saved badge
+  let idx = 0;
+  while idx < 3 {
+    let ink = 8;
+    if idx < stars { ink = 14; }
+    box(2 + idx * 4, 0, 3, 1, ink);
+    idx = idx + 1;
+  }
+  if load(0) == 1 {
+    box(27, 0, 3, 1, 10);
+  }
+  if flash > 0 {
+    box(16, 0, 4, 1, 11);
+    flash = flash - 1;
+  }
+
+  // Vault beacon at bottom-right
+  if load(0) == 1 {
+    sprite(26, 15, beacon_saved);
+  } else {
+    sprite(26, 15, beacon_idle);
+  }
+
+  // Active star crystal or victory emblem
+  if stars < 3 {
+    sprite(star_x(stars), star_y(stars), star_sprite);
+  } else {
+    box(12, 8, 8, 6, 2);
+    sprite(14, 9, star_sprite);
+  }
+
+  // Player starship sprite
+  sprite(px, py, ship_sprite);
+
+  present();
+}
