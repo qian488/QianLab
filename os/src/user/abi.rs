@@ -1,0 +1,539 @@
+use core::fmt::Write;
+use core::ptr::copy_nonoverlapping;
+
+use crate::ata;
+use crate::exec_args::ExecArgs;
+use crate::files::{FileRead, EBADF};
+use crate::memory::Memory;
+use crate::pipe::{self, End, Operation, Request};
+use crate::vmem;
+use crate::{interrupts, Serial};
+
+use super::{
+    Context, Outcome, RunState, MAX_PROGRAM_PATH, SAVED_R10, SAVED_R8, SAVED_R9, SAVED_RAX,
+    SAVED_RDI, SAVED_RDX, SAVED_RSI,
+};
+
+pub(crate) struct ProgramPath {
+    bytes: [u8; MAX_PROGRAM_PATH],
+    length: usize,
+}
+
+impl ProgramPath {
+    fn read(memory: &Memory, root: u64, address: u64, length: u64) -> Result<Self, i64> {
+        if length == 0 {
+            return Err(-22);
+        }
+        if length > MAX_PROGRAM_PATH as u64 {
+            return Err(-36);
+        }
+        let mut path = Self {
+            bytes: [0; MAX_PROGRAM_PATH],
+            length: length as usize,
+        };
+        let bytes = &mut path.bytes[..path.length];
+        memory
+            .copy_from_user(root, address, bytes)
+            .map_err(|()| -14)?;
+        core::str::from_utf8(bytes).map_err(|_| -22)?;
+        Ok(path)
+    }
+
+    pub(crate) fn as_str(&self) -> &str {
+        core::str::from_utf8(&self.bytes[..self.length]).expect("validated program path")
+    }
+}
+
+// Keep process requests inline so trapping into the kernel needs no heap allocation.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum Slice {
+    Preempted {
+        tick: u64,
+        rip: u64,
+        syscalls: u64,
+    },
+    Blocked {
+        tick: u64,
+        syscalls: u64,
+    },
+    Spawn(ProgramPath, Option<(usize, End)>),
+    Exec(ProgramPath, ExecArgs),
+    Fork,
+    Thread {
+        entry: u64,
+        stack: u64,
+        tls: u64,
+    },
+    SetTls(u64),
+    SwapOut(u64),
+    EnablePressureSwap,
+    SetReclaimPolicy(u64),
+    ReclaimFile(u64),
+    Wait(u64),
+    File(FileCall, u8),
+    Pipe(pipe::Call),
+    Vmem(vmem::Call),
+    FileMap {
+        mapping: vmem::Mapping,
+        fd: u64,
+        offset: u64,
+    },
+    FutexWait {
+        address: u64,
+        expected: u32,
+        timeout: Option<u64>,
+    },
+    FutexWake {
+        address: u64,
+        limit: u32,
+    },
+    Sync(SyncCall),
+    Poll(PollRequest),
+    Dup2 {
+        old: u64,
+        new: u64,
+    },
+    ReadDiskAsync(ata::Read, ata::ReadMode),
+    ReleaseDiskGate,
+    #[cfg(smp_scheduler_lab)]
+    ObserveDiskGate,
+    #[cfg(smp_performance_lab)]
+    PerformanceMarker {
+        phase: u64,
+        units: u64,
+        checksum: u64,
+    },
+    Stopped(Outcome),
+}
+
+pub(crate) struct SyncCall {
+    pub(crate) number: u64,
+    pub(crate) arguments: [u64; 5],
+}
+
+// Keep path staging inline across the interrupt and scheduler boundary.
+#[allow(clippy::large_enum_variant)]
+pub(crate) enum FileCall {
+    Open(ProgramPath),
+    Read(FileRead),
+    Close(u64),
+    ReadDisk(ata::Read),
+    ReadCachedDisk(ata::Read),
+    WriteDisk(ata::Read),
+    FlushDisk,
+    CommitDisk(u64),
+    RecoverDisk,
+}
+
+pub(crate) const MAX_POLL_FDS: usize = 8;
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PollFd {
+    pub(crate) fd: i32,
+    pub(crate) events: u16,
+}
+
+impl PollFd {
+    const EMPTY: Self = Self { fd: 0, events: 0 };
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct PollRequest {
+    pub(crate) address: u64,
+    pub(crate) count: usize,
+    pub(crate) deadline: Option<u64>,
+    pub(crate) fds: [PollFd; MAX_POLL_FDS],
+}
+
+impl PollRequest {
+    fn read(
+        memory: &Memory,
+        root: u64,
+        address: u64,
+        count: u64,
+        timeout: u64,
+    ) -> Result<Self, i64> {
+        let count = usize::try_from(count).map_err(|_| -22)?;
+        if count > MAX_POLL_FDS {
+            return Err(-22);
+        }
+        let deadline = match timeout as i64 {
+            -1 => None,
+            ticks if ticks >= 0 => Some(interrupts::ticks().checked_add(ticks as u64).ok_or(-22)?),
+            _ => return Err(-22),
+        };
+        let mut request = Self {
+            address,
+            count,
+            deadline,
+            fds: [PollFd::EMPTY; MAX_POLL_FDS],
+        };
+        let mut bytes = [0; MAX_POLL_FDS * 8];
+        if count != 0 {
+            memory
+                .copy_from_user(root, address, &mut bytes[..count * 8])
+                .map_err(|_| -14)?;
+        }
+        for (fd, bytes) in request.fds[..count]
+            .iter_mut()
+            .zip(bytes.as_chunks::<8>().0)
+        {
+            fd.fd = i32::from_le_bytes(bytes[..4].try_into().expect("poll fd"));
+            fd.events = u16::from_le_bytes(bytes[4..6].try_into().expect("poll events"));
+        }
+        Ok(request)
+    }
+}
+
+pub(super) fn dispatch_syscall(frame: &mut Context, state: &mut RunState) -> bool {
+    state.syscalls += 1;
+    let number = frame.registers[SAVED_RAX];
+    let argument = frame.registers[SAVED_RDI];
+    let result: i64 = match number {
+        0 if argument <= u8::MAX.into() => {
+            writeln!(Serial, "user: write_byte={argument:#04x}").ok();
+            0
+        }
+        0 => -22,
+        1 => {
+            state.stop = Some(Slice::Stopped(Outcome::Exit {
+                status: argument,
+                output: state.output,
+            }));
+            return true;
+        }
+        2 => {
+            state.output = Some(argument as i64);
+            0
+        }
+        3 => {
+            let queued = if state.older_key_waiter {
+                None
+            } else {
+                interrupts::key()
+            };
+            if let Some(code) = queued {
+                i64::from(code)
+            } else if state.scheduled {
+                // The CPU saved the instruction after INT 0x80. Delivery fills its RAX.
+                unsafe { copy_nonoverlapping(frame, state.context, 1) };
+                state.stop = Some(Slice::Blocked {
+                    tick: interrupts::ticks(),
+                    syscalls: state.syscalls,
+                });
+                return true;
+            } else {
+                -11
+            }
+        }
+        4 => {
+            // These pointers borrow from execute until this user slice ends.
+            let memory = unsafe { &*state.memory };
+            match ProgramPath::read(memory, state.root, argument, frame.registers[SAVED_RSI]) {
+                Ok(path) if state.process_calls => {
+                    return state.stop_at_syscall(
+                        frame,
+                        Slice::File(FileCall::Open(path), state.ticks_left),
+                    );
+                }
+                Ok(_) => -2,
+                Err(error) => error,
+            }
+        }
+        5 | 10 if state.process_calls => {
+            let files = unsafe { &*state.files };
+            let address = frame.registers[SAVED_RSI];
+            let length = frame.registers[SAVED_RDX];
+            let operation = if number == 5 {
+                Operation::Read
+            } else {
+                Operation::Write
+            };
+            match files.pipe_end(argument) {
+                Some(end) if end.operation == operation => {
+                    return state.stop_at_syscall(
+                        frame,
+                        Slice::Pipe(pipe::Call::Transfer(Request {
+                            end,
+                            address,
+                            length,
+                        })),
+                    );
+                }
+                None if number == 5 => {
+                    let read = FileRead {
+                        fd: argument,
+                        address,
+                        length,
+                    };
+                    return state.stop_at_syscall(
+                        frame,
+                        Slice::File(FileCall::Read(read), state.ticks_left),
+                    );
+                }
+                _ => EBADF,
+            }
+        }
+        6 if state.process_calls => {
+            let files = unsafe { &*state.files };
+            if files.pipe_end(argument).is_some() {
+                return state
+                    .stop_at_syscall(frame, Slice::Pipe(pipe::Call::Close(argument as usize)));
+            }
+            return state.stop_at_syscall(
+                frame,
+                Slice::File(FileCall::Close(argument), state.ticks_left),
+            );
+        }
+        5 | 6 => EBADF,
+        7 | 11 if state.process_calls => {
+            let memory = unsafe { &*state.memory };
+            let length = frame.registers[SAVED_RSI];
+            let inherited = if number == 11 {
+                let fd = frame.registers[SAVED_RDX];
+                let files = unsafe { &*state.files };
+                files
+                    .pipe_end(fd)
+                    .map(|end| Some((fd as usize, end)))
+                    .ok_or(EBADF)
+            } else {
+                Ok(None)
+            };
+            match (
+                ProgramPath::read(memory, state.root, argument, length),
+                inherited,
+            ) {
+                (Ok(path), Ok(inherited)) => {
+                    return state.stop_at_syscall(frame, Slice::Spawn(path, inherited));
+                }
+                (Err(error), _) | (_, Err(error)) => error,
+            }
+        }
+        8 if state.process_calls => {
+            return state.stop_at_syscall(frame, Slice::Wait(argument));
+        }
+        9 if state.process_calls => {
+            return state.stop_at_syscall(frame, Slice::Pipe(pipe::Call::Create(argument)));
+        }
+        12 if state.process_calls => {
+            let memory = unsafe { &*state.memory };
+            let request =
+                ProgramPath::read(memory, state.root, argument, frame.registers[SAVED_RSI])
+                    .and_then(|path| {
+                        ExecArgs::read(
+                            memory,
+                            state.root,
+                            frame.registers[SAVED_RDX],
+                            frame.registers[SAVED_R10],
+                        )
+                        .map(|args| (path, args))
+                    });
+            match request {
+                Ok((path, args)) => return state.stop_at_syscall(frame, Slice::Exec(path, args)),
+                Err(error) => error,
+            }
+        }
+        13 | 16 if state.process_calls => {
+            return state.stop_at_syscall(
+                frame,
+                Slice::Vmem(vmem::Call::Map(vmem::Mapping {
+                    address: argument,
+                    length: frame.registers[SAVED_RSI],
+                    prot: frame.registers[SAVED_RDX],
+                    shared: number == 16,
+                })),
+            );
+        }
+        14 if state.process_calls => {
+            return state.stop_at_syscall(
+                frame,
+                Slice::Vmem(vmem::Call::Unmap {
+                    address: argument,
+                    length: frame.registers[SAVED_RSI],
+                }),
+            );
+        }
+        15 if state.process_calls => return state.stop_at_syscall(frame, Slice::Fork),
+        24 if state.process_calls => {
+            return state.stop_at_syscall(
+                frame,
+                Slice::Thread {
+                    entry: argument,
+                    stack: frame.registers[SAVED_RSI],
+                    tls: frame.registers[SAVED_RDX],
+                },
+            )
+        }
+        25 if state.process_calls => return state.stop_at_syscall(frame, Slice::SetTls(argument)),
+        26 if state.process_calls => {
+            return state.stop_at_syscall(
+                frame,
+                Slice::Vmem(vmem::Call::Protect {
+                    address: argument,
+                    length: frame.registers[SAVED_RSI],
+                    prot: frame.registers[SAVED_RDX],
+                }),
+            )
+        }
+        27 if state.process_calls => {
+            return state.stop_at_syscall(frame, Slice::ReclaimFile(argument))
+        }
+        28 if state.process_calls => return state.stop_at_syscall(frame, Slice::SwapOut(argument)),
+        30 if state.process_calls => {
+            return state.stop_at_syscall(frame, Slice::EnablePressureSwap)
+        }
+        31 if state.process_calls => {
+            return state.stop_at_syscall(frame, Slice::SetReclaimPolicy(argument))
+        }
+        29 if state.process_calls && frame.registers[SAVED_RSI] <= 1 => {
+            return state.stop_at_syscall(
+                frame,
+                Slice::Vmem(vmem::Call::MapDisk {
+                    address: argument,
+                    deferred: frame.registers[SAVED_RSI] != 0,
+                }),
+            )
+        }
+        22 if state.process_calls => {
+            let flags = frame.registers[SAVED_R9];
+            if flags > 1 {
+                -22
+            } else {
+                return state.stop_at_syscall(
+                    frame,
+                    Slice::FileMap {
+                        mapping: vmem::Mapping {
+                            address: argument,
+                            length: frame.registers[SAVED_RSI],
+                            prot: frame.registers[SAVED_RDX],
+                            shared: flags == 1,
+                        },
+                        fd: frame.registers[SAVED_R10],
+                        offset: frame.registers[SAVED_R8],
+                    },
+                );
+            }
+        }
+        17..=19 if state.process_calls => {
+            if let Ok(value) = u32::try_from(frame.registers[SAVED_RSI]) {
+                let request = if number == 17 || number == 19 {
+                    Slice::FutexWait {
+                        address: argument,
+                        expected: value,
+                        timeout: (number == 19).then_some(frame.registers[SAVED_RDX]),
+                    }
+                } else {
+                    Slice::FutexWake {
+                        address: argument,
+                        limit: value,
+                    }
+                };
+                return state.stop_at_syscall(frame, request);
+            }
+            -22
+        }
+        20 if state.process_calls => {
+            let memory = unsafe { &*state.memory };
+            match PollRequest::read(
+                memory,
+                state.root,
+                argument,
+                frame.registers[SAVED_RSI],
+                frame.registers[SAVED_RDX],
+            ) {
+                Ok(request) => {
+                    return state.stop_at_syscall(frame, Slice::Poll(request));
+                }
+                Err(error) => error,
+            }
+        }
+        21 if state.process_calls => {
+            return state.stop_at_syscall(
+                frame,
+                Slice::Dup2 {
+                    old: argument,
+                    new: frame.registers[SAVED_RSI],
+                },
+            );
+        }
+        40..=41 if state.process_calls => {
+            let mode = if number == 41 {
+                ata::ReadMode::Dma
+            } else {
+                match frame.registers[SAVED_R10] {
+                    0 => ata::ReadMode::Pio,
+                    1 => ata::ReadMode::Early,
+                    2 => ata::ReadMode::Deferred,
+                    3 => ata::ReadMode::Suppress,
+                    _ => {
+                        frame.registers[SAVED_RAX] = (-22i64) as u64;
+                        return false;
+                    }
+                }
+            };
+            return state.stop_at_syscall(
+                frame,
+                Slice::ReadDiskAsync(
+                    ata::Read {
+                        lba: argument,
+                        address: frame.registers[SAVED_RSI],
+                        sectors: frame.registers[SAVED_RDX],
+                    },
+                    mode,
+                ),
+            );
+        }
+        #[cfg(smp_scheduler_lab)]
+        42 if state.process_calls && argument == 1 => {
+            return state.stop_at_syscall(frame, Slice::ObserveDiskGate);
+        }
+        42 if state.process_calls => return state.stop_at_syscall(frame, Slice::ReleaseDiskGate),
+        23 | 43..=47 if state.process_calls => {
+            let request = ata::Read {
+                lba: argument,
+                address: frame.registers[SAVED_RSI],
+                sectors: frame.registers[SAVED_RDX],
+            };
+            let call = match number {
+                23 => FileCall::ReadDisk(request),
+                43 => FileCall::ReadCachedDisk(request),
+                44 => FileCall::WriteDisk(request),
+                45 => FileCall::FlushDisk,
+                46 => FileCall::CommitDisk(argument),
+                47 => FileCall::RecoverDisk,
+                _ => unreachable!(),
+            };
+            return state.stop_at_syscall(frame, Slice::File(call, state.ticks_left));
+        }
+        32..=38 if state.process_calls => {
+            return state.stop_at_syscall(
+                frame,
+                Slice::Sync(SyncCall {
+                    number,
+                    arguments: [
+                        argument,
+                        frame.registers[SAVED_RSI],
+                        frame.registers[SAVED_RDX],
+                        frame.registers[SAVED_R10],
+                        frame.registers[SAVED_R8],
+                    ],
+                }),
+            );
+        }
+        39 => interrupts::ticks() as i64,
+        #[cfg(smp_performance_lab)]
+        63 if state.process_calls && crate::smp::performance::enabled() => {
+            return state.stop_at_syscall(
+                frame,
+                Slice::PerformanceMarker {
+                    phase: argument,
+                    units: frame.registers[SAVED_RSI],
+                    checksum: frame.registers[SAVED_RDX],
+                },
+            );
+        }
+        _ => -38,
+    };
+    frame.registers[SAVED_RAX] = result as u64;
+    false
+}

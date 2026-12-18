@@ -7,6 +7,7 @@
 use core::fmt::Write;
 use core::sync::atomic::{AtomicU32, AtomicU64, Ordering};
 
+use crate::spin::SpinLock;
 use crate::Serial;
 
 use super::MAX_CPUS;
@@ -24,6 +25,8 @@ struct RootRecord {
     transaction: AtomicU64,
     state: AtomicU32,
     active: AtomicU32,
+    /// Per-root transaction lock (R11-B). Lock order: RUNTIME -> RootRecord::lock -> FrameAllocator.
+    lock: SpinLock<()>,
 }
 
 impl RootRecord {
@@ -35,6 +38,7 @@ impl RootRecord {
             transaction: AtomicU64::new(0),
             state: AtomicU32::new(0),
             active: AtomicU32::new(0),
+            lock: SpinLock::new(()),
         }
     }
 
@@ -131,31 +135,44 @@ pub(crate) fn begin(
     address: u64,
     pages: u32,
 ) -> Result<Transaction, &'static str> {
-    let record = find(root).ok_or("address-space directory is full")?;
-    if record
-        .state
-        .compare_exchange(0, OPEN, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return Err("address-space transaction already open");
-    }
-    let previous = record.version.load(Ordering::Acquire);
-    let Some(version) = previous.checked_add(1) else {
-        record.state.store(0, Ordering::Release);
-        return Err("address-space version exhausted");
+    let slot = record_index(root).ok_or("address-space directory is full")?;
+    let record = &DIRECTORY[slot];
+    let (previous, version, id, incarnation, active) = {
+        let _guard = record.lock.lock();
+        if record.root.load(Ordering::Acquire) != root {
+            return Err("address-space directory is full");
+        }
+        if record
+            .state
+            .compare_exchange(0, OPEN, Ordering::AcqRel, Ordering::Acquire)
+            .is_err()
+        {
+            return Err("address-space transaction already open");
+        }
+        let previous = record.version.load(Ordering::Acquire);
+        let Some(version) = previous.checked_add(1) else {
+            record.state.store(0, Ordering::Release);
+            return Err("address-space version exhausted");
+        };
+        let id = NEXT_TRANSACTION.fetch_add(1, Ordering::AcqRel) + 1;
+        record.transaction.store(id, Ordering::Release);
+        (
+            previous,
+            version,
+            id,
+            record.incarnation.load(Ordering::Relaxed),
+            record.active.load(Ordering::Acquire),
+        )
     };
-    let id = NEXT_TRANSACTION.fetch_add(1, Ordering::AcqRel) + 1;
-    record.transaction.store(id, Ordering::Release);
     writeln!(
         Serial,
-        "smp-transaction: prepare root={root:#x} id={id} old-version={previous} new-version={version} cpu={cpu} address={address:#x} pages={pages} op={operation} active={:#x}",
-        record.active.load(Ordering::Acquire)
+        "smp-transaction: prepare root={root:#x} id={id} old-version={previous} new-version={version} cpu={cpu} address={address:#x} pages={pages} op={operation} active={active:#x}",
     )
     .ok();
     Ok(Transaction {
-        slot: record_index(root).expect("registered address-space root"),
+        slot,
         root,
-        incarnation: record.incarnation.load(Ordering::Relaxed),
+        incarnation,
         version,
         id,
     })
@@ -163,12 +180,15 @@ pub(crate) fn begin(
 
 pub(crate) fn publish(transaction: Transaction, targets: u8, generation: u32) {
     let record = &DIRECTORY[transaction.slot];
-    assert!(record.incarnation.load(Ordering::Relaxed) == transaction.incarnation);
-    record.version.store(transaction.version, Ordering::Release);
-    record.state.store(
-        if targets == 0 { PUBLISHED } else { WAITING_ACK },
-        Ordering::Release,
-    );
+    {
+        let _guard = record.lock.lock();
+        assert!(record.incarnation.load(Ordering::Relaxed) == transaction.incarnation);
+        record.version.store(transaction.version, Ordering::Release);
+        record.state.store(
+            if targets == 0 { PUBLISHED } else { WAITING_ACK },
+            Ordering::Release,
+        );
+    }
     writeln!(
         Serial,
         "smp-transaction: publish root={:#x} id={} version={} targets={targets:#x} generation={generation}",
@@ -179,10 +199,21 @@ pub(crate) fn publish(transaction: Transaction, targets: u8, generation: u32) {
 
 pub(crate) fn complete(transaction: Transaction, acknowledgements: u8) {
     let record = &DIRECTORY[transaction.slot];
-    if record.root.load(Ordering::Acquire) != transaction.root
-        || record.incarnation.load(Ordering::Relaxed) != transaction.incarnation
-        || record.transaction.load(Ordering::Acquire) != transaction.id
-    {
+    let stale = {
+        let _guard = record.lock.lock();
+        if record.root.load(Ordering::Acquire) != transaction.root
+            || record.incarnation.load(Ordering::Relaxed) != transaction.incarnation
+            || record.transaction.load(Ordering::Acquire) != transaction.id
+        {
+            true
+        } else {
+            record.state.store(PUBLISHED, Ordering::Release);
+            record.transaction.store(0, Ordering::Release);
+            record.state.store(0, Ordering::Release);
+            false
+        }
+    };
+    if stale {
         writeln!(
             Serial,
             "smp-transaction: stale-complete root={:#x} id={} version={}",
@@ -191,9 +222,6 @@ pub(crate) fn complete(transaction: Transaction, acknowledgements: u8) {
         .ok();
         return;
     }
-    record.state.store(PUBLISHED, Ordering::Release);
-    record.transaction.store(0, Ordering::Release);
-    record.state.store(0, Ordering::Release);
     writeln!(
         Serial,
         "smp-transaction: complete root={:#x} id={} version={} ack={acknowledgements:#x}",
@@ -240,25 +268,23 @@ pub(crate) fn stamp(root: u64) -> (u64, u64) {
 }
 
 /// Advance the root version for a page-table update that does not require a
-/// remote range shootdown. The process runtime already serializes these local
-/// updates, so a lightweight version bump is enough to invalidate older page
-/// fault requests.
+/// remote range shootdown. Serialized per root via `RootRecord::lock` so
+/// independent roots never contend on version updates.
 pub(crate) fn bump(root: u64, operation: &'static str) -> u64 {
     let Some(record) = find(root) else {
         return 0;
     };
-    let version = loop {
+    let version = {
+        let _guard = record.lock.lock();
+        if record.root.load(Ordering::Acquire) != root {
+            return 0;
+        }
         let previous = record.version.load(Ordering::Acquire);
         let next = previous
             .checked_add(1)
             .unwrap_or_else(|| panic!("address-space version exhausted"));
-        if record
-            .version
-            .compare_exchange(previous, next, Ordering::AcqRel, Ordering::Acquire)
-            .is_ok()
-        {
-            break next;
-        }
+        record.version.store(next, Ordering::Release);
+        next
     };
     writeln!(
         Serial,

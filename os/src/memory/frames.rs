@@ -3,6 +3,8 @@ use alloc::sync::Arc;
 use core::fmt::Write;
 #[cfg(smp_lab)]
 use core::sync::atomic::{AtomicBool, AtomicU64, AtomicUsize, Ordering};
+#[cfg(not(smp_lab))]
+use core::sync::atomic::{AtomicUsize, Ordering};
 
 use crate::spin::SpinLock;
 #[cfg(smp_lab)]
@@ -169,6 +171,7 @@ impl Frames {
 
 struct FrameAllocatorInner {
     global: SpinLock<Frames>,
+    total_available: AtomicUsize,
     #[cfg(smp_lab)]
     caches: [SpinLock<FrameCache>; FRAME_CACHE_COUNT],
     #[cfg(smp_lab)]
@@ -183,8 +186,11 @@ impl FrameAllocator {
     pub(crate) const LOCKED_MAPPING_RESERVE: usize = 3;
 
     pub(super) fn new(regions: Regions) -> Self {
+        let frames = Frames::new(regions);
+        let total = frames.available;
         Self(Arc::new(FrameAllocatorInner {
-            global: SpinLock::new(Frames::new(regions)),
+            global: SpinLock::new(frames),
+            total_available: AtomicUsize::new(total),
             #[cfg(smp_lab)]
             caches: [const { SpinLock::new(FrameCache::empty()) }; FRAME_CACHE_COUNT],
             #[cfg(smp_lab)]
@@ -207,15 +213,7 @@ impl FrameAllocator {
     }
 
     pub(super) fn available(&self) -> usize {
-        let global = self.0.global.lock().available;
-        #[cfg(smp_lab)]
-        {
-            global + self.cached_count()
-        }
-        #[cfg(not(smp_lab))]
-        {
-            global
-        }
+        self.0.total_available.load(Ordering::Acquire)
     }
 
     /// Allocate directly from the global pool so exact-frame probes remain
@@ -223,10 +221,12 @@ impl FrameAllocator {
     /// frames before reporting OUT_OF_FRAMES.
     pub(super) fn allocate(&self) -> Result<Frame, &'static str> {
         if let Ok(frame) = self.0.global.lock().allocate() {
+            self.0.total_available.fetch_sub(1, Ordering::AcqRel);
             return Ok(frame);
         }
         #[cfg(smp_lab)]
         if let Some(frame) = self.take_any_cached() {
+            self.0.total_available.fetch_sub(1, Ordering::AcqRel);
             return Ok(frame);
         }
         Err(OUT_OF_FRAMES)
@@ -243,12 +243,15 @@ impl FrameAllocator {
             if frames.available <= Self::LOCKED_MAPPING_RESERVE {
                 return None;
             }
-            return frames.allocate().ok();
+            let frame = frames.allocate().ok()?;
+            self.0.total_available.fetch_sub(1, Ordering::AcqRel);
+            return Some(frame);
         }
         let cpu = local_cache_index();
         if let Some(mut cache) = self.0.caches[cpu].try_lock() {
             if let Some(frame) = cache.take() {
                 self.0.cached_total.fetch_sub(1, Ordering::AcqRel);
+                self.0.total_available.fetch_sub(1, Ordering::AcqRel);
                 FRAME_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
                 return Some(frame);
             }
@@ -275,6 +278,7 @@ impl FrameAllocator {
         if count == 0 {
             return None;
         }
+        self.0.total_available.fetch_sub(1, Ordering::AcqRel);
         FRAME_CACHE_REFILLS.fetch_add(1, Ordering::Relaxed);
         let first = refill[0].take().expect("nonempty refill");
         let mut spilled = [const { None }; FRAME_CACHE_REFILL];
@@ -310,6 +314,7 @@ impl FrameAllocator {
             let mut cache = self.0.caches[cpu].lock();
             if let Some(frame) = cache.take() {
                 self.0.cached_total.fetch_sub(1, Ordering::AcqRel);
+                self.0.total_available.fetch_sub(1, Ordering::AcqRel);
                 FRAME_CACHE_HITS.fetch_add(1, Ordering::Relaxed);
                 return Ok(frame);
             }
@@ -329,6 +334,7 @@ impl FrameAllocator {
                         if count == 0 {
                             drop(frames);
                             if let Some(frame) = self.take_any_cached() {
+                                self.0.total_available.fetch_sub(1, Ordering::AcqRel);
                                 return Ok(frame);
                             }
                             return Err(error);
@@ -338,6 +344,7 @@ impl FrameAllocator {
                 }
             }
         }
+        self.0.total_available.fetch_sub(1, Ordering::AcqRel);
         let first = refill[0].take().expect("frame cache refill");
         let mut spilled = [const { None }; FRAME_CACHE_REFILL];
         let mut spill_count = 0;
@@ -374,6 +381,7 @@ impl FrameAllocator {
             let spill = cache.put(frame);
             if spill.is_none() {
                 self.0.cached_total.fetch_add(1, Ordering::AcqRel);
+                self.0.total_available.fetch_add(1, Ordering::AcqRel);
             }
             spill
         };
@@ -431,6 +439,7 @@ impl FrameAllocator {
 
     pub(crate) fn release(&self, frame: Frame) {
         self.0.global.lock().release(frame);
+        self.0.total_available.fetch_add(1, Ordering::AcqRel);
     }
 
     pub(super) fn reserve(&self, count: usize) -> Result<FrameList, ()> {
@@ -455,6 +464,7 @@ impl FrameAllocator {
                     .expect("available frames counted under lock"),
             );
         }
+        self.0.total_available.fetch_sub(count, Ordering::AcqRel);
         Ok(reserved)
     }
 }
