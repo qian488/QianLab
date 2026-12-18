@@ -234,6 +234,12 @@ impl RemoteSlice {
         }
     }
 
+    pub(crate) fn swap_out_address(&self) -> Option<u64> {
+        self.syscall()
+            .filter(|&(number, _)| number == 28)
+            .map(|(_, address)| address)
+    }
+
     pub(crate) fn syscall(&self) -> Option<(u64, u64)> {
         matches!(self.event, RemoteEvent::Syscall).then(|| {
             (
@@ -773,6 +779,11 @@ impl Task {
 
     pub(crate) fn disk_page(&self, address: u64, error: u64) -> Option<vmem::DiskPage> {
         self.image.space.regions.lock().disk_page(address, error)
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn can_swap_out(&self, address: u64) -> bool {
+        self.image.space.regions.lock().can_swap_out(address)
     }
 
     #[cfg(smp_scheduler_lab)]

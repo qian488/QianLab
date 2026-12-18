@@ -302,6 +302,14 @@ impl Regions {
         Ok(())
     }
 
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn can_swap_out(&self, address: u64) -> bool {
+        address.is_multiple_of(PAGE_SIZE)
+            && self
+                .find(address)
+                .is_some_and(|region| region.backing.is_none())
+    }
+
     pub(crate) fn swap_out(
         &self,
         memory: &mut Memory,

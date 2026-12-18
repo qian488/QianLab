@@ -5,8 +5,8 @@ use core::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
 use crate::initramfs::Archive;
 use crate::memory::{
     CopiedCowPage, CopiedDiskFilePage, CopiedSwapPage, Frame, FrameAllocator, Memory,
-    PreparedCowCopy, PreparedDiskFilePage, PreparedSwapPage, ReclaimPolicy, SwapReclaimProbe,
-    ZeroedAnonymousPage, PAGE_SIZE,
+    PreparedCowCopy, PreparedDiskFilePage, PreparedSwapOut, PreparedSwapPage, ReclaimPolicy,
+    SwapReclaimProbe, ZeroedAnonymousPage, PAGE_SIZE,
 };
 #[cfg(smp_performance_lab)]
 use crate::smp::performance;
@@ -1070,48 +1070,71 @@ fn run_cpu(cpu: usize) {
                 #[cfg(smp_performance_lab)]
                 performance::root_wait(pid, rechecks, waiting_since);
                 let result = result.take().unwrap();
-                #[cfg(smp_performance_lab)]
-                let fault_start = result
-                    .page_fault()
-                    .and_then(|_| performance::trace_timestamp());
-                let prepared = runtime.prepare_fault(cpu, index, pid, sequence, &result);
-                #[cfg(smp_performance_lab)]
-                performance::trace_elapsed("fault-prepare", pid, sequence, fault_start);
-                let fault = if let Some((request, prepared)) = prepared {
+                if let Some((prepared, mut disk)) =
+                    runtime.prepare_swap_out(cpu, index, pid, sequence, &result)
+                {
                     drop(guard);
-                    if let Some(frame) = frames.try_allocate_data() {
-                        let initialized = match prepared {
-                            PreparedFault::Cow(prepared) => {
-                                // The source is pinned and the destination has no user mapping.
-                                let copied = unsafe { prepared.copy(frame) };
-                                writeln!(Serial, "smp-cow: copied seq={sequence} cpu={cpu} pid={pid} root={root:#x} address={:#x}", request.page).ok();
-                                InitializedFault::Cow(copied)
-                            }
-                            PreparedFault::Anonymous((), fault) => {
-                                let frame = ZeroedAnonymousPage::zero(frame);
-                                writeln!(Serial, "smp-anon: zeroed seq={sequence} cpu={cpu} pid={pid} root={root:#x} address={:#x}", request.page).ok();
-                                InitializedFault::Anonymous(frame, fault)
-                            }
-                            PreparedFault::Backing((prepared, data), page, pages_before) => {
-                                let copied = prepared.copy(frame, data);
-                                let kind = backing_fault_name(page);
-                                writeln!(Serial, "{kind}: copied seq={sequence} cpu={cpu} pid={pid} root={root:#x} address={:#x}", request.page).ok();
-                                InitializedFault::Backing(copied, page, pages_before)
-                            }
-                        };
-                        guard = MeasuredGuard::lock(true);
-                        Some((request, initialized))
-                    } else {
-                        guard = MeasuredGuard::lock(true);
-                        let runtime = guard.guard.as_mut().expect("active process scheduler");
-                        runtime.fault_allocation_failed(cpu, index, sequence, request, prepared);
-                        None
-                    }
+                    // The root stays pinned via PreparingFault and the swap slot
+                    // stays reserved while ATA sector writes and flush run off-lock.
+                    let write_result = unsafe { prepared.write_and_flush(&mut disk) };
+                    guard = MeasuredGuard::lock(true);
+                    let runtime = guard.guard.as_mut().expect("active process scheduler");
+                    runtime.complete_swap_out(
+                        cpu,
+                        index,
+                        pid,
+                        sequence,
+                        result,
+                        prepared,
+                        disk,
+                        write_result,
+                    );
                 } else {
-                    None
-                };
+                    #[cfg(smp_performance_lab)]
+                    let fault_start = result
+                        .page_fault()
+                        .and_then(|_| performance::trace_timestamp());
+                    let prepared = runtime.prepare_fault(cpu, index, pid, sequence, &result);
+                    #[cfg(smp_performance_lab)]
+                    performance::trace_elapsed("fault-prepare", pid, sequence, fault_start);
+                    let fault = if let Some((request, prepared)) = prepared {
+                        drop(guard);
+                        if let Some(frame) = frames.try_allocate_data() {
+                            let initialized = match prepared {
+                                PreparedFault::Cow(prepared) => {
+                                    // The source is pinned and the destination has no user mapping.
+                                    let copied = unsafe { prepared.copy(frame) };
+                                    writeln!(Serial, "smp-cow: copied seq={sequence} cpu={cpu} pid={pid} root={root:#x} address={:#x}", request.page).ok();
+                                    InitializedFault::Cow(copied)
+                                }
+                                PreparedFault::Anonymous((), fault) => {
+                                    let frame = ZeroedAnonymousPage::zero(frame);
+                                    writeln!(Serial, "smp-anon: zeroed seq={sequence} cpu={cpu} pid={pid} root={root:#x} address={:#x}", request.page).ok();
+                                    InitializedFault::Anonymous(frame, fault)
+                                }
+                                PreparedFault::Backing((prepared, data), page, pages_before) => {
+                                    let copied = prepared.copy(frame, data);
+                                    let kind = backing_fault_name(page);
+                                    writeln!(Serial, "{kind}: copied seq={sequence} cpu={cpu} pid={pid} root={root:#x} address={:#x}", request.page).ok();
+                                    InitializedFault::Backing(copied, page, pages_before)
+                                }
+                            };
+                            guard = MeasuredGuard::lock(true);
+                            Some((request, initialized))
+                        } else {
+                            guard = MeasuredGuard::lock(true);
+                            let runtime = guard.guard.as_mut().expect("active process scheduler");
+                            runtime
+                                .fault_allocation_failed(cpu, index, sequence, request, prepared);
+                            None
+                        }
+                    } else {
+                        None
+                    };
+                    let runtime = guard.guard.as_mut().expect("active process scheduler");
+                    runtime.complete(cpu, index, pid, sequence, result, fault);
+                }
                 let runtime = guard.guard.as_mut().expect("active process scheduler");
-                runtime.complete(cpu, index, pid, sequence, result, fault);
                 // Init runs on the BSP. Return the device at its trap boundary
                 // before cleanup or a switch to pressure-driven synchronous I/O.
                 if runtime.outcome.is_some() || runtime.processes.pressure_swap {
@@ -1635,6 +1658,86 @@ impl Runtime {
                         .as_ref()
                         .is_some_and(|task| task.root() == root)
             })
+    }
+
+    fn prepare_swap_out(
+        &mut self,
+        cpu: usize,
+        index: usize,
+        pid: u64,
+        sequence: u64,
+        result: &RemoteSlice,
+    ) -> Option<(PreparedSwapOut, ata::Disk)> {
+        if self.disk_service == DiskService::Locked
+            || self.outcome.is_some()
+            || self.processes.disk.busy()
+        {
+            return None;
+        }
+        let address = result.swap_out_address()?;
+        let process = self.processes.slots[index].as_mut().expect("swap-out task");
+        assert!(process.pid == pid && process.state == (State::TrapPending { cpu, sequence }));
+        let task = process.task.as_ref().expect("swap-out address space");
+        if !task.can_swap_out(address) {
+            return None;
+        }
+        let prepared = self.memory.prepare_swap_out(task.user_root(), address)?;
+        let root = task.root();
+        process.state = State::PreparingFault { cpu, sequence };
+        self.cpus_mut().roots[cpu] = Some(root);
+        let disk = self.processes.disk.take_for_service(None);
+        Some((prepared, disk))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn complete_swap_out(
+        &mut self,
+        cpu: usize,
+        index: usize,
+        pid: u64,
+        sequence: u64,
+        result: RemoteSlice,
+        prepared: PreparedSwapOut,
+        disk: ata::Disk,
+        write_result: Result<(), i64>,
+    ) {
+        self.processes.disk.restore_after_service(disk);
+        let process = self.processes.slots[index]
+            .as_ref()
+            .expect("stopped swap-out process");
+        assert!(process.pid == pid && process.state == (State::PreparingFault { cpu, sequence }));
+        let task = process.task.as_ref().expect("stopped swap-out task");
+        let root = task.root();
+        let reply = self
+            .memory
+            .finish_swap_out(task.user_root(), prepared, write_result);
+        self.cpus_mut().release_root(cpu);
+        if self.outcome.is_some() {
+            return;
+        }
+        writeln!(
+            Serial,
+            "smp-concurrent: process commit cpu={cpu} pid={pid} seq={sequence} root={root:#x}"
+        )
+        .ok();
+        let waiting = self.waiting();
+        self.processes.record_concurrent_stop(index, result.ticks());
+        let process = self.processes.slots[index]
+            .as_mut()
+            .expect("stopped swap-out process");
+        assert!(process.state == State::BatchStopped);
+        process.state = State::Ready;
+        let task = self.processes.ready_task_mut(index);
+        let event = task.complete_remote(&self.memory, result, false);
+        assert!(matches!(event, Some(Slice::SwapOut(_))));
+        self.processes.slots[index]
+            .as_mut()
+            .expect("swap-out caller")
+            .reply(reply);
+        self.log_wakes(waiting);
+        if self.cpus().locality.is_some() {
+            self.update_ready(waiting);
+        }
     }
 
     fn prepare_fault(

@@ -22,7 +22,93 @@ const REPLACED: u64 = 2;
 // A full CR3 reload costs one serializing operation. Once a range is large
 // enough, it is cheaper and less error-prone than issuing one INVLPG per page.
 const FULL_FLUSH_THRESHOLD: u32 = 16;
+const COALESCE_CAPACITY: usize = 8;
 static NEXT_TRANSACTION: AtomicU64 = AtomicU64::new(1);
+
+/// A validated virtual address span belonging to a single page-table root.
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub(crate) struct ShootdownSpan {
+    pub(crate) root: u64,
+    pub(crate) first: u64,
+    pub(crate) pages: u32,
+}
+
+impl ShootdownSpan {
+    fn end(self) -> u64 {
+        self.first + u64::from(self.pages) * PAGE_SIZE
+    }
+
+    fn try_merge(&mut self, other: Self) -> bool {
+        if self.root != other.root {
+            return false;
+        }
+        let self_end = self.end();
+        let other_end = other.end();
+        if other.first > self_end || self.first > other_end {
+            return false;
+        }
+        let start = self.first.min(other.first);
+        let end = self_end.max(other_end);
+        let pages = (end - start) / PAGE_SIZE;
+        let Ok(pages) = u32::try_from(pages) else {
+            return false;
+        };
+        self.first = start;
+        self.pages = pages;
+        true
+    }
+}
+
+/// Fixed-capacity coalescer that merges adjacent or overlapping same-root
+/// invalidation ranges into a single shootdown span before IPI publication.
+pub(crate) struct RangeCoalescer {
+    spans: [Option<ShootdownSpan>; COALESCE_CAPACITY],
+    len: usize,
+    merged: u32,
+}
+
+impl RangeCoalescer {
+    pub(crate) const fn new() -> Self {
+        Self {
+            spans: [None; COALESCE_CAPACITY],
+            len: 0,
+            merged: 0,
+        }
+    }
+
+    pub(crate) fn push(&mut self, root: u64, first: u64, pages: u32) -> Result<(), &'static str> {
+        if !valid_range(root, first, pages) {
+            return Err("invalid range for shootdown coalescer");
+        }
+        let mut incoming = ShootdownSpan { root, first, pages };
+        let mut index = 0;
+        while index < self.len {
+            if let Some(existing) = self.spans[index] {
+                if incoming.try_merge(existing) {
+                    self.merged = self.merged.saturating_add(1);
+                    self.len -= 1;
+                    self.spans[index] = self.spans[self.len];
+                    self.spans[self.len] = None;
+                    continue;
+                }
+            }
+            index += 1;
+        }
+        if self.len == COALESCE_CAPACITY {
+            return Err("range shootdown coalescer is full");
+        }
+        self.spans[self.len] = Some(incoming);
+        self.len += 1;
+        Ok(())
+    }
+
+    pub(crate) fn take_single(self) -> Result<(ShootdownSpan, u32), &'static str> {
+        if self.len != 1 {
+            return Err("expected a single coalesced shootdown span");
+        }
+        Ok((self.spans[0].expect("coalesced span"), self.merged))
+    }
+}
 
 struct RequestSlot {
     root: AtomicU64,
@@ -447,7 +533,14 @@ impl Replacement {
         let second_page = unsafe { second_page.install() };
         let first = first_page.physical_address();
         let second = second_page.physical_address();
-        let request = RangeRequest::publish(self.root, FIRST_PAGE, PAGES, true)?;
+        let mut coalescer = RangeCoalescer::new();
+        coalescer.push(self.root, first_page.address(), 1)?;
+        coalescer.push(self.root, second_page.address(), 1)?;
+        let (span, merged) = coalescer.take_single()?;
+        if span.first != FIRST_PAGE || span.pages != PAGES || merged != 1 {
+            return Err("adjacent range shootdown did not coalesce");
+        }
+        let request = RangeRequest::publish(span.root, span.first, span.pages, true)?;
         let target = request.target;
         let generation = request.generation;
         let stale = request.slot.acknowledgement.load(Ordering::Acquire);
