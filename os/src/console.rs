@@ -43,8 +43,8 @@ pub fn boot() -> Result<(), VmError> {
     let mut execution = Execution::start(&bytecode)?;
     if SAVE.len() == SAVE_SLOTS * 8 {
         let mut slots = [0i64; SAVE_SLOTS];
-        for (slot, chunk) in slots.iter_mut().zip(SAVE.chunks_exact(8)) {
-            *slot = i64::from_le_bytes(chunk.try_into().unwrap());
+        for (slot, chunk) in slots.iter_mut().zip(SAVE.as_chunks::<8>().0) {
+            *slot = i64::from_le_bytes(*chunk);
         }
         execution.set_save_slots(slots);
     }
