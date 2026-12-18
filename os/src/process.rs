@@ -572,6 +572,7 @@ impl Processes {
         })
     }
 
+    #[inline(never)]
     fn handle_slice(&mut self, memory: &mut Memory, index: usize, event: Slice) -> Option<Outcome> {
         if let Slice::Stopped(outcome) = event {
             return self.handle_stopped(memory, index, outcome);
@@ -758,6 +759,7 @@ impl Processes {
         None
     }
 
+    #[inline(never)]
     fn handle_stopped(
         &mut self,
         memory: &mut Memory,

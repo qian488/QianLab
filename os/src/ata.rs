@@ -4,6 +4,8 @@ use core::arch::asm;
 use core::fmt::Write;
 use core::ptr::NonNull;
 
+#[cfg(smp_scheduler_lab)]
+use crate::memory::SwapReadFrame;
 use crate::memory::{Memory, UserRoot};
 use crate::{inb, interrupts, outb, Serial};
 
@@ -54,6 +56,8 @@ pub(crate) struct Disk {
     capacity: Option<u32>,
     active: Option<ActiveRead>,
     read_data: Option<Box<ReadBuffer>>,
+    #[cfg(smp_scheduler_lab)]
+    swap_read_frame: Option<async_io::DirectSwapRead>,
     withheld: Option<u64>,
     #[cfg(smp_scheduler_lab)]
     service: Option<async_io::Service>,

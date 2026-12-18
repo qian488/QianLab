@@ -62,6 +62,13 @@ pub(super) const READ_BUFFER: usize = MAX_REQUEST * SECTOR_SIZE;
 pub(super) struct ReadBuffer([u8; READ_BUFFER]);
 
 #[cfg(smp_scheduler_lab)]
+pub(super) struct DirectSwapRead {
+    ticket: u64,
+    frame: SwapReadFrame,
+    completed: bool,
+}
+
+#[cfg(smp_scheduler_lab)]
 pub(super) struct Service {
     ticket: Option<u64>,
     gate_ready: bool,
@@ -85,6 +92,34 @@ impl Disk {
 
     pub(crate) fn read_result(&self, count: usize) -> &[u8] {
         &self.read_data.as_ref().expect("disk read buffer").0[..count]
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn reserve_swap_read(&mut self, ticket: u64, frame: SwapReadFrame) {
+        assert!(!self.busy() && self.swap_read_frame.is_none());
+        self.swap_read_frame = Some(DirectSwapRead {
+            ticket,
+            frame,
+            completed: false,
+        });
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn swap_read_is_direct(&self, ticket: u64) -> bool {
+        self.swap_read_frame
+            .as_ref()
+            .is_some_and(|read| read.ticket == ticket)
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn take_swap_read_frame(&mut self, ticket: u64) -> Option<SwapReadFrame> {
+        if !self.swap_read_is_direct(ticket) {
+            return None;
+        }
+        assert!(!self.busy());
+        let read = self.swap_read_frame.take().expect("direct swap read");
+        assert!(read.completed);
+        Some(read.frame)
     }
 
     #[cfg(smp_scheduler_lab)]
@@ -140,6 +175,21 @@ impl Disk {
         sectors: u64,
         mode: ReadMode,
     ) -> Result<(), i64> {
+        let result = self.start_read(ticket, lba, sectors, mode);
+        #[cfg(smp_scheduler_lab)]
+        if result.is_err() && !self.busy() && self.swap_read_is_direct(ticket) {
+            self.swap_read_frame = None;
+        }
+        result
+    }
+
+    fn start_read(
+        &mut self,
+        ticket: u64,
+        lba: u64,
+        sectors: u64,
+        mode: ReadMode,
+    ) -> Result<(), i64> {
         if self.busy() {
             return Err(EBUSY);
         }
@@ -147,6 +197,16 @@ impl Disk {
             return Err(EINVAL);
         }
         let sectors = self.readable_count(lba, sectors)?;
+        #[cfg(smp_scheduler_lab)]
+        if self.swap_read_is_direct(ticket)
+            && (sectors != MAX_REQUEST || !matches!(mode, ReadMode::Pio | ReadMode::Deferred))
+        {
+            self.swap_read_frame = None;
+        }
+        #[cfg(smp_scheduler_lab)]
+        let direct = self.swap_read_is_direct(ticket);
+        #[cfg(not(smp_scheduler_lab))]
+        let direct = false;
         let mut request = ActiveRead {
             ticket,
             lba: lba as u32,
@@ -184,7 +244,9 @@ impl Disk {
                 self.withheld = Some(ticket);
             }
         }
-        self.read_data.get_or_insert_with(Box::default);
+        if !direct {
+            self.read_data.get_or_insert_with(Box::default);
+        }
         self.active = Some(request);
         Ok(())
     }
@@ -286,8 +348,19 @@ impl Disk {
         }
         if !request.gated {
             if let Some(status) = request.status.take() {
-                let buffer = &mut self.read_data.as_mut().expect("disk read buffer").0;
-                match request.advance(status, buffer) {
+                let buffer = self.read_data.as_deref_mut().map(|buffer| &mut buffer.0);
+                #[cfg(smp_scheduler_lab)]
+                let frame = self.swap_read_frame.as_mut().map(|read| {
+                    assert_eq!(read.ticket, request.ticket);
+                    assert!(!read.completed);
+                    &mut read.frame
+                });
+                match request.advance(
+                    status,
+                    buffer,
+                    #[cfg(smp_scheduler_lab)]
+                    frame,
+                ) {
                     Ok(false) => {
                         // Each PIO sector uses a separate ATA command and IRQ.
                         return None;
@@ -343,11 +416,22 @@ impl Disk {
         if let Some(request) = self.active.take() {
             request.reset_blocking().ok();
         }
+        #[cfg(smp_scheduler_lab)]
+        {
+            self.swap_read_frame = None;
+        }
     }
 
     fn complete_read(&mut self, result: Result<usize, i64>) -> (u64, Result<usize, i64>) {
         let request = self.active.take().expect("active disk request");
         outb(CONTROL, DISABLE_IRQ);
+        #[cfg(smp_scheduler_lab)]
+        if result != Ok(READ_BUFFER) {
+            self.swap_read_frame = None;
+        } else if let Some(read) = self.swap_read_frame.as_mut() {
+            assert_eq!(read.ticket, request.ticket);
+            read.completed = true;
+        }
         (request.ticket, result)
     }
 }
@@ -464,8 +548,14 @@ impl ActiveRead {
         }
     }
 
-    fn advance(&mut self, status: u8, buffer: &mut [u8; READ_BUFFER]) -> Result<bool, Failure> {
+    fn advance(
+        &mut self,
+        status: u8,
+        buffer: Option<&mut [u8; READ_BUFFER]>,
+        #[cfg(smp_scheduler_lab)] frame: Option<&mut SwapReadFrame>,
+    ) -> Result<bool, Failure> {
         if let Some(engine) = &self.dma {
+            let buffer = buffer.expect("DMA read buffer");
             engine.finish(status, &mut buffer[..self.sectors * SECTOR_SIZE])?;
             return Ok(true);
         }
@@ -476,8 +566,27 @@ impl ActiveRead {
             });
         }
         let start = self.done * SECTOR_SIZE;
-        for bytes in buffer[start..start + SECTOR_SIZE].as_chunks_mut::<2>().0 {
-            *bytes = data_word().to_le_bytes();
+        #[cfg(smp_scheduler_lab)]
+        let buffered = if let Some(frame) = frame {
+            for bytes in frame.bytes_mut()[start..start + SECTOR_SIZE]
+                .as_chunks_mut::<2>()
+                .0
+            {
+                let [low, high] = data_word().to_le_bytes();
+                bytes[0].write(low);
+                bytes[1].write(high);
+            }
+            false
+        } else {
+            true
+        };
+        #[cfg(not(smp_scheduler_lab))]
+        let buffered = true;
+        if buffered {
+            let buffer = buffer.expect("PIO read buffer");
+            for bytes in buffer[start..start + SECTOR_SIZE].as_chunks_mut::<2>().0 {
+                *bytes = data_word().to_le_bytes();
+            }
         }
         writeln!(
             Serial,

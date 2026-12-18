@@ -28,7 +28,8 @@ use shared::SharedFrames;
 pub(crate) use swap::SwapKey;
 #[cfg(smp_scheduler_lab)]
 pub(crate) use swap::{
-    CopiedSwapPage, PreparedSwapOut, PreparedSwapPage, ProbedSwapReclaim, SwapReclaimProbe,
+    CopiedSwapPage, PreparedSwapOut, PreparedSwapPage, ProbedSwapReclaim, SwapReadFrame,
+    SwapReclaimProbe,
 };
 use swap::{Swapped, SWAP_SLOTS};
 #[cfg(smp_scheduler_lab)]

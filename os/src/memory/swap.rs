@@ -1,5 +1,7 @@
 use core::fmt::Write;
 #[cfg(smp_scheduler_lab)]
+use core::mem::MaybeUninit;
+#[cfg(smp_scheduler_lab)]
 use core::sync::atomic::Ordering;
 
 use crate::{ata::Disk, user::Task, Serial};
@@ -7,6 +9,8 @@ use crate::{ata::Disk, user::Task, Serial};
 #[cfg(smp_scheduler_lab)]
 use super::backings::ResidentPage;
 use super::frames::Frame;
+#[cfg(smp_scheduler_lab)]
+use super::frames::FrameAllocator;
 use super::regions::PAGE_SIZE;
 use super::{
     direct_pointer, invalidate, read_cr3, Memory, UserRoot, ALIAS_A, NX, OUT_OF_FRAMES,
@@ -138,6 +142,30 @@ pub(crate) struct CopiedSwapPage {
 }
 
 #[cfg(smp_scheduler_lab)]
+pub(crate) struct SwapReadFrame {
+    frame: Option<Frame>,
+    allocator: FrameAllocator,
+}
+
+#[cfg(smp_scheduler_lab)]
+impl SwapReadFrame {
+    pub(crate) fn bytes_mut(&mut self) -> &mut [MaybeUninit<u8>; PAGE_SIZE as usize] {
+        let frame = self.frame.as_ref().expect("owned swap read frame");
+        // The token owns a direct-mapped frame with no cache or user alias.
+        unsafe { &mut *direct_pointer(frame.0).cast() }
+    }
+}
+
+#[cfg(smp_scheduler_lab)]
+impl Drop for SwapReadFrame {
+    fn drop(&mut self) {
+        if let Some(frame) = self.frame.take() {
+            self.allocator.release(frame);
+        }
+    }
+}
+
+#[cfg(smp_scheduler_lab)]
 impl PreparedSwapPage {
     pub(crate) fn from_read(key: SwapKey) -> Self {
         Self { key }
@@ -148,6 +176,13 @@ impl PreparedSwapPage {
         CopiedSwapPage {
             key: self.key,
             frame,
+        }
+    }
+
+    pub(crate) fn adopt_read(self, mut read: SwapReadFrame) -> CopiedSwapPage {
+        CopiedSwapPage {
+            key: self.key,
+            frame: read.frame.take().expect("completed swap read frame"),
         }
     }
 }
@@ -163,6 +198,29 @@ impl Memory {
             return None;
         }
         Some(self.backings.resident[0])
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn reserve_swap_read_frame(
+        &mut self,
+        task: &Task,
+        key: SwapKey,
+        reclaim: bool,
+    ) -> Option<(SwapReadFrame, bool)> {
+        let (frame, reclaimed) = if let Some(frame) = self.frames.try_allocate_data() {
+            (frame, false)
+        } else if reclaim {
+            (self.take_fixed_swap_reclaim(task, key)?, true)
+        } else {
+            return None;
+        };
+        Some((
+            SwapReadFrame {
+                frame: Some(frame),
+                allocator: self.frames.clone(),
+            },
+            reclaimed,
+        ))
     }
 
     #[cfg(smp_scheduler_lab)]

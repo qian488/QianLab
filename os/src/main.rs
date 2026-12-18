@@ -90,6 +90,7 @@ impl Write for Serial {
         self.write_fmt(format_args!("{text}"))
     }
 
+    #[inline(never)]
     fn write_fmt(&mut self, args: fmt::Arguments<'_>) -> fmt::Result {
         if !Self::enabled() {
             return Ok(());

@@ -210,6 +210,7 @@ pub(crate) fn run_concurrent(
         Ok(file) if file.data == b"split-command" => DiskService::SplitCommand,
         Ok(file) if file.data == b"split-command-reclaim" => DiskService::SplitCommandReclaim,
         Ok(file) if file.data == b"split-command-probe" => DiskService::SplitCommandProbe,
+        Ok(file) if file.data == b"split-command-frame" => DiskService::SplitCommandFrame,
         Err("initramfs file not found") => DiskService::Split,
         _ => fatal("invalid SMP disk service mode"),
     };
@@ -442,6 +443,7 @@ fn run_cpu(cpu: usize) {
                             DiskService::SplitCommand
                                 | DiskService::SplitCommandReclaim
                                 | DiskService::SplitCommandProbe
+                                | DiskService::SplitCommandFrame
                         );
                     let batch_swap =
                         mode == DiskService::SplitBatch && stage_swap && swap.is_some();
@@ -1101,6 +1103,7 @@ impl Runtime {
             })
     }
 
+    #[inline(never)]
     fn prepare_swap_out(
         &mut self,
         cpu: usize,
@@ -1131,6 +1134,7 @@ impl Runtime {
     }
 
     #[allow(clippy::too_many_arguments)]
+    #[inline(never)]
     fn complete_swap_out(
         &mut self,
         cpu: usize,
@@ -1181,6 +1185,7 @@ impl Runtime {
         }
     }
 
+    #[inline(never)]
     fn prepare_fault(
         &mut self,
         cpu: usize,
@@ -1257,6 +1262,7 @@ impl Runtime {
         ))
     }
 
+    #[inline(never)]
     fn fault_allocation_failed(
         &mut self,
         cpu: usize,
@@ -1286,6 +1292,7 @@ impl Runtime {
         writeln!(Serial, "{kind}: cancel seq={sequence} cpu={cpu} pid={pid} root={root:#x} address={page:#x} reason=frame-unavailable").ok();
     }
 
+    #[inline(never)]
     fn complete(
         &mut self,
         cpu: usize,
@@ -1457,6 +1464,7 @@ impl Runtime {
         }
     }
 
+    #[inline(never)]
     fn prepare_disk_service(&mut self) -> Option<(ata::Disk, Option<DiskRead>)> {
         #[cfg(smp_performance_lab)]
         let _hold = performance::RuntimeHold::disk();
@@ -1483,6 +1491,27 @@ impl Runtime {
             }
             Some(read)
         };
+        if self.disk_service == DiskService::SplitCommandFrame && !processes.pressure_swap {
+            if let Some((read, inflight)) = start.as_ref().zip(processes.swap_read) {
+                let wait = inflight.wait;
+                if read.ticket == wait.ticket
+                    && matches!(read.mode, ata::ReadMode::Pio | ata::ReadMode::Deferred)
+                {
+                    let reclaim = matches!(processes.reclaim_policy, ReclaimPolicy::Fixed)
+                        && !processes.has_address_space_owner(wait.key.root);
+                    let task = processes.ready_task(inflight.first_waiter);
+                    if let Some((frame, _reclaimed)) =
+                        self.memory.reserve_swap_read_frame(task, wait.key, reclaim)
+                    {
+                        processes.disk.reserve_swap_read(wait.ticket, frame);
+                        #[cfg(smp_performance_lab)]
+                        if _reclaimed {
+                            performance::reclaimed();
+                        }
+                    }
+                }
+            }
+        }
         #[cfg(smp_performance_lab)]
         let loan_start = performance::trace_timestamp();
         let disk = processes

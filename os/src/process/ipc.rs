@@ -179,6 +179,7 @@ impl Processes {
         }
     }
 
+    #[inline(never)]
     pub(super) fn pipe_call(&mut self, memory: &mut Memory, index: usize, call: Call) {
         let process = self.slots[index].as_mut().expect("running process");
         let task = process.task.as_mut().expect("running task");
@@ -206,6 +207,7 @@ impl Processes {
         }
     }
 
+    #[inline(never)]
     pub(super) fn poll_call(&mut self, memory: &mut Memory, index: usize, request: PollRequest) {
         let process = self.slots[index].as_mut().expect("poll caller");
         let task = process.task.as_ref().expect("poll task");

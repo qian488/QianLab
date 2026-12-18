@@ -35,7 +35,7 @@ LOCALITY_METRICS = re.compile(
     r"^smp-locality: metrics queued=(\d+) notifications=(\d+) coalesced=(\d+) empty=(\d+) steal-attempts=(\d+)$"
 )
 LOCALITY_FIELDS = ("queued", "notifications", "coalesced", "empty", "steal_attempts")
-DISK_SERVICE = re.compile(r"^smp-disk: service mode=(locked|split|split-batch|split-command|split-command-reclaim|split-command-probe)$", re.MULTILINE)
+DISK_SERVICE = re.compile(r"^smp-disk: service mode=(locked|split|split-batch|split-command|split-command-reclaim|split-command-probe|split-command-frame)$", re.MULTILINE)
 FUTEX_PLACEMENT = re.compile(r"^smp-locality: futex placement=(prefer-home|busy-home)$", re.MULTILINE)
 FAULT_LOCK = re.compile(r"smp-perf: fault-lock ata=(\d+) page-fault=(\d+)")
 FIRST_SWAP_HOLD = re.compile(r"smp-perf: fault-lock-first-swap ata=(\d+) page-fault=(\d+) swaps=(\d+)")
@@ -49,7 +49,7 @@ EVENT_KINDS = {"enter", "stop", "ready", "resume", "syscall", "batch", "root-wai
                "early-futex-steal", "swap-install-attempt", "swap-install-reclaim", "swap-install-reclaimed",
                "swap-install-mapped", "swap-reclaim-probe", "swap-reclaim-staged",
                "swap-ata-select", "swap-ata-loan", "swap-ata-return", "swap-completion-dispatch", "fault-prepare",
-               "swap-waiter-validate", "file-reclaim-selected", "file-reclaim-unmapped", "file-reclaim-backing",
+               "swap-waiter-validate", "swap-ata-direct", "file-reclaim-selected", "file-reclaim-unmapped", "file-reclaim-backing",
                *smp_fault_timing.EVENT_PHASES}
 FAILURE = re.compile(
     r"^(?:exception:|kernel panic:|memory: error|smp-(?:sched|concurrent|perf|scale|locality): error)", re.MULTILINE

@@ -681,7 +681,16 @@ impl Processes {
                 .and_then(|process| process.swap_in_waiter_permissions(memory, &wait, false))
                 .map(|writable| (first_waiter, writable));
             #[cfg(smp_scheduler_lab)]
-            let staged = self.staged_swap.take();
+            let staged = self.staged_swap.take().or_else(|| {
+                if result != Ok(PAGE_SIZE as usize) {
+                    return None;
+                }
+                let frame = self.disk.take_swap_read_frame(ticket)?;
+                #[cfg(smp_performance_lab)]
+                performance::event("swap-ata-direct", 0, ticket, 0);
+                writeln!(Serial, "swap-in: staged ticket={ticket} source=ata-frame").ok();
+                Some(crate::memory::PreparedSwapPage::from_read(wait.key).adopt_read(frame))
+            });
             self.finish_swap_in(
                 memory,
                 wait,

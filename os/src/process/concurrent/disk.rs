@@ -20,6 +20,7 @@ pub(super) enum DiskService {
     SplitCommand,
     SplitCommandReclaim,
     SplitCommandProbe,
+    SplitCommandFrame,
 }
 
 impl DiskService {
@@ -31,6 +32,7 @@ impl DiskService {
             Self::SplitCommand => "split-command",
             Self::SplitCommandReclaim => "split-command-reclaim",
             Self::SplitCommandProbe => "split-command-probe",
+            Self::SplitCommandFrame => "split-command-frame",
         }
     }
 }
@@ -52,6 +54,7 @@ pub(super) struct ActiveDiskCommand {
     pub(super) mode: DiskService,
 }
 
+#[inline(never)]
 pub(super) fn finish_disk_service(
     disk: ata::Disk,
     swap: Option<crate::process::swap::Wait>,
@@ -66,6 +69,9 @@ pub(super) fn finish_disk_service(
             return None;
         }
         if let Some(wait) = swap {
+            if disk.swap_read_is_direct(ticket) {
+                return None;
+            }
             // The issued request pins its slot through completion.
             // Publication revalidates the waiter and mapping.
             return (stage_swap && wait.ticket == ticket).then(|| {
