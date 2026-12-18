@@ -13,7 +13,10 @@ qian-vm = { path = "../crates/qian-vm", default-features = false }
 
 [profile.dev]
 panic = "abort"
-opt-level = 1
+opt-level = "s"
+lto = "thin"
 
 [profile.release]
 panic = "abort"
+opt-level = "s"
+lto = "thin"
