@@ -1,0 +1,102 @@
+// 网格解谜起步模板 · Puzzle Starter（点灯谜题）
+// 方向键/WASD 移动光标，空格翻转当前格与上下左右邻格；点亮全部 12 格即过关！
+// 通关次数自动保存在存档槽 0。
+
+fn pressed(mask: number, key: number): bool {
+  return (mask / key) % 2 == 1;
+}
+
+fn draw_tile(col: number, row: number, lit: number, selected: bool) {
+  let bx = 4 + col * 6;
+  let by = 4 + row * 5;
+  let fill = 8;
+  if lit == 1 {
+    fill = 14;
+  }
+  for dy in 0..4 {
+    for dx in 0..5 {
+      let ink = fill;
+      if selected && (dx == 0 || dx == 4 || dy == 0 || dy == 3) {
+        ink = 15;
+      }
+      pixel(bx + dx, by + dy, ink);
+    }
+  }
+}
+
+// 4 列 x 3 行网格（一维数组共 12 格，0 = 熄灭，1 = 点亮）
+let tiles = [
+  1, 0, 1, 1,
+  0, 0, 0, 1,
+  1, 0, 1, 1
+];
+
+let cx = 1;
+let cy = 1;
+let prev_mask = 0;
+let clears = max(0, load(0));
+let solved = false;
+
+tone(440, 45);
+
+while true {
+  let mask = buttons();
+
+  // 边沿检测：每次按键移动一格
+  if pressed(mask, 1) && !pressed(prev_mask, 1) && cy > 0 { cy -= 1; }
+  else if pressed(mask, 2) && !pressed(prev_mask, 2) && cy < 2 { cy += 1; }
+
+  if pressed(mask, 4) && !pressed(prev_mask, 4) && cx > 0 { cx -= 1; }
+  else if pressed(mask, 8) && !pressed(prev_mask, 8) && cx < 3 { cx += 1; }
+
+  if pressed(mask, 0x10) && !pressed(prev_mask, 0x10) {
+    if solved {
+      tiles = [1, 0, 1, 1, 0, 0, 0, 1, 1, 0, 1, 1];
+      solved = false;
+      tone(523, 50);
+    } else {
+      // 翻转自身与四邻格（现代 Qian 的索引原地赋值）
+      let idx = cy * 4 + cx;
+      tiles[idx] = 1 - tiles[idx];
+      if cx > 0 { tiles[idx - 1] = 1 - tiles[idx - 1]; }
+      if cx < 3 { tiles[idx + 1] = 1 - tiles[idx + 1]; }
+      if cy > 0 { tiles[idx - 4] = 1 - tiles[idx - 4]; }
+      if cy < 2 { tiles[idx + 4] = 1 - tiles[idx + 4]; }
+      tone(659, 40);
+
+      let lit_count = 0;
+      for v in tiles {
+        lit_count += v;
+      }
+      if lit_count == 12 {
+        solved = true;
+        clears += 1;
+        save(0, clears);
+        tone(880, 120);
+      }
+    }
+  }
+
+  prev_mask = mask;
+
+  // 渲染背景与 4x3 网格
+  if solved {
+    screen(2);
+  } else {
+    screen(1);
+  }
+
+  // 顶部显示历史通关徽章
+  for c in 0..min(clears, 10) {
+    pixel(4 + c * 2, 1, 10);
+  }
+
+  for row in 0..3 {
+    for col in 0..4 {
+      let idx = row * 4 + col;
+      draw_tile(col, row, tiles[idx], col == cx && row == cy);
+    }
+  }
+
+  present();
+}

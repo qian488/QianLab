@@ -4,7 +4,7 @@ import { encodeCartridge, readCartridge } from "./cartridge.js";
 const ui = Object.fromEntries([
   "gameCanvas", "gameControls", "gameTitle", "gameDescription", "gameStatus", "gameFrame", "gameError",
   "gameOutput", "runButton", "pauseButton", "frameButton", "resetButton", "fileInput", "downloadButton",
-  "lanternButton", "starfallButton", "offlineStatus",
+  "lanternButton", "starfallButton", "offlineStatus", "catalogFilters", "catalogGrid",
 ].map((name) => [name, document.getElementById(name)]));
 
 const encoder = new TextEncoder();
@@ -41,6 +41,9 @@ let timer;
 let busy = false;
 let playing = false;
 let exportable = false;
+let catalogItems = [];
+let activeFilter = "all";
+let activeCatalogId = "lantern";
 
 function requestRuntime(operation, argument) {
   if (!worker) {
@@ -145,6 +148,8 @@ async function loadCartridge(read) {
     const result = await requestRuntime(nextCartridge.type, nextCartridge.bytes);
     if (activeGeneration !== generation) return;
     cartridge = nextCartridge;
+    activeCatalogId = cartridge.id ?? "";
+    renderCatalog();
     ui.gameTitle.textContent = cartridge.title;
     ui.gameDescription.textContent = cartridge.description ?? "";
     ui.gameDescription.hidden = !cartridge.description;
@@ -173,27 +178,97 @@ async function loadCartridge(read) {
   }
 }
 
-async function loadLantern() {
-  const response = await fetch("./lantern.qbc");
-  if (!response.ok) throw new Error(`无法载入《灯径》（HTTP ${response.status}）。`);
+async function loadBundled(entry) {
+  const response = await fetch(entry.qbc);
+  if (!response.ok) throw new Error(`无法载入《${entry.title}》（HTTP ${response.status}）。`);
   return {
-    title: "灯径 · Lantern",
-    description: "收集三盏灯，再穿过出口。",
+    id: entry.id,
+    title: entry.title,
+    description: entry.description,
     type: "bytecode",
     bytes: new Uint8Array(await response.arrayBuffer()),
   };
 }
 
+async function loadLantern() {
+  return loadBundled({
+    id: "lantern",
+    title: "灯径 · Lantern",
+    description: "收集三盏灯，再穿过出口。",
+    qbc: "./lantern.qbc",
+  });
+}
+
 async function loadStarfall() {
-  const response = await fetch("./starfall.qbc");
-  if (!response.ok) throw new Error(`无法载入《星匣》（HTTP ${response.status}）。`);
-  return {
+  return loadBundled({
+    id: "starfall",
     title: "星匣 · Star Vault",
     description: "操控飞船收集三枚星晶；空格随时存档，进度自动恢复。",
-    type: "bytecode",
-    bytes: new Uint8Array(await response.arrayBuffer()),
-  };
+    qbc: "./starfall.qbc",
+  });
 }
+
+function renderCatalog() {
+  if (!ui.catalogGrid) return;
+  ui.catalogGrid.replaceChildren();
+  const visible = activeFilter === "all"
+    ? catalogItems
+    : catalogItems.filter((item) => item.category === activeFilter);
+  for (const item of visible) {
+    const card = document.createElement("button");
+    card.type = "button";
+    card.className = "catalog-card" + (item.id === activeCatalogId ? " active" : "");
+    card.dataset.cartridgeId = item.id;
+
+    const head = document.createElement("div");
+    head.className = "catalog-card-head";
+    const title = document.createElement("strong");
+    title.textContent = item.title;
+    const badge = document.createElement("span");
+    badge.className = "catalog-badge";
+    badge.textContent = item.category === "template" ? "模板" : "游戏";
+    head.append(title, badge);
+
+    const desc = document.createElement("p");
+    desc.textContent = item.description;
+
+    const tags = document.createElement("div");
+    tags.className = "catalog-tags";
+    for (const tag of item.tags ?? []) {
+      const span = document.createElement("span");
+      span.textContent = tag;
+      tags.append(span);
+    }
+
+    card.append(head, desc, tags);
+    card.addEventListener("click", () => void loadCartridge(() => loadBundled(item)));
+    ui.catalogGrid.append(card);
+  }
+}
+
+async function initCatalog() {
+  try {
+    const response = await fetch("./catalog.json");
+    if (!response.ok) return;
+    const data = await response.json();
+    if (data?.format === "qian-catalog" && Array.isArray(data.items)) {
+      catalogItems = data.items;
+      renderCatalog();
+    }
+  } catch {
+    // Catalog is optional; bundled quick-load buttons remain usable.
+  }
+}
+
+ui.catalogFilters?.addEventListener("click", (event) => {
+  const button = event.target.closest("button[data-filter]");
+  if (!button) return;
+  activeFilter = button.dataset.filter;
+  for (const item of ui.catalogFilters.querySelectorAll("button[data-filter]")) {
+    item.classList.toggle("active", item === button);
+  }
+  renderCatalog();
+});
 
 ui.runButton.addEventListener("click", () => {
   ui.gameCanvas.focus();
@@ -237,4 +312,5 @@ if ("serviceWorker" in navigator) {
   navigator.serviceWorker.register(script, { updateViaCache: "none" }).catch(() => {});
 }
 
+void initCatalog();
 void loadCartridge(loadLantern);

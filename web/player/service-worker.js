@@ -10,10 +10,17 @@ const assets = new Set([
   "console.js",
   "cartridge.js",
   "runtime-worker.js",
+  "catalog.json",
   "lantern.qbc",
   "lantern.qcart",
   "starfall.qbc",
   "starfall.qcart",
+  "comet.qbc",
+  "comet.qcart",
+  "arcade-starter.qbc",
+  "arcade-starter.qcart",
+  "puzzle-starter.qbc",
+  "puzzle-starter.qcart",
   "qian_wasm.wasm",
 ].map((path) => new URL(path, scope).href));
 

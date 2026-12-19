@@ -223,3 +223,11 @@ R12 在提交 `be0f9ba` 完成阶段复验。本地 Debug 和 Release 短矩阵�
 - **R14-B Legacy PCI VirtIO-Blk DMA 驱动**：新增 [virtio_blk.rs](../os/src/virtio_blk.rs)，实现 PCI 扫描（`0x1af4:0x1001`）、4 KiB 对齐 split virtqueue 与 4 KiB DMA 缓冲，以独立 `VBLK_DEVICE` 锁保护并开放 53–56 号系统调用。`virtio-blk-test`（Debug / Release）通过 PCI 枚举、4 KiB DMA 写刷盘、越界检查与冷重启读回，物理页基线精确归零。
 - **R15 全局 `RUNTIME` 锁拆分深化**：在 [concurrent.rs](../os/src/process/concurrent.rs) 中合并 `record_stop` 与首次同根静默检查至单次 `RUNTIME` 持锁；在 [address_space.rs](../os/src/smp/address_space.rs) 暴露无锁 `active_mask(root)` 实现定向原子自旋；并将 53–62 号存储系统调用（VirtIO-Blk / QianFS）在钉住并静默目标页表根后完全移出 `RUNTIME` 锁，在独立 `QFS_STATE` / `VBLK_DEVICE` 锁下执行。`smp-concurrency-test --release`（全部 30 项子用例）、`smp-r12-test --smoke` 及新增的双核并发存储测试 `smp-qfs-test`（CPU 0 19 次 + CPU 1 16 次锁外存储并发与冷重启持久化，空闲页 `7643/7643`）全部通过。
 - **R16 QianFS 崩溃一致性持久化文件系统**：新增 [qfs.rs](../os/src/qfs.rs)（CRC32 超级块 + 32 项多级目录/文件 inode + 4096 位图 + 16 扇区 CRC32 redo 日志）及 57–62 号系统调用。独立宿主机单元测试（`rustc --edition=2021 --test os/src/qfs.rs`，2/2）与四轮冷启动 QEMU 验收 `qfs-test`（Debug / Release：格式化建目录→冷重启持久化与删除→宿主注入已提交日志 `seq=99` 回放→宿主注入残缺日志安全丢弃，零页泄漏）全部通过。 [复现命令](../os/README.md#r14r16-现代内核进阶高内存引导virtio-blk锁外子系统与-qianfs)
+
+## 虚拟游戏机 M4 与现代 Qian 语言（路线 C）
+
+完成创作者生态产品化闭环，零字节码破坏地升级语言表达力并补齐 M4 作品目录、模板与创作工作流：
+
+- **现代 Qian 前端（[qian-frontend](../crates/qian-frontend/src/lib.rs)）**：新增十六进制整数字面量（`0x..`）、取模 `%`（降糖至既有指令）、短路逻辑 `&&`/`||`、`else if` 链、复合赋值（`+=`/`-=`/`*=`/`/=`/`%=`）、数组/对象原地索引与属性赋值（`arr[i] = v`、`obj.k = v`，降糖至 `set_at`/`set`）、`for i in a..b` / `a..=b` / `for v in arr` 循环与嵌套 `break`/`continue`。完全兼容既有 ISA 1/2 VM、Wasm 与 QianOS 裸机 VM（16/16 前端单元测试通过）。
+- **第三款示例与两套起步模板**：新增现代 Qian 街机示例 [《彗阵 · Comet Dash》](../examples/comet.qian) 与两套中文注释起步模板 [街机模板](../examples/templates/arcade-starter.qian)、[网格解谜模板](../examples/templates/puzzle-starter.qian)；`tests/console-parity.py` 扩展验证《灯径》《星匣》与《彗阵》三端（CLI / Wasm / QEMU VGA）逐帧与存档槽完全一致。
+- **M4 作品目录、Playground 导出与创作手册**：`tools/build_player.py` 生成离线预缓存的 `catalog.json` 及全部 5 套 `.qbc`/`.qcart`；独立播放器新增带分类筛选的作品目录；Playground 集成全部模板、现代 Qian 速查与一键「导出 .qcart」；发布完整 [M4 卡带创作手册](15-cartridge-guide.md)，全部 Playwright 浏览器与独立播放器端到端测试通过。

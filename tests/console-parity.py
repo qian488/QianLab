@@ -13,6 +13,8 @@ LANTERN_MASKS = [0, 16] + [8] * 7 + [2] * 7 + [8] * 12 + [2] * 6 + [8] * 6
 STARFALL_PART1 = [0] + [8] * 6 + [1] * 2 + [16]
 # Part 2 (restored from Part 1 save): move up to collect Star 1 at (10, 5), then right 4 steps.
 STARFALL_PART2 = [0] + [1] * 3 + [8] * 4
+# Comet Dash (Modern Qian M4 showcase): move right/left, activate shield (16), collect/survive.
+COMET_MASKS = [0, 8, 8, 16, 0, 4, 4, 0, 8, 0, 0, 0, 8, 0, 4, 0]
 
 
 def console_lines(*command):
@@ -132,6 +134,14 @@ def main():
         saved_line2 = verify_run("Star Vault (restored part 2)", cli, starfall, STARFALL_PART2, saved_csv)
         if not saved_line2 or saved_line2 == saved_line:
             raise SystemExit(f"Star Vault part 2 did not advance save state: {saved_line2}")
+
+        comet = str(Path(directory) / "comet.qbc")
+        subprocess.run(
+            [cli, "compile", "examples/comet.qian", "-o", comet], cwd=ROOT, check=True
+        )
+        comet_save = verify_run("Comet Dash (Modern Qian)", cli, comet, COMET_MASKS)
+        if not comet_save or comet_save.startswith("console: save=0,0,"):
+            raise SystemExit(f"Comet Dash did not record expected score/wave save slots: {comet_save}")
 
 
 if __name__ == "__main__":

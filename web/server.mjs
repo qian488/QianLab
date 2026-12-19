@@ -24,6 +24,10 @@ const routes = new Map([
   ["/web/playground/scene.qian", ["playground/scene.qian", "text/plain"]],
   ["/web/playground/pixel-orbit.qian", ["playground/pixel-orbit.qian", "text/plain"]],
   ["/web/playground/lantern.qian", ["../examples/lantern.qian", "text/plain"]],
+  ["/web/playground/starfall.qian", ["../examples/starfall.qian", "text/plain"]],
+  ["/web/playground/comet.qian", ["../examples/comet.qian", "text/plain"]],
+  ["/web/playground/arcade-starter.qian", ["../examples/templates/arcade-starter.qian", "text/plain"]],
+  ["/web/playground/puzzle-starter.qian", ["../examples/templates/puzzle-starter.qian", "text/plain"]],
   ["/web/renderer/index.js", ["renderer/index.js", "text/javascript"]],
   ["/web/README.md", ["README.md", "text/plain"]],
 ]);

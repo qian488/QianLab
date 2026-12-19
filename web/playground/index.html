@@ -63,8 +63,12 @@
             <div class="panel-heading">
               <h2>源代码</h2>
               <select id="exampleSelect" aria-label="选择示例">
-                <option value="">载入示例…</option>
+                <option value="">载入示例或模板…</option>
                 <option value="lantern.qian">灯径 · Lantern</option>
+                <option value="starfall.qian">星匣 · Star Vault</option>
+                <option value="comet.qian">彗阵 · Comet Dash</option>
+                <option value="arcade-starter.qian">模板 · 街机起步</option>
+                <option value="puzzle-starter.qian">模板 · 网格解谜</option>
                 <option value="scene.qian">旋转立方体</option>
                 <option value="pixel-orbit.qian">像素轨道</option>
               </select>
@@ -72,8 +76,13 @@
             <textarea id="sourceInput" spellcheck="false" aria-label="Qian 场景脚本"></textarea>
             <div class="source-actions">
               <button id="downloadButton">下载 .qian</button>
+              <button id="exportCartButton">导出 .qcart</button>
             </div>
             <p class="hint">单步执行一条 VM 指令。脚本用 <code>present()</code> 提交一帧。</p>
+            <details class="hint">
+              <summary>现代 Qian 语法与卡带速查</summary>
+              <p>支持 <code>for i in 0..8</code> / <code>for v in arr</code>、<code>break</code> / <code>continue</code>、<code>else if</code>、<code>&amp;&amp;</code> / <code>||</code>、<code>%</code>、<code>+=</code>、<code>0x10</code>、<code>arr[i] = v</code>、<code>obj.k = v</code>；卡带内置 <code>screen</code> / <code>pixel</code> / <code>sprite</code> / <code>tone</code> / <code>buttons</code> / <code>save</code> / <code>load</code> / <code>present</code>。</p>
+            </details>
           </section>
           <section class="panel-block metrics" aria-label="运行状态">
             <div class="panel-heading"><h2>VM 状态</h2><span>事件 <output class="mono" id="eventProgress">0</output></span></div>

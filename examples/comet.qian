@@ -1,0 +1,214 @@
+// 彗阵 · Comet Dash — 现代 Qian 街机示例卡带
+// 左右/上下移动星翼躲避流星雨、拾取金色星核；空格启动短时护盾或在结束后重开。
+// 最高分保存在存档槽 0，最高波次保存在存档槽 1。
+
+fn pressed(mask: number, key: number): bool {
+  return (mask / key) % 2 == 1;
+}
+
+let glider = [
+  ".b.",
+  "bfb",
+  "3.3"
+];
+
+let shield_glider = [
+  "ebe",
+  "bfb",
+  "e3e"
+];
+
+let comet_art = [
+  ".c.",
+  "ece"
+];
+
+let orb_art = [
+  ".e.",
+  "efe",
+  ".e."
+];
+
+let best_score = max(0, load(0));
+let best_wave = max(1, load(1));
+
+let px = 14;
+let py = 15;
+let hp = 3;
+let score = 0;
+let wave = 1;
+let shield = 0;
+let cooldown = 0;
+let hit_flash = 0;
+let dead = false;
+let prev_action = false;
+
+let cx = [4, 12, 20, 27];
+let cy = [2, 6, 4, 8];
+let orb_x = 16;
+let orb_y = 3;
+
+tone(523, 50);
+
+while true {
+  let mask = buttons();
+  let action = pressed(mask, 0x10);
+  let tick = frame();
+
+  if dead {
+    if action && !prev_action {
+      px = 14;
+      py = 15;
+      hp = 3;
+      score = 0;
+      wave = 1;
+      shield = 0;
+      cooldown = 0;
+      hit_flash = 0;
+      dead = false;
+      cx = [4, 12, 20, 27];
+      cy = [2, 6, 4, 8];
+      orb_x = 16;
+      orb_y = 3;
+      tone(587, 60);
+    }
+  } else {
+    if pressed(mask, 4) && px > 1 {
+      px -= 1;
+    } else if pressed(mask, 8) && px < 28 {
+      px += 1;
+    }
+    if pressed(mask, 1) && py > 10 {
+      py -= 1;
+    } else if pressed(mask, 2) && py < 16 {
+      py += 1;
+    }
+
+    if action && !prev_action && cooldown == 0 {
+      shield = 8;
+      cooldown = 24;
+      tone(784, 45);
+    }
+    if shield > 0 { shield -= 1; }
+    if cooldown > 0 { cooldown -= 1; }
+    if hit_flash > 0 { hit_flash -= 1; }
+
+    // 推进流星阵（使用现代 Qian 的 for 范围循环与索引原地赋值）
+    for i in 0..4 {
+      let step = 1;
+      if wave >= 3 && i % 2 == 0 {
+        step = 2;
+      }
+      cy[i] = cy[i] + step;
+      if cy[i] > 18 {
+        cy[i] = 2;
+        cx[i] = 2 + (cx[i] * 7 + tick + i * 5) % 27;
+        score += 1;
+      }
+    }
+
+    // 推进金色星核
+    if tick % 2 == 0 {
+      orb_y += 1;
+      if orb_y > 17 {
+        orb_y = 2;
+        orb_x = 3 + (orb_x * 5 + tick * 3) % 25;
+      }
+    }
+
+    // 拾取星核判定
+    if abs(orb_x - px) <= 2 && abs(orb_y - py) <= 2 {
+      score += 5;
+      orb_y = 2;
+      orb_x = 3 + (orb_x * 7 + score * 3 + tick) % 25;
+      tone(880, 55);
+    }
+
+    // 流星碰撞判定
+    for i in 0..4 {
+      let hit = abs(cx[i] - px) <= 1 && abs(cy[i] - py) <= 1;
+      if !hit { continue; }
+      cy[i] = 2;
+      cx[i] = 2 + (cx[i] + 9 + i * 4) % 27;
+      if shield > 0 {
+        score += 2;
+        tone(659, 35);
+        continue;
+      }
+      hp -= 1;
+      hit_flash = 3;
+      tone(196, 80);
+      if hp <= 0 {
+        dead = true;
+        break;
+      }
+    }
+
+    wave = 1 + score / 12;
+    if score > best_score {
+      best_score = score;
+      save(0, best_score);
+    }
+    if wave > best_wave {
+      best_wave = wave;
+      save(1, best_wave);
+    }
+  }
+
+  prev_action = action;
+
+  // 渲染 32x20 像素画面
+  if hit_flash > 0 {
+    screen(4);
+  } else {
+    screen(0);
+  }
+
+  // 顶栏 HUD：左侧生命值（红心）、右侧得分进度与护盾就绪灯
+  for x in 0..32 {
+    pixel(x, 0, 1);
+    pixel(x, 1, 1);
+  }
+  for h in 0..hp {
+    pixel(1 + h * 2, 0, 12);
+    pixel(1 + h * 2, 1, 12);
+  }
+  let bar = min(14, score);
+  for s in 0..bar {
+    pixel(10 + s, 0, 14);
+  }
+  if cooldown == 0 {
+    pixel(29, 0, 11);
+    pixel(30, 0, 11);
+  } else {
+    pixel(29, 0, 8);
+  }
+
+  // 星空视差背景
+  for s in 0..6 {
+    let sx = (s * 7 + 3) % 30 + 1;
+    let sy = (tick + s * 4) % 17 + 2;
+    pixel(sx, sy, 8);
+  }
+
+  // 绘制星核与流星
+  sprite(orb_x, orb_y, orb_art);
+  for i in 0..4 {
+    sprite(cx[i], cy[i], comet_art);
+  }
+
+  // 绘制玩家星翼
+  if dead {
+    for d in 0..5 {
+      pixel(13 + d, 9, 12);
+      pixel(13 + d, 11, 12);
+    }
+    pixel(15, 10, 14);
+  } else if shield > 0 {
+    sprite(px, py, shield_glider);
+  } else {
+    sprite(px, py, glider);
+  }
+
+  present();
+}

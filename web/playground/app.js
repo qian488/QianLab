@@ -8,13 +8,17 @@ const ui = Object.fromEntries([
   "exampleSelect", "clearLogButton", "eventLog", "runStatus", "statusDot", "sceneLabel", "eventProgress",
   "errorBanner", "webglError", "frameValue", "drawValue", "instructionValue", "stackValue", "callValue",
   "heapValue", "locationValue", "operationValue", "stackContents", "localsContents", "outputLog",
-  "consoleCanvas", "consoleStage", "consoleControls", "frameButton", "downloadButton",
+  "consoleCanvas", "consoleStage", "consoleControls", "frameButton", "downloadButton", "exportCartButton",
   "traceContent", "traceInput", "traceCoverage", "traceEmpty", "traceRows", "traceSource", "tracePixelStatus",
   "tracePixelView", "tracePixelMark", "traceFrameSelect", "traceReturnLive", "traceStageLabel", "traceView",
 ].map((id) => [id, document.getElementById(id)]));
 
 const examples = new Map([
   ["lantern.qian", "灯径 · Lantern"],
+  ["starfall.qian", "星匣 · Star Vault"],
+  ["comet.qian", "彗阵 · Comet Dash"],
+  ["arcade-starter.qian", "模板 · 街机起步"],
+  ["puzzle-starter.qian", "模板 · 网格解谜"],
   ["scene.qian", "旋转立方体"],
   ["pixel-orbit.qian", "像素轨道"],
 ]);
@@ -67,7 +71,9 @@ function showStatus(status) {
   ui.pauseButton.disabled = !playing;
   ui.stepButton.disabled = playing || busy || finished || invalidRecording;
   ui.frameButton.disabled = ui.stepButton.disabled;
-  ui.downloadButton.disabled = ui.sourceInput.dataset.mode !== "qian" || !ui.sourceInput.value.trim();
+  const canDownload = ui.sourceInput.dataset.mode === "qian" && Boolean(ui.sourceInput.value.trim());
+  ui.downloadButton.disabled = !canDownload;
+  if (ui.exportCartButton) ui.exportCartButton.disabled = !canDownload;
 }
 
 function draw() {
@@ -372,6 +378,23 @@ ui.downloadButton.addEventListener("click", () => {
   link.click();
   setTimeout(() => URL.revokeObjectURL(url), 1000);
 });
+ui.exportCartButton?.addEventListener("click", () => {
+  const stem = sourceName.replace(/\.qian$/i, "").trim() || "cartridge";
+  const title = examples.get(sourceName) ?? stem;
+  const manifest = JSON.stringify({
+    format: "qian-cart",
+    version: 1,
+    title,
+    source: ui.sourceInput.value,
+  }, null, 2);
+  const file = new Blob([manifest], { type: "application/json;charset=utf-8" });
+  const url = URL.createObjectURL(file);
+  const link = document.createElement("a");
+  link.href = url;
+  link.download = `${stem}.qcart`;
+  link.click();
+  setTimeout(() => URL.revokeObjectURL(url), 1000);
+});
 ui.exampleSelect.addEventListener("change", () => {
   const { value } = ui.exampleSelect;
   if (examples.has(value)) void loadExample(value);
@@ -426,4 +449,5 @@ try {
 new ResizeObserver(positionPixelMark).observe(ui.consoleCanvas);
 window.addEventListener("pagehide", resetScene);
 const example = new URLSearchParams(location.search).get("example");
-void loadExample(example === "lantern" ? "lantern.qian" : "scene.qian");
+const initialExample = example && examples.has(`${example}.qian`) ? `${example}.qian` : "scene.qian";
+void loadExample(initialExample);

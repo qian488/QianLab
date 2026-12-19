@@ -62,6 +62,21 @@
           <pre id="gameOutput" aria-label="游戏输出" hidden></pre>
         </section>
       </div>
+
+      <section class="catalog" aria-labelledby="catalogHeading">
+        <div class="catalog-header">
+          <div>
+            <h2 id="catalogHeading">作品目录</h2>
+            <p class="hint">点选内置卡带或起步模板直接试玩，也可导出 <code>.qcart</code> 离线分享。</p>
+          </div>
+          <div class="catalog-filters" id="catalogFilters" role="group" aria-label="目录筛选">
+            <button data-filter="all" class="active">全部</button>
+            <button data-filter="game">游戏</button>
+            <button data-filter="template">起步模板</button>
+          </div>
+        </div>
+        <div class="catalog-grid" id="catalogGrid"></div>
+      </section>
     </main>
     <script type="module" src="./app.js"></script>
   </body>

@@ -1,0 +1,72 @@
+// 街机起步模板 · Arcade Starter
+// 修改方向速度、精灵图案和得分规则，即可做成自己的 32x20 街机卡带！
+// 方向键/WASD 移动，空格冲刺，最高分自动写入存档槽 0。
+
+fn pressed(mask: number, key: number): bool {
+  return (mask / key) % 2 == 1;
+}
+
+let hero = [
+  ".b.",
+  "bfb",
+  ".9."
+];
+
+let coin = [
+  ".e.",
+  "efe",
+  ".e."
+];
+
+let x = 14;
+let y = 10;
+let coin_x = 24;
+let coin_y = 6;
+let score = 0;
+let best = max(0, load(0));
+
+tone(523, 50);
+
+while true {
+  let mask = buttons();
+  let speed = 1;
+  if pressed(mask, 0x10) {
+    speed = 2;
+  }
+
+  if pressed(mask, 1) { y = max(2, y - speed); }
+  else if pressed(mask, 2) { y = min(16, y + speed); }
+
+  if pressed(mask, 4) { x = max(1, x - speed); }
+  else if pressed(mask, 8) { x = min(28, x + speed); }
+
+  // 吃到金币：加分、播放音效、更新存档并换到新位置
+  if abs(x - coin_x) <= 2 && abs(y - coin_y) <= 2 {
+    score += 1;
+    if score > best {
+      best = score;
+      save(0, best);
+    }
+    tone(784, 55);
+    let t = frame();
+    coin_x = 2 + (coin_x * 7 + t * 3 + score * 5) % 26;
+    coin_y = 3 + (coin_y * 5 + t + score * 3) % 13;
+  }
+
+  // 清屏并绘制顶部计分条
+  screen(1);
+  for i in 0..32 {
+    pixel(i, 0, 0);
+    pixel(i, 1, 0);
+  }
+  for s in 0..min(score, 16) {
+    pixel(1 + s, 0, 14);
+  }
+  for b in 0..min(best, 12) {
+    pixel(19 + b, 0, 10);
+  }
+
+  sprite(coin_x, coin_y, coin);
+  sprite(x, y, hero);
+  present();
+}

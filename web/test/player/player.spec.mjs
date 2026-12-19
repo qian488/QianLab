@@ -152,3 +152,34 @@ test.describe("touch controls", () => {
     expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBe(390);
   });
 });
+
+test("browses the M4 catalog, switches to Comet Dash and solves the puzzle template offline", async ({ page, context }) => {
+  await openPlayer(page);
+  await expect(page.locator("#offlineStatus")).toBeVisible();
+  await expect(page.locator(".catalog-card")).toHaveCount(5);
+
+  await page.locator('.catalog-card[data-cartridge-id="comet"]').click();
+  await expect(page.locator("#gameTitle")).toHaveText("彗阵 · Comet Dash");
+  await expect(page.locator("#gameStatus")).toHaveText("已暂停");
+  await expect(page.locator("#gameFrame")).toHaveText("1");
+
+  await page.locator('#catalogFilters button[data-filter="template"]').click();
+  await expect(page.locator(".catalog-card")).toHaveCount(2);
+
+  await context.setOffline(true);
+  try {
+    await page.locator('.catalog-card[data-cartridge-id="puzzle-starter"]').click();
+    await expect(page.locator("#gameTitle")).toHaveText("网格解谜模板 · Puzzle Starter");
+    await expect(page.locator("#gameStatus")).toHaveText("已暂停");
+    const canvas = page.locator("#gameCanvas");
+    const beforeSolve = await pixel(canvas, 0, 0);
+    await canvas.focus();
+    await page.keyboard.press("Space");
+    await page.locator("#frameButton").click();
+    await expect(page.locator("#gameFrame")).toHaveText("2");
+    const afterSolve = await pixel(canvas, 0, 0);
+    expect(afterSolve).not.toEqual(beforeSolve);
+  } finally {
+    await context.setOffline(false);
+  }
+});

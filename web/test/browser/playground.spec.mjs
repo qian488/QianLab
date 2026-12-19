@@ -335,3 +335,34 @@ test("commits a console recording to the display only at present", async ({ page
   expect(await pixel(canvas, 5, 8)).toEqual([255, 85, 255, 255]);
   await expect(page.locator("#frameValue")).toHaveText("2");
 });
+
+test("loads a Modern Qian starter template, runs it, and exports a valid .qcart manifest", async ({ page }) => {
+  await openPlayground(page);
+  await page.locator("#exampleSelect").selectOption("puzzle-starter.qian");
+  await expect(page.locator("#sceneLabel")).toHaveText("模板 · 网格解谜");
+  await expect(page.locator("#sourceInput")).toHaveValue(/tiles\[idx\] = 1 - tiles\[idx\];/);
+  await expect(page.locator("#frameValue")).toHaveText("1");
+  await expect(page.locator("#runStatus")).toHaveText("已暂停");
+
+  const nextFrame = page.getByRole("button", { name: "下一帧" });
+  const canvas = page.locator("#consoleCanvas");
+  await expect(canvas).toBeVisible();
+  const initialBg = await pixel(canvas, 0, 0);
+
+  await canvas.focus();
+  await page.keyboard.press("Space");
+  await nextFrame.click();
+  await expect(page.locator("#frameValue")).toHaveText("2");
+  expect(await pixel(canvas, 0, 0)).toEqual([0, 170, 0, 255]);
+  expect(await pixel(canvas, 0, 0)).not.toEqual(initialBg);
+
+  const downloadPending = page.waitForEvent("download");
+  await page.locator("#exportCartButton").click();
+  const download = await downloadPending;
+  expect(download.suggestedFilename()).toBe("puzzle-starter.qcart");
+  const manifest = JSON.parse((await readFile(await download.path())).toString("utf8"));
+  expect(manifest.format).toBe("qian-cart");
+  expect(manifest.version).toBe(1);
+  expect(manifest.title).toBe("模板 · 网格解谜");
+  expect(manifest.source).toContain("for v in tiles");
+});
