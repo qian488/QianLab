@@ -1047,12 +1047,17 @@ impl Processes {
         let process = self.slots[index].as_mut().expect("ready process");
         let task = process.task.as_mut().expect("ready task");
         let result = match call {
-            FileCall::Open(path) => self
-                .files
-                .open(task.files_mut(), self.archive, path.as_str()),
+            FileCall::Open(path, flags) => {
+                self.files
+                    .open(task.files_mut(), self.archive, path.as_str(), flags)
+            }
             FileCall::Read(request) => {
                 self.files
                     .read(memory, task.user_root(), process.pid, task.files(), request)
+            }
+            FileCall::Write(request) => {
+                self.files
+                    .write(memory, task.user_root(), task.files(), request)
             }
             FileCall::Close(fd) => self.files.close(task.files_mut(), fd),
             FileCall::ReadDisk(request) => {

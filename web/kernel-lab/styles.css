@@ -93,6 +93,7 @@ select { background: #1b243c; color: inherit; border: 1px solid var(--line); bor
 .dot-bm { background: #c084fc; }
 .dot-jhdr { background: #fb7185; }
 .dot-jdata { background: #fb923c; }
+.dot-indirect { background: #22d3ee; }
 .dot-used { background: #34d399; }
 
 .swimlane-wrap { border: 1px solid var(--line); border-radius: 10px; overflow: hidden; background: #0d1220; }
@@ -159,6 +160,7 @@ select { background: #1b243c; color: inherit; border: 1px solid var(--line); bor
 .sector-cell.sec-journal-hdr { background: #e11d48; }
 .sector-cell.sec-journal-data { background: #ea580c; }
 .sector-cell.sec-journal-idle { background: #261b2a; color: #7a6684; }
+.sector-cell.sec-indirect { background: #0891b2; color: #ecfeff; }
 .sector-cell.sec-data-used { background: #059669; }
 .sector-cell.sec-data-free { background: #101727; color: #475575; }
 .sector-cell.sec-reserved { background: #161d2f; color: #43506c; }

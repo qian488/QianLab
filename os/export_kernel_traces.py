@@ -517,14 +517,16 @@ def parse_qfs_snapshot(disk_path, stage_id, title, description, log_path=None):
     disk = disk_path.read_bytes()
     sb_raw = disk[0:SECTOR]
     sb_magic = sb_raw[0:8].decode("ascii", errors="replace").rstrip("\x00")
-    sb_version, sb_sectors = struct.unpack_from("<II", sb_raw, 8)
-    sb_jseq = struct.unpack_from("<Q", sb_raw, 16)[0]
-    sb_crc_stored = struct.unpack_from("<I", sb_raw, 24)[0]
-    sb_crc_calc = zlib.crc32(sb_raw[0:24]) & 0xFFFFFFFF
+    sb_version = struct.unpack_from("<I", sb_raw, 8)[0]
+    sb_sectors = struct.unpack_from("<Q", sb_raw, 16)[0]
+    sb_jseq = struct.unpack_from("<Q", sb_raw, 24)[0]
+    sb_crc_stored = struct.unpack_from("<I", sb_raw, 32)[0]
+    sb_crc_calc = zlib.crc32(sb_raw[0:32]) & 0xFFFFFFFF
 
-    # Inodes
+    # Inodes (R17: 11 direct u16 blocks at 40..62 + 1 single-indirect u16 block at 62..64)
     inodes = []
     used_data_lbas = {}
+    indirect_lbas = {}
     for slot in range(INODE_COUNT):
         off = INODE_START_LBA * SECTOR + slot * INODE_BYTES
         raw = disk[off:off + INODE_BYTES]
@@ -533,11 +535,18 @@ def parse_qfs_snapshot(disk_path, stage_id, title, description, log_path=None):
             continue
         size = struct.unpack_from("<I", raw, 4)[0]
         name = raw[8:8 + name_len].decode("utf-8", errors="replace")
-        blocks = [b for b in struct.unpack_from("<12H", raw, 40) if b != 0]
+        blocks = [b for b in struct.unpack_from("<11H", raw, 40) if b != 0]
+        indirect = struct.unpack_from("<H", raw, 62)[0]
+        indirect_blocks = []
+        if indirect != 0:
+            indirect_lbas[indirect] = f"{name} (indirect)"
+            ind_sec = disk[indirect * SECTOR:(indirect + 1) * SECTOR]
+            indirect_blocks = [b for b in struct.unpack_from("<256H", ind_sec, 0) if b != 0]
+        all_blocks = blocks + indirect_blocks
         preview = ""
-        if kind_code == 1 and size > 0 and blocks:
+        if kind_code == 1 and size > 0 and all_blocks:
             chunks = bytearray()
-            for lba in blocks:
+            for lba in all_blocks:
                 used_data_lbas[lba] = name
                 chunks.extend(disk[lba * SECTOR:(lba + 1) * SECTOR])
             data = bytes(chunks[:min(size, 64)])
@@ -552,6 +561,8 @@ def parse_qfs_snapshot(disk_path, stage_id, title, description, log_path=None):
             "name": name or "/",
             "size": size,
             "blocks": blocks,
+            "indirect": indirect,
+            "indirect_blocks": indirect_blocks,
             "preview": preview,
         })
 
@@ -594,6 +605,8 @@ def parse_qfs_snapshot(disk_path, stage_id, title, description, log_path=None):
             stype = "journal-hdr" if non_zero else "journal-idle"
         elif JOURNAL_DATA_LBA <= lba < JOURNAL_DATA_LBA + 16:
             stype = "journal-data" if non_zero else "journal-idle"
+        elif lba in indirect_lbas:
+            stype = "indirect"
         elif lba in used_data_lbas:
             stype = "data-used"
         elif lba >= DATA_START_LBA:
@@ -605,7 +618,7 @@ def parse_qfs_snapshot(disk_path, stage_id, title, description, log_path=None):
             head = sec[:64]
             ascii_head = "".join(chr(b) if 32 <= b < 127 else "." for b in head)
             nonzero_sectors[str(lba)] = {
-                "owner": used_data_lbas.get(lba, stype),
+                "owner": indirect_lbas.get(lba, used_data_lbas.get(lba, stype)),
                 "hex": head.hex(" "),
                 "ascii": ascii_head,
             }
@@ -748,15 +761,15 @@ def main():
         (
             "snap-1-create.img",
             "create",
-            "阶段 1 · 首次格式化与写入",
-            "空 VirtIO 磁盘挂载格式化（QIANFS01），建立 /saves 目录、写入 /saves/hero.dat (QIAN-HERO-V1) 与 1500B 跨三扇区文件 /notes.txt。",
+            "阶段 1 · 首次格式化与大文件写入",
+            "空 VirtIO 磁盘挂载格式化（QIANFS01），建立 /saves、写入 hero.dat (12 B) 与 notes.txt (1500 B)，并通过统一 VFS open/write/close 写入 10 KiB /disk/saves/big.bin（11 直接块 + 1 一级间接块 + 9 间接数据块）。",
             "create.log",
         ),
         (
             "snap-2-persist.img",
             "persist",
             "阶段 2 · 冷重启校验、覆写与删除",
-            "冷重启无损挂载，核对两个文件全部字节；将 /saves/hero.dat 覆写为 QIAN-HERO-V2，拒绝删除非空目录 (-39)，删除 /notes.txt 并回收其 3 个数据块。",
+            "冷重启无损挂载，经统一 VFS 逐字节核对 10 KiB big.bin 与 notes.txt 后删除两者（释放全部 21+3 块）；覆写 hero.dat 为 QIAN-HERO-V2 并拒绝删除非空目录 (-39)。",
             "persist.log",
         ),
         (

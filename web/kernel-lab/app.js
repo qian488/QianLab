@@ -404,7 +404,11 @@ function renderQfs() {
   for (const node of stage.inodes) {
     const div = document.createElement("div");
     div.className = "inode-item";
-    const blocks = node.blocks.length ? `LBA [${node.blocks.join(", ")}]` : "—";
+    let blocks = node.blocks.length ? `direct [${node.blocks.join(", ")}]` : "—";
+    if (node.indirect) {
+      const indCount = node.indirect_blocks?.length ?? 0;
+      blocks += ` + indirect LBA ${node.indirect} → ${indCount} 块`;
+    }
     div.innerHTML = `<div class="mono"><strong>${node.kind === "dir" ? "DIR" : "FILE"}</strong> #${node.ino} ${node.name} (parent=#${node.parent}, ${node.size} B, ${blocks})</div>`;
     if (node.preview) {
       const p = document.createElement("div");

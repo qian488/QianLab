@@ -43,10 +43,13 @@ test("renders real QEMU traces across all four Kernel Lab views and supports log
   await expect(page.locator("#reclaimCompare")).toContainText("QEMU 实测缺页 7");
   await expect(page.locator("#reclaimCompare")).toContainText("QEMU 实测缺页 6");
 
-  // View 3: QianFS Disk Heatmap & Crash Recovery
+  // View 3: QianFS Disk Heatmap & Crash Recovery (including R17 single-indirect block)
   await page.locator('#viewTabs button[data-view="qfs"]').click();
   await expect(page.locator("#qfsHeatmap .sector-cell")).toHaveCount(256);
+  await expect(page.locator("#qfsHeatmap .sector-cell.sec-indirect")).toHaveCount(1);
   await expect(page.locator("#qfsInodeList")).toContainText("QIAN-HERO-V1");
+  await expect(page.locator("#qfsInodeList")).toContainText("big.bin");
+  await expect(page.locator("#qfsInodeList")).toContainText("indirect LBA");
 
   // Advance to Stage 3A (Committed journal seq=99) and Stage 3B (Replayed)
   await page.locator("#qfsStagePills button").nth(2).click();

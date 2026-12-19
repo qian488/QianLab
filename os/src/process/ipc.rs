@@ -339,7 +339,9 @@ impl Processes {
         let replaced = task.files_mut().replace(new as usize, descriptor);
         if let Some(replaced) = replaced {
             match replaced {
-                Descriptor::File(id) => self.files.release(id),
+                Descriptor::File(id) => {
+                    let _ = self.files.release(id);
+                }
                 Descriptor::Pipe(end) => self.pipes.close(end),
             }
         }

@@ -1,7 +1,12 @@
+use alloc::string::String;
+use alloc::vec;
+use alloc::vec::Vec;
+
 use crate::initramfs::Archive;
 use crate::memory::{Memory, UserRoot};
 use crate::pipe::End;
 use crate::process::CAPACITY;
+use crate::qfs;
 
 pub(crate) const MAX_OPEN: usize = 8;
 const ENOENT: i64 = -2;
@@ -10,10 +15,24 @@ const ENFILE: i64 = -23;
 pub(crate) const EMFILE: i64 = -24;
 const EFAULT: i64 = -14;
 const EINVAL: i64 = -22;
+const ENOSPC: i64 = -28;
 
-#[derive(Clone, Copy)]
+const O_WRONLY: u64 = 1;
+const O_CREAT: u64 = 2;
+const O_TRUNC: u64 = 4;
+
+enum OpenBacking {
+    Initramfs(&'static [u8]),
+    QianFs {
+        path: String,
+        data: Vec<u8>,
+        writable: bool,
+        dirty: bool,
+    },
+}
+
 struct OpenFile {
-    bytes: &'static [u8],
+    backing: OpenBacking,
     offset: usize,
     refs: usize,
 }
@@ -28,7 +47,7 @@ pub(crate) struct OpenFiles([Option<OpenFile>; MAX_OPEN * CAPACITY]);
 
 impl Default for OpenFiles {
     fn default() -> Self {
-        Self([None; MAX_OPEN * CAPACITY])
+        Self([const { None }; MAX_OPEN * CAPACITY])
     }
 }
 
@@ -38,12 +57,46 @@ impl OpenFiles {
         files: &mut Files,
         archive: &Archive<'static>,
         path: &str,
+        flags: u64,
     ) -> i64 {
-        let file = match archive.find(path) {
-            Ok(file) => file,
-            Err("invalid initramfs path") => return EINVAL,
-            Err(_) => return ENOENT,
+        let backing = if let Some(sub) = path.strip_prefix("/disk") {
+            let sub = if sub.is_empty() { "/" } else { sub };
+            if !sub.starts_with('/') {
+                return ENOENT;
+            }
+            let writable = flags & O_WRONLY != 0;
+            let creat = flags & O_CREAT != 0;
+            let trunc = flags & O_TRUNC != 0;
+            let (data, dirty) = if writable && creat && trunc {
+                (Vec::new(), true)
+            } else {
+                match qfs::read_file_vec(sub) {
+                    Ok(existing) => {
+                        if writable && trunc {
+                            (Vec::new(), true)
+                        } else {
+                            (existing, false)
+                        }
+                    }
+                    Err(-2) if writable && creat => (Vec::new(), true),
+                    Err(err) => return err,
+                }
+            };
+            OpenBacking::QianFs {
+                path: String::from(sub),
+                data,
+                writable,
+                dirty,
+            }
+        } else {
+            let file = match archive.find(path) {
+                Ok(file) => file,
+                Err("invalid initramfs path") => return EINVAL,
+                Err(_) => return ENOENT,
+            };
+            OpenBacking::Initramfs(file.data)
         };
+
         let Some(fd) = files.descriptors.iter().position(Option::is_none) else {
             return EMFILE;
         };
@@ -51,7 +104,7 @@ impl OpenFiles {
             return ENFILE;
         };
         self.0[id] = Some(OpenFile {
-            bytes: file.data,
+            backing,
             offset: 0,
             refs: 1,
         });
@@ -76,7 +129,11 @@ impl OpenFiles {
             return EBADF;
         };
         let file = self.0[id].as_mut().expect("open file description");
-        let remaining = &file.bytes[file.offset..];
+        let bytes: &[u8] = match &file.backing {
+            OpenBacking::Initramfs(data) => data,
+            OpenBacking::QianFs { data, .. } => data.as_slice(),
+        };
+        let remaining = &bytes[file.offset.min(bytes.len())..];
         let count = length.min(remaining.len() as u64) as usize;
         if count == 0 {
             return 0;
@@ -91,20 +148,72 @@ impl OpenFiles {
         count as i64
     }
 
+    pub(crate) fn write(
+        &mut self,
+        memory: &Memory,
+        root: &UserRoot,
+        files: &Files,
+        request: FileRead,
+    ) -> i64 {
+        let FileRead {
+            fd,
+            address,
+            length,
+        } = request;
+        let Some(Descriptor::File(id)) = files.descriptor(fd) else {
+            return EBADF;
+        };
+        let file = self.0[id].as_mut().expect("open file description");
+        let OpenBacking::QianFs {
+            data,
+            writable: true,
+            dirty,
+            ..
+        } = &mut file.backing
+        else {
+            return EBADF;
+        };
+        let Ok(count) = usize::try_from(length) else {
+            return ENOSPC;
+        };
+        if count == 0 {
+            return 0;
+        }
+        let Some(end) = file.offset.checked_add(count) else {
+            return ENOSPC;
+        };
+        if end > qfs::MAX_FILE_BYTES {
+            return ENOSPC;
+        }
+        let mut chunk = vec![0u8; count];
+        if memory.copy_from_task(root, address, &mut chunk).is_err() {
+            return EFAULT;
+        }
+        if end > data.len() {
+            data.resize(end, 0);
+        }
+        data[file.offset..end].copy_from_slice(&chunk);
+        file.offset = end;
+        *dirty = true;
+        count as i64
+    }
+
     pub(crate) fn close(&mut self, files: &mut Files, fd: u64) -> i64 {
         let Some(Descriptor::File(id)) = files.descriptor(fd) else {
             return EBADF;
         };
         files.descriptors[fd as usize] = None;
-        self.release(id);
-        0
+        self.release(id)
     }
 
     pub(crate) fn mapping_source(&self, files: &Files, fd: u64) -> Option<&'static [u8]> {
         let Descriptor::File(id) = files.descriptor(fd)? else {
             return None;
         };
-        Some(self.0[id].as_ref().expect("open file description").bytes)
+        match &self.0[id].as_ref().expect("open file description").backing {
+            OpenBacking::Initramfs(bytes) => Some(bytes),
+            OpenBacking::QianFs { .. } => None,
+        }
     }
 
     pub(crate) fn duplicate(&mut self, files: &Files) {
@@ -119,16 +228,33 @@ impl OpenFiles {
 
     pub(crate) fn release_all(&mut self, files: &Files) {
         for id in files.file_ids() {
-            self.release(id);
+            let _ = self.release(id);
         }
     }
 
-    pub(crate) fn release(&mut self, id: usize) {
+    pub(crate) fn release(&mut self, id: usize) -> i64 {
         let file = self.0[id].as_mut().expect("open file description");
         file.refs -= 1;
         if file.refs == 0 {
+            if let Some(OpenFile {
+                backing:
+                    OpenBacking::QianFs {
+                        path,
+                        data,
+                        dirty: true,
+                        ..
+                    },
+                ..
+            }) = self.0[id].take()
+            {
+                return match qfs::write_file(&path, &data) {
+                    Ok(_) => 0,
+                    Err(err) => err,
+                };
+            }
             self.0[id] = None;
         }
+        0
     }
 }
 

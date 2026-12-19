@@ -238,3 +238,10 @@ R12 在提交 `be0f9ba` 完成阶段复验。本地 Debug 和 Release 短矩阵�
 
 - **4 个交互视图**：多核 SMP 泳道（R15 锁外存储 / R11-R12 TLB Shootdown / 同根 COW 竞态，支持上传本地 `.log` 实时解析）、虚拟内存与换页台（3 MiB 内存压力回收+Swap / `fork` COW / FIFO vs Clock 硬件 `A` 位对照）、QianFS 256 扇区热力图与 6 阶段崩溃恢复（点击任意扇区检视前 64B 十六进制/ASCII 与双 CRC32 校验）、VirtIO-Blk Split-Virtqueue DMA 环路解剖器。
 - **验证**：`npm run build --prefix web`（新增 3 项解析与 FIFO/Clock 算法对标单测）与 Playwright Chromium E2E（[kernel-lab.spec.mjs](../web/test/browser/kernel-lab.spec.mjs)）全部通过，并由 `tools/build_player.py` 同步打包至 `web/dist/kernel-lab/`。
+
+## R17 统一 VFS 与 QianFS v2 一级间接块（Phase 2）
+
+打通只读 initramfs 与读写持久化 QianFS 的统一 POSIX 文件描述符层，并突破单文件 6 KiB 上限至 133.5 KiB：
+
+- **QianFS v2 一级间接块（[qfs.rs](../os/src/qfs.rs)）**：inode 采用 11 个直接块指针 + 1 个一级间接块指针（`256 × u16`，最大单文件 `136,704 B`）；小文件沿用全数据+元数据 Redo 日志提交，超过 11 块的大文件采用类 ext4 `data=ordered` 策略（先向未引用 COW 块写入数据与间接块并刷盘，再以 3 扇区 CRC32 Redo 日志原子提交超级块/inode/位图），删除与覆写自动回收间接块及其全部数据块（`rustc --test os/src/qfs.rs` 3/3 通过）。
+- **统一 VFS 挂载（[files.rs](../os/src/files.rs) / [abi.rs](../os/src/user/abi.rs)）**：`open / read / write / close` 同时支持只读 `/`（initramfs，写入返回 `-9 EBADF`）与读写 `/disk/...`（QianFS，支持 `O_WRONLY | O_CREAT | O_TRUNC` 分块写入并在最后引用关闭时原子刷盘）。`qfs-test`（Debug / Release）扩展验证跨冷启动的 10 KiB 间接块文件读写、全块回收与日志回放，[web/kernel-lab/](../web/kernel-lab/index.html) 扇区热力图同步高亮一级间接指针块。

@@ -132,8 +132,9 @@ pub(crate) struct SyncCall {
 // Keep path staging inline across the interrupt and scheduler boundary.
 #[allow(clippy::large_enum_variant)]
 pub(crate) enum FileCall {
-    Open(ProgramPath),
+    Open(ProgramPath, u64),
     Read(FileRead),
+    Write(FileRead),
     Close(u64),
     ReadDisk(ata::Read),
     ReadCachedDisk(ata::Read),
@@ -247,11 +248,12 @@ pub(super) fn dispatch_syscall(frame: &mut Context, state: &mut RunState) -> boo
         4 => {
             // These pointers borrow from execute until this user slice ends.
             let memory = unsafe { &*state.memory };
+            let flags = frame.registers[SAVED_RDX];
             match ProgramPath::read(memory, state.root, argument, frame.registers[SAVED_RSI]) {
                 Ok(path) if state.process_calls => {
                     return state.stop_at_syscall(
                         frame,
-                        Slice::File(FileCall::Open(path), state.ticks_left),
+                        Slice::File(FileCall::Open(path, flags), state.ticks_left),
                     );
                 }
                 Ok(_) => -2,
@@ -287,6 +289,17 @@ pub(super) fn dispatch_syscall(frame: &mut Context, state: &mut RunState) -> boo
                     return state.stop_at_syscall(
                         frame,
                         Slice::File(FileCall::Read(read), state.ticks_left),
+                    );
+                }
+                None if number == 10 => {
+                    let write = FileRead {
+                        fd: argument,
+                        address,
+                        length,
+                    };
+                    return state.stop_at_syscall(
+                        frame,
+                        Slice::File(FileCall::Write(write), state.ticks_left),
                     );
                 }
                 _ => EBADF,

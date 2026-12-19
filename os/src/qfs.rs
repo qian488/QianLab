@@ -37,8 +37,10 @@ const JOURNAL_MAGIC: &[u8; 8] = b"QFSJRNL1";
 const INODE_COUNT: usize = 32;
 const INODE_BYTES: usize = 64;
 const MAX_NAME_LEN: usize = 32;
-const MAX_DIRECT_BLOCKS: usize = 12;
-pub(crate) const MAX_FILE_BYTES: usize = MAX_DIRECT_BLOCKS * SECTOR_SIZE;
+const MAX_DIRECT_BLOCKS: usize = 11;
+const INDIRECT_POINTERS: usize = SECTOR_SIZE / 2;
+const MAX_FILE_BLOCKS: usize = MAX_DIRECT_BLOCKS + INDIRECT_POINTERS;
+pub(crate) const MAX_FILE_BYTES: usize = MAX_FILE_BLOCKS * SECTOR_SIZE;
 
 const KIND_FREE: u8 = 0;
 const KIND_FILE: u8 = 1;
@@ -68,6 +70,7 @@ struct Inode {
     size: u32,
     name: [u8; MAX_NAME_LEN],
     blocks: [u16; MAX_DIRECT_BLOCKS],
+    indirect: u16,
 }
 
 impl Inode {
@@ -78,6 +81,7 @@ impl Inode {
         size: 0,
         name: [0; MAX_NAME_LEN],
         blocks: [0; MAX_DIRECT_BLOCKS],
+        indirect: 0,
     };
 
     fn name_bytes(&self) -> &[u8] {
@@ -95,6 +99,7 @@ impl Inode {
             let off = 40 + i * 2;
             out[off..off + 2].copy_from_slice(&blk.to_le_bytes());
         }
+        out[62..64].copy_from_slice(&self.indirect.to_le_bytes());
     }
 
     fn decode(raw: &[u8; INODE_BYTES]) -> Self {
@@ -105,6 +110,7 @@ impl Inode {
             let off = 40 + i * 2;
             *dst = u16::from_le_bytes([raw[off], raw[off + 1]]);
         }
+        let indirect = u16::from_le_bytes([raw[62], raw[63]]);
         Self {
             kind: raw[0],
             parent: raw[1],
@@ -112,6 +118,7 @@ impl Inode {
             size: u32::from_le_bytes([raw[4], raw[5], raw[6], raw[7]]),
             name,
             blocks,
+            indirect,
         }
     }
 }
@@ -415,6 +422,26 @@ impl QianFs {
         Ok(())
     }
 
+    fn free_inode_blocks(&mut self, disk: &mut impl BlockStore, inode: &Inode) -> Result<(), i64> {
+        for &old_blk in &inode.blocks {
+            if old_blk != 0 {
+                self.free_block(old_blk);
+            }
+        }
+        if inode.indirect != 0 {
+            let mut ind = [0u8; SECTOR_SIZE];
+            disk.read_sector(u64::from(inode.indirect), &mut ind)?;
+            for pair in ind.as_chunks::<2>().0 {
+                let lba = u16::from_le_bytes(*pair);
+                if lba != 0 {
+                    self.free_block(lba);
+                }
+            }
+            self.free_block(inode.indirect);
+        }
+        Ok(())
+    }
+
     pub(crate) fn write_file(
         &mut self,
         disk: &mut impl BlockStore,
@@ -443,9 +470,15 @@ impl QianFs {
         let old_seq = self.journal_seq;
 
         let needed = data.len().div_ceil(SECTOR_SIZE);
+        let direct_count = needed.min(MAX_DIRECT_BLOCKS);
+        let indirect_count = needed.saturating_sub(MAX_DIRECT_BLOCKS);
+
         let mut new_blocks = [0u16; MAX_DIRECT_BLOCKS];
-        // Allocate new blocks first (copy-on-write style) so old blocks remain intact on error.
-        for blk in new_blocks.iter_mut().take(needed) {
+        let mut indirect_lba = 0u16;
+        let mut indirect_ptrs = Vec::with_capacity(indirect_count);
+
+        // Allocate all new blocks first (copy-on-write) so old blocks remain intact on failure.
+        for blk in new_blocks.iter_mut().take(direct_count) {
             match self.alloc_block() {
                 Ok(lba) => *blk = lba,
                 Err(err) => {
@@ -454,12 +487,30 @@ impl QianFs {
                 }
             }
         }
-        // Release old blocks in the updated bitmap (atomic with commit).
-        if existing {
-            for &old_blk in &old_inode.blocks {
-                if old_blk != 0 {
-                    self.free_block(old_blk);
+        if indirect_count > 0 {
+            match self.alloc_block() {
+                Ok(lba) => indirect_lba = lba,
+                Err(err) => {
+                    self.bitmap = old_bitmap;
+                    return Err(err);
                 }
+            }
+            for _ in 0..indirect_count {
+                match self.alloc_block() {
+                    Ok(lba) => indirect_ptrs.push(lba),
+                    Err(err) => {
+                        self.bitmap = old_bitmap;
+                        return Err(err);
+                    }
+                }
+            }
+        }
+
+        // Release old blocks (including any previous single-indirect block) in updated bitmap.
+        if existing {
+            if let Err(err) = self.free_inode_blocks(disk, &old_inode) {
+                self.bitmap = old_bitmap;
+                return Err(err);
             }
         }
 
@@ -470,17 +521,51 @@ impl QianFs {
         inode.name[..name.len()].copy_from_slice(name);
         inode.size = data.len() as u32;
         inode.blocks = new_blocks;
+        inode.indirect = indirect_lba;
         self.inodes[idx] = inode;
         self.journal_seq += 1;
 
         let mut tx = JournalTx::new();
-        for (i, &lba) in new_blocks.iter().take(needed).enumerate() {
-            let mut sec = [0u8; SECTOR_SIZE];
-            let start = i * SECTOR_SIZE;
-            let end = (start + SECTOR_SIZE).min(data.len());
-            sec[..end - start].copy_from_slice(&data[start..end]);
-            tx.stage(u64::from(lba), sec)?;
+        if indirect_count == 0 {
+            // Small file (<= 11 blocks): full data + metadata redo journal commit.
+            for (i, &lba) in new_blocks.iter().take(direct_count).enumerate() {
+                let mut sec = [0u8; SECTOR_SIZE];
+                let start = i * SECTOR_SIZE;
+                let end = (start + SECTOR_SIZE).min(data.len());
+                sec[..end - start].copy_from_slice(&data[start..end]);
+                tx.stage(u64::from(lba), sec)?;
+            }
+        } else {
+            // Large file (> 11 blocks, single-indirect): ordered-data write to unreferenced
+            // COW blocks + flush barrier before atomic metadata redo journal commit.
+            let mut write_ordered = || -> Result<(), i64> {
+                for (i, &lba) in new_blocks.iter().take(direct_count).enumerate() {
+                    let mut sec = [0u8; SECTOR_SIZE];
+                    let start = i * SECTOR_SIZE;
+                    let end = (start + SECTOR_SIZE).min(data.len());
+                    sec[..end - start].copy_from_slice(&data[start..end]);
+                    disk.write_sector(u64::from(lba), &sec)?;
+                }
+                let mut ind_sec = [0u8; SECTOR_SIZE];
+                for (j, &lba) in indirect_ptrs.iter().enumerate() {
+                    ind_sec[j * 2..j * 2 + 2].copy_from_slice(&lba.to_le_bytes());
+                    let mut sec = [0u8; SECTOR_SIZE];
+                    let start = (MAX_DIRECT_BLOCKS + j) * SECTOR_SIZE;
+                    let end = (start + SECTOR_SIZE).min(data.len());
+                    sec[..end - start].copy_from_slice(&data[start..end]);
+                    disk.write_sector(u64::from(lba), &sec)?;
+                }
+                disk.write_sector(u64::from(indirect_lba), &ind_sec)?;
+                disk.flush()
+            };
+            if let Err(err) = write_ordered() {
+                self.inodes[idx] = old_inode;
+                self.bitmap = old_bitmap;
+                self.journal_seq = old_seq;
+                return Err(err);
+            }
         }
+
         tx.stage(SUPER_LBA, self.encode_superblock())?;
         tx.stage(
             INODE_START_LBA + (idx / 8) as u64,
@@ -495,6 +580,18 @@ impl QianFs {
             return Err(err);
         }
         Ok(data.len())
+    }
+
+    pub(crate) fn file_size(&self, path: &str) -> Result<usize, i64> {
+        if !self.mounted {
+            return Err(EIO);
+        }
+        let idx = self.resolve(path)?;
+        let inode = &self.inodes[idx];
+        if inode.kind != KIND_FILE {
+            return Err(EISDIR);
+        }
+        Ok(inode.size as usize)
     }
 
     pub(crate) fn read_file(
@@ -526,6 +623,26 @@ impl QianFs {
             copied += take;
             block_idx += 1;
         }
+        if copied < total {
+            if inode.indirect == 0 {
+                return Err(EIO);
+            }
+            let mut ind = [0u8; SECTOR_SIZE];
+            disk.read_sector(u64::from(inode.indirect), &mut ind)?;
+            let mut ind_idx = 0usize;
+            while copied < total && ind_idx < INDIRECT_POINTERS {
+                let lba = u16::from_le_bytes([ind[ind_idx * 2], ind[ind_idx * 2 + 1]]);
+                if lba == 0 {
+                    return Err(EIO);
+                }
+                let mut sec = [0u8; SECTOR_SIZE];
+                disk.read_sector(u64::from(lba), &mut sec)?;
+                let take = (total - copied).min(SECTOR_SIZE);
+                out[copied..copied + take].copy_from_slice(&sec[..take]);
+                copied += take;
+                ind_idx += 1;
+            }
+        }
         Ok(copied)
     }
 
@@ -551,10 +668,9 @@ impl QianFs {
         let old_bitmap = self.bitmap;
         let old_seq = self.journal_seq;
 
-        for &blk in &old_inode.blocks {
-            if blk != 0 {
-                self.free_block(blk);
-            }
+        if let Err(err) = self.free_inode_blocks(disk, &old_inode) {
+            self.bitmap = old_bitmap;
+            return Err(err);
         }
         self.inodes[idx] = Inode::EMPTY;
         self.journal_seq += 1;
@@ -744,6 +860,19 @@ pub(crate) fn read_file(path: &str, out: &mut [u8]) -> Result<usize, i64> {
 }
 
 #[cfg(not(test))]
+pub(crate) fn read_file_vec(path: &str) -> Result<Vec<u8>, i64> {
+    let fs = QFS_STATE.lock();
+    let size = fs.file_size(path)?;
+    let mut buf = vec![0u8; size];
+    if size > 0 {
+        let mut store = VirtioStore;
+        let n = fs.read_file(&mut store, path, &mut buf)?;
+        buf.truncate(n);
+    }
+    Ok(buf)
+}
+
+#[cfg(not(test))]
 pub(crate) fn unlink(path: &str) -> Result<(), i64> {
     let mut fs = QFS_STATE.lock();
     let mut store = VirtioStore;
@@ -874,5 +1003,50 @@ mod tests {
             .read_file(&mut disk, "/note.txt", &mut buf)
             .unwrap();
         assert_eq!(&buf[..n], b"NEW-COMMITTED");
+    }
+
+    #[test]
+    fn supports_large_single_indirect_files_with_ordered_journaling_and_cleanup() {
+        let mut disk = MockDisk::new(256);
+        let mut fs = QianFs::new();
+        assert_eq!(fs.mount(&mut disk, true), Ok(0));
+
+        // 10 KiB = 20 sectors (11 direct + 9 via single-indirect block + 1 indirect block = 21 blocks).
+        let payload: Vec<u8> = (0..10_240).map(|i| ((i * 31 + 7) & 0xff) as u8).collect();
+        assert_eq!(
+            fs.write_file(&mut disk, "/big.bin", &payload),
+            Ok(payload.len())
+        );
+
+        let mut fs2 = QianFs::new();
+        assert_eq!(fs2.mount(&mut disk, false), Ok(0));
+        assert_eq!(fs2.file_size("/big.bin"), Ok(payload.len()));
+        let mut read_back = vec![0u8; payload.len() + 64];
+        let n = fs2
+            .read_file(&mut disk, "/big.bin", &mut read_back)
+            .unwrap();
+        assert_eq!(n, payload.len());
+        assert_eq!(&read_back[..n], payload.as_slice());
+
+        // Verify crash right after ordered data+indirect write + metadata journal commit replays cleanly.
+        let payload2: Vec<u8> = (0..8_192).map(|i| ((i * 13 + 3) & 0xff) as u8).collect();
+        // Ordered writes: 16 data + 1 indirect = 17; journal payload (super+inode+bitmap) = 3; header = 1 -> 21 writes.
+        disk.writes = 0;
+        disk.fail_after_writes = Some(21);
+        assert_eq!(fs2.write_file(&mut disk, "/big.bin", &payload2), Err(EIO));
+
+        disk.fail_after_writes = None;
+        let mut fs3 = QianFs::new();
+        assert_eq!(fs3.mount(&mut disk, false), Ok(1));
+        let mut read_back2 = vec![0u8; payload2.len()];
+        let n2 = fs3
+            .read_file(&mut disk, "/big.bin", &mut read_back2)
+            .unwrap();
+        assert_eq!(n2, payload2.len());
+        assert_eq!(read_back2, payload2);
+
+        // Unlink must free all direct, indirect-referenced, and indirect blocks (bitmap returns to all-zero).
+        assert_eq!(fs3.unlink(&mut disk, "/big.bin"), Ok(()));
+        assert!(fs3.bitmap.iter().all(|&b| b == 0));
     }
 }
