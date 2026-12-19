@@ -264,6 +264,7 @@ extern "C" fn qian_interrupt_dispatch(
         0xff => return false,
         32 => {
             let tick = TICKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);
+            crate::speaker::on_tick(tick);
             outb(PIC_MASTER_COMMAND, 0x20);
             #[cfg(smp_scheduler_lab)]
             if LOCAL_TIMER.load(Ordering::Acquire) {

@@ -213,6 +213,18 @@ fn generates_division_function_calls_and_recursion_for_both_targets() {
     assert!(qianos.contains("call qian_fn_"));
     assert!(qianos.contains("qian_os_entry.division_by_zero"));
     assert!(qianos.contains("qian_os_entry.call_depth_exceeded"));
+
+    success(fixture.cli(&[
+        "native",
+        "sample.qian",
+        "-o",
+        "sample.asm",
+        "--target",
+        "qian-os-elf",
+    ]));
+    let qianos_elf = fs::read_to_string(fixture.dir.join("sample.asm")).unwrap();
+    assert!(qianos_elf.contains("global _start\n\nsection .text\n_start:\nqian_os_entry:"));
+    assert!(qianos_elf.contains("call qian_fn_"));
 }
 
 #[cfg(all(target_os = "linux", target_arch = "x86_64"))]

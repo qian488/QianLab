@@ -6,33 +6,12 @@ use qian_vm::{
     SCREEN_WIDTH,
 };
 
-use crate::{halt, idle, inb, interrupts, outb, screen, Serial};
+use crate::{halt, idle, interrupts, screen, speaker, Serial};
 
 const CARTRIDGE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/cartridge.qbc"));
 const REPLAY: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/replay.bin"));
 const SAVE: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/save.bin"));
 const TICKS_PER_FRAME: u64 = 10; // 100 Hz PIT, 10 Hz console.
-const PIT_HZ: u32 = 1_193_182;
-
-fn speaker_play(freq: u16) {
-    if freq < 20 {
-        speaker_stop();
-        return;
-    }
-    let divisor = (PIT_HZ / u32::from(freq)).clamp(1, 0xffff) as u16;
-    outb(0x43, 0xb6);
-    outb(0x42, (divisor & 0xff) as u8);
-    outb(0x42, (divisor >> 8) as u8);
-    let gate = inb(0x61);
-    if gate & 0x03 != 0x03 {
-        outb(0x61, gate | 0x03);
-    }
-}
-
-fn speaker_stop() {
-    let gate = inb(0x61);
-    outb(0x61, gate & !0x03);
-}
 
 pub fn boot() -> Result<(), VmError> {
     if CARTRIDGE.is_empty() {
@@ -59,17 +38,12 @@ pub fn boot() -> Result<(), VmError> {
     let mut pixels = [0; SCREEN_WIDTH as usize * SCREEN_HEIGHT as usize];
     let mut last_buttons = None;
     let mut last_tick = None;
-    let mut speaker_until: Option<u64> = None;
     screen::console_palette();
     writeln!(Serial, "console: ready keyboard=arrows/WASD+Space").ok();
     loop {
         let buttons = if REPLAY.is_empty() {
             if let Some(start) = last_tick {
                 while interrupts::ticks().wrapping_sub(start) < TICKS_PER_FRAME {
-                    if speaker_until.is_some_and(|until| interrupts::ticks() >= until) {
-                        speaker_stop();
-                        speaker_until = None;
-                    }
                     idle();
                 }
             }
@@ -99,12 +73,9 @@ pub fn boot() -> Result<(), VmError> {
                     DisplayCommand::Tone { freq, duration_ms } => {
                         if REPLAY.is_empty() {
                             if freq > 0 {
-                                speaker_play(freq);
-                                let ticks = u64::from(duration_ms).div_ceil(10).max(1);
-                                speaker_until = Some(interrupts::ticks().saturating_add(ticks));
+                                speaker::play_timed(freq, duration_ms);
                             } else {
-                                speaker_stop();
-                                speaker_until = None;
+                                speaker::stop();
                             }
                         } else if freq > 0 {
                             writeln!(Serial, "console: tone freq={freq} ms={duration_ms}").ok();
@@ -139,7 +110,7 @@ pub fn boot() -> Result<(), VmError> {
                         "cartridge stopped before the replay finished".into(),
                     ));
                 }
-                speaker_stop();
+                speaker::stop();
                 writeln!(Serial, "console: cartridge stopped").ok();
                 halt();
             }

@@ -26,6 +26,7 @@ mod scheduler;
 mod screen;
 #[cfg(smp_lab)]
 mod smp;
+mod speaker;
 mod spin;
 mod user;
 mod vmem;

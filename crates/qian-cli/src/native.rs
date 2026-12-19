@@ -4,13 +4,20 @@ use std::collections::VecDeque;
 use std::fmt::Write;
 use std::fs;
 
-pub const USAGE: &str = "qian native <file.qian> -o <file.asm> [--target qian-os]";
+pub const USAGE: &str = "qian native <file.qian> -o <file.asm> [--target qian-os|qian-os-elf]";
 const QIAN_OS_STACK_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
 enum Target {
     Linux,
     QianOs,
+    QianOsElf,
+}
+
+impl Target {
+    fn is_qian_os(self) -> bool {
+        matches!(self, Self::QianOs | Self::QianOsElf)
+    }
 }
 
 pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), (i32, String)> {
@@ -23,10 +30,11 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), (i32, String)> 
             "-o" if out.is_none() => out = Some(args.next().ok_or_else(usage_error)?),
             "--target" if target == Target::Linux => {
                 let name = args.next().ok_or_else(usage_error)?;
-                if name != "qian-os" {
-                    return Err((2, format!("unknown native target `{name}`")));
-                }
-                target = Target::QianOs;
+                target = match name.as_str() {
+                    "qian-os" => Target::QianOs,
+                    "qian-os-elf" => Target::QianOsElf,
+                    _ => return Err((2, format!("unknown native target `{name}`"))),
+                };
             }
             _ if source.is_none() && !argument.starts_with('-') => source = Some(argument),
             _ => return Err(usage_error()),
@@ -518,7 +526,7 @@ fn compute_frame_bytes(
         .and_then(|bytes| bytes.checked_next_multiple_of(16))
         .filter(|&bytes| i32::try_from(bytes).is_ok())
         .ok_or_else(|| native_error(debug, 0, "stack frame is too large"))?;
-    if target == Target::QianOs && frame_bytes > QIAN_OS_STACK_BYTES {
+    if target.is_qian_os() && frame_bytes > QIAN_OS_STACK_BYTES {
         return Err(native_error(
             debug,
             0,
@@ -611,7 +619,7 @@ fn lower_program(
     };
     let entry_label = match target {
         Target::Linux => "main",
-        Target::QianOs => "qian_os_entry",
+        Target::QianOs | Target::QianOsElf => "qian_os_entry",
     };
 
     let mut assembly = String::from(match target {
@@ -631,6 +639,15 @@ fn lower_program(
             "bits 64\n",
             "default rel\n\n",
             "section .text\n",
+            "qian_os_entry:\n",
+        ),
+        Target::QianOsElf => concat!(
+            "; Qian native x86-64, QianOS ring 3 ELF64\n",
+            "bits 64\n",
+            "default rel\n",
+            "global _start\n\n",
+            "section .text\n",
+            "_start:\n",
             "qian_os_entry:\n",
         ),
     });
@@ -656,7 +673,7 @@ fn lower_program(
                 )
                 .unwrap();
             }
-            Target::QianOs => {
+            Target::QianOs | Target::QianOsElf => {
                 writeln!(
                     assembly,
                     concat!(
@@ -703,8 +720,8 @@ fn lower_program(
     assembly.push_str(match (target, has_calls) {
         (Target::Linux, false) => LINUX_EXIT_SIMPLE,
         (Target::Linux, true) => LINUX_EXIT_CALLS,
-        (Target::QianOs, false) => QIAN_OS_EXIT_SIMPLE,
-        (Target::QianOs, true) => QIAN_OS_EXIT_CALLS,
+        (Target::QianOs | Target::QianOsElf, false) => QIAN_OS_EXIT_SIMPLE,
+        (Target::QianOs | Target::QianOsElf, true) => QIAN_OS_EXIT_CALLS,
     });
 
     let trap_prefix = entry_label;
@@ -715,7 +732,7 @@ fn lower_program(
             compute_frame_bytes(analysis.locals, analysis.max_stack_depth, fn_dbg, target)?;
         writeln!(assembly, "\n; function {}\nqian_fn_{index}:", function.name).unwrap();
         assembly.push_str("    push rbp\n    mov rbp, rsp\n");
-        if target == Target::QianOs {
+        if target.is_qian_os() {
             writeln!(
                 assembly,
                 "    lea rax, [rsp - {frame_bytes}]\n    cmp rax, r14\n    jb {trap_prefix}.call_depth_exceeded"
@@ -1072,7 +1089,7 @@ fn emit(
                 "    sub r13, 1\n    js {trap_prefix}.call_depth_exceeded"
             )
             .unwrap();
-            if target == Target::QianOs {
+            if target.is_qian_os() {
                 let needed = aligned_args + 16;
                 writeln!(
                     assembly,

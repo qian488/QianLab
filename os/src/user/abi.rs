@@ -7,7 +7,7 @@ use crate::files::{FileRead, EBADF};
 use crate::memory::Memory;
 use crate::pipe::{self, End, Operation, Request};
 use crate::vmem;
-use crate::{interrupts, Serial};
+use crate::{interrupts, screen, speaker, Serial};
 
 use super::{
     Context, Outcome, RunState, MAX_PROGRAM_PATH, SAVED_R10, SAVED_R8, SAVED_R9, SAVED_RAX,
@@ -521,6 +521,78 @@ pub(super) fn dispatch_syscall(frame: &mut Context, state: &mut RunState) -> boo
             );
         }
         39 => interrupts::ticks() as i64,
+        48 if state.process_calls => {
+            let memory = unsafe { &*state.memory };
+            let length = frame.registers[SAVED_RSI];
+            match length {
+                640 => {
+                    let mut pixels = [0u8; 640];
+                    if memory
+                        .copy_from_user(state.root, argument, &mut pixels)
+                        .is_err()
+                    {
+                        -14
+                    } else if pixels.iter().any(|&color| color >= 16) {
+                        -22
+                    } else {
+                        screen::ensure_console_palette();
+                        screen::show_console(&pixels);
+                        0
+                    }
+                }
+                4096 => {
+                    let mut pixels = alloc::vec![0u8; 4096];
+                    if memory
+                        .copy_from_user(state.root, argument, &mut pixels)
+                        .is_err()
+                    {
+                        -14
+                    } else if pixels.iter().any(|&color| color >= 16) {
+                        -22
+                    } else {
+                        screen::ensure_console_palette();
+                        let array: &[u8; 4096] = pixels.as_slice().try_into().unwrap();
+                        screen::show_raster64(array);
+                        0
+                    }
+                }
+                _ => -22,
+            }
+        }
+        49 => i64::from(interrupts::buttons()),
+        50 if state.process_calls => {
+            let duration = frame.registers[SAVED_RSI];
+            if argument == 0 {
+                speaker::stop();
+                0
+            } else if (20..=4000).contains(&argument) && (1..=1000).contains(&duration) {
+                speaker::play_timed(argument as u16, duration as u16);
+                0
+            } else {
+                -22
+            }
+        }
+        51 if state.process_calls => {
+            let length = frame.registers[SAVED_RSI];
+            if length == 0 {
+                0
+            } else if length > 256 {
+                -22
+            } else {
+                let memory = unsafe { &*state.memory };
+                let mut buffer = [0u8; 256];
+                let slice = &mut buffer[..length as usize];
+                if memory.copy_from_user(state.root, argument, slice).is_err() {
+                    -14
+                } else if let Ok(text) = core::str::from_utf8(slice) {
+                    Serial.write_str(text).ok();
+                    length as i64
+                } else {
+                    -22
+                }
+            }
+        }
+        52 if state.process_calls => interrupts::key().map_or(-11, i64::from),
         #[cfg(smp_performance_lab)]
         63 if state.process_calls && crate::smp::performance::enabled() => {
             return state.stop_at_syscall(
