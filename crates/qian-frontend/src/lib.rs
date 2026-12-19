@@ -48,6 +48,10 @@ enum TokenKind {
     If,
     Else,
     While,
+    For,
+    In,
+    Break,
+    Continue,
     Return,
     True,
     False,
@@ -56,6 +60,14 @@ enum TokenKind {
     Minus,
     Star,
     Slash,
+    Percent,
+    PlusEqual,
+    MinusEqual,
+    StarEqual,
+    SlashEqual,
+    PercentEqual,
+    AmpAmp,
+    PipePipe,
     Bang,
     Equal,
     EqualEqual,
@@ -64,6 +76,8 @@ enum TokenKind {
     LessEqual,
     Greater,
     GreaterEqual,
+    DotDot,
+    DotDotEqual,
     LeftParen,
     RightParen,
     LeftBrace,
@@ -110,6 +124,31 @@ fn lex(source: &str) -> Result<Vec<Token>, FrontendError> {
             continue;
         }
         if c.is_ascii_digit() {
+            if c == '0' && i + 1 < chars.len() && (chars[i + 1] == 'x' || chars[i + 1] == 'X') {
+                i += 2;
+                col += 2;
+                let start = i;
+                while i < chars.len() && chars[i].is_ascii_hexdigit() {
+                    i += 1;
+                    col += 1;
+                }
+                if i == start {
+                    return Err(FrontendError {
+                        message: "invalid integer".into(),
+                        span,
+                    });
+                }
+                let text: String = chars[start..i].iter().collect();
+                let n = i64::from_str_radix(&text, 16).map_err(|_| FrontendError {
+                    message: "invalid integer".into(),
+                    span,
+                })?;
+                tokens.push(Token {
+                    kind: TokenKind::Number(n),
+                    span,
+                });
+                continue;
+            }
             let start = i;
             while i < chars.len() && chars[i].is_ascii_digit() {
                 i += 1;
@@ -139,6 +178,10 @@ fn lex(source: &str) -> Result<Vec<Token>, FrontendError> {
                 "if" => TokenKind::If,
                 "else" => TokenKind::Else,
                 "while" => TokenKind::While,
+                "for" => TokenKind::For,
+                "in" => TokenKind::In,
+                "break" => TokenKind::Break,
+                "continue" => TokenKind::Continue,
                 "return" => TokenKind::Return,
                 "true" => TokenKind::True,
                 "false" => TokenKind::False,
@@ -213,12 +256,24 @@ fn lex(source: &str) -> Result<Vec<Token>, FrontendError> {
             ']' => (TokenKind::RightBracket, 1),
             ',' => (TokenKind::Comma, 1),
             ':' => (TokenKind::Colon, 1),
+            '.' if i + 2 < chars.len() && chars[i + 1] == '.' && chars[i + 2] == '=' => {
+                (TokenKind::DotDotEqual, 3)
+            }
+            '.' if i + 1 < chars.len() && chars[i + 1] == '.' => (TokenKind::DotDot, 2),
             '.' => (TokenKind::Dot, 1),
             ';' => (TokenKind::Semicolon, 1),
+            '+' if i + 1 < chars.len() && chars[i + 1] == '=' => (TokenKind::PlusEqual, 2),
             '+' => (TokenKind::Plus, 1),
+            '-' if i + 1 < chars.len() && chars[i + 1] == '=' => (TokenKind::MinusEqual, 2),
             '-' => (TokenKind::Minus, 1),
+            '*' if i + 1 < chars.len() && chars[i + 1] == '=' => (TokenKind::StarEqual, 2),
             '*' => (TokenKind::Star, 1),
+            '/' if i + 1 < chars.len() && chars[i + 1] == '=' => (TokenKind::SlashEqual, 2),
             '/' => (TokenKind::Slash, 1),
+            '%' if i + 1 < chars.len() && chars[i + 1] == '=' => (TokenKind::PercentEqual, 2),
+            '%' => (TokenKind::Percent, 1),
+            '&' if i + 1 < chars.len() && chars[i + 1] == '&' => (TokenKind::AmpAmp, 2),
+            '|' if i + 1 < chars.len() && chars[i + 1] == '|' => (TokenKind::PipePipe, 2),
             '!' if i + 1 < chars.len() && chars[i + 1] == '=' => (TokenKind::BangEqual, 2),
             '!' => (TokenKind::Bang, 1),
             '=' if i + 1 < chars.len() && chars[i + 1] == '=' => (TokenKind::EqualEqual, 2),
@@ -281,6 +336,26 @@ pub enum Stmt {
         condition: Expr,
         body: Vec<Declaration>,
     },
+    ForRange {
+        name: String,
+        start: Expr,
+        end: Expr,
+        inclusive: bool,
+        body: Vec<Declaration>,
+        span: Span,
+    },
+    ForEach {
+        name: String,
+        iterable: Expr,
+        body: Vec<Declaration>,
+        span: Span,
+    },
+    Break {
+        span: Span,
+    },
+    Continue {
+        span: Span,
+    },
     Return {
         expression: Option<Expr>,
         span: Span,
@@ -302,8 +377,21 @@ pub enum Expr {
         value: Box<Expr>,
         span: Span,
     },
+    IndexAssign {
+        name: String,
+        index: Box<Expr>,
+        value: Box<Expr>,
+        property: bool,
+        span: Span,
+    },
     Unary {
         op: UnaryOp,
+        right: Box<Expr>,
+        span: Span,
+    },
+    Logical {
+        left: Box<Expr>,
+        op: LogicalOp,
         right: Box<Expr>,
         span: Span,
     },
@@ -329,6 +417,7 @@ pub enum Expr {
     Index {
         value: Box<Expr>,
         index: Box<Expr>,
+        property: bool,
         span: Span,
     },
 }
@@ -338,11 +427,17 @@ pub enum UnaryOp {
     Not,
 }
 #[derive(Clone, Copy, Debug, PartialEq)]
+pub enum LogicalOp {
+    And,
+    Or,
+}
+#[derive(Clone, Copy, Debug, PartialEq)]
 pub enum BinaryOp {
     Add,
     Sub,
     Mul,
     Div,
+    Mod,
     Eq,
     Ne,
     Lt,
@@ -356,7 +451,9 @@ fn expr_span(expression: &Expr) -> Span {
         Expr::Literal { span, .. }
         | Expr::Variable { span, .. }
         | Expr::Assign { span, .. }
+        | Expr::IndexAssign { span, .. }
         | Expr::Unary { span, .. }
+        | Expr::Logical { span, .. }
         | Expr::Binary { span, .. }
         | Expr::Call { span, .. }
         | Expr::Array { span, .. }
@@ -476,7 +573,11 @@ impl Parser {
             let condition = self.expression()?;
             let then_branch = self.block()?;
             let else_branch = if self.match_kind(&TokenKind::Else) {
-                Some(self.block()?)
+                if self.check(&TokenKind::If) {
+                    Some(vec![Declaration::Statement(self.statement()?)])
+                } else {
+                    Some(self.block()?)
+                }
             } else {
                 None
             };
@@ -490,6 +591,55 @@ impl Parser {
             let condition = self.expression()?;
             let body = self.block()?;
             return Ok(Stmt::While { condition, body });
+        }
+        if self.match_kind(&TokenKind::For) {
+            let tok = self.advance().clone();
+            let TokenKind::Ident(name) = tok.kind else {
+                return self.error(tok.span, "expected loop variable after `for`");
+            };
+            self.consume(&TokenKind::In, "expected `in` after loop variable")?;
+            let first = self.expression()?;
+            if self.match_kind(&TokenKind::DotDot) {
+                let end = self.expression()?;
+                let body = self.block()?;
+                return Ok(Stmt::ForRange {
+                    name,
+                    start: first,
+                    end,
+                    inclusive: false,
+                    body,
+                    span: tok.span,
+                });
+            }
+            if self.match_kind(&TokenKind::DotDotEqual) {
+                let end = self.expression()?;
+                let body = self.block()?;
+                return Ok(Stmt::ForRange {
+                    name,
+                    start: first,
+                    end,
+                    inclusive: true,
+                    body,
+                    span: tok.span,
+                });
+            }
+            let body = self.block()?;
+            return Ok(Stmt::ForEach {
+                name,
+                iterable: first,
+                body,
+                span: tok.span,
+            });
+        }
+        if self.match_kind(&TokenKind::Break) {
+            let span = self.previous().span;
+            self.consume(&TokenKind::Semicolon, "expected `;` after `break`")?;
+            return Ok(Stmt::Break { span });
+        }
+        if self.match_kind(&TokenKind::Continue) {
+            let span = self.previous().span;
+            self.consume(&TokenKind::Semicolon, "expected `;` after `continue`")?;
+            return Ok(Stmt::Continue { span });
         }
         if self.match_kind(&TokenKind::Return) {
             let span = self.previous().span;
@@ -524,20 +674,112 @@ impl Parser {
         self.assignment()
     }
     fn assignment(&mut self) -> Result<Expr, FrontendError> {
-        let expr = self.equality()?;
-        if self.match_kind(&TokenKind::Equal) {
+        let expr = self.logical_or()?;
+        let compound = match &self.peek().kind {
+            TokenKind::Equal => Some(None),
+            TokenKind::PlusEqual => Some(Some(BinaryOp::Add)),
+            TokenKind::MinusEqual => Some(Some(BinaryOp::Sub)),
+            TokenKind::StarEqual => Some(Some(BinaryOp::Mul)),
+            TokenKind::SlashEqual => Some(Some(BinaryOp::Div)),
+            TokenKind::PercentEqual => Some(Some(BinaryOp::Mod)),
+            _ => None,
+        };
+        if let Some(op) = compound {
+            self.advance();
             let target_span = expr_span(&expr);
             let value = self.assignment()?;
-            if let Expr::Variable { name, span } = expr {
-                return Ok(Expr::Assign {
-                    name,
-                    value: Box::new(value),
+            match expr {
+                Expr::Variable { name, span } => {
+                    let rhs = match op {
+                        None => value,
+                        Some(binary) => Expr::Binary {
+                            left: Box::new(Expr::Variable {
+                                name: name.clone(),
+                                span,
+                            }),
+                            op: binary,
+                            right: Box::new(value),
+                            span,
+                        },
+                    };
+                    return Ok(Expr::Assign {
+                        name,
+                        value: Box::new(rhs),
+                        span,
+                    });
+                }
+                Expr::Index {
+                    value: receiver,
+                    index,
+                    property,
                     span,
-                });
+                } => {
+                    if let Expr::Variable { name, .. } = *receiver {
+                        let rhs = match op {
+                            None => value,
+                            Some(binary) if property => Expr::Binary {
+                                left: Box::new(Expr::Index {
+                                    value: Box::new(Expr::Variable {
+                                        name: name.clone(),
+                                        span,
+                                    }),
+                                    index: index.clone(),
+                                    property: true,
+                                    span,
+                                }),
+                                op: binary,
+                                right: Box::new(value),
+                                span,
+                            },
+                            Some(_) => {
+                                return self.error(
+                                    target_span,
+                                    "compound assignment is not supported on computed index",
+                                );
+                            }
+                        };
+                        return Ok(Expr::IndexAssign {
+                            name,
+                            index,
+                            value: Box::new(rhs),
+                            property,
+                            span,
+                        });
+                    }
+                    return self.error(target_span, "invalid assignment target");
+                }
+                _ => return self.error(target_span, "invalid assignment target"),
             }
-            return self.error(target_span, "invalid assignment target");
         }
         Ok(expr)
+    }
+    fn logical_or(&mut self) -> Result<Expr, FrontendError> {
+        let mut e = self.logical_and()?;
+        while self.match_kind(&TokenKind::PipePipe) {
+            let r = self.logical_and()?;
+            let span = expr_span(&e);
+            e = Expr::Logical {
+                left: Box::new(e),
+                op: LogicalOp::Or,
+                right: Box::new(r),
+                span,
+            };
+        }
+        Ok(e)
+    }
+    fn logical_and(&mut self) -> Result<Expr, FrontendError> {
+        let mut e = self.equality()?;
+        while self.match_kind(&TokenKind::AmpAmp) {
+            let r = self.equality()?;
+            let span = expr_span(&e);
+            e = Expr::Logical {
+                left: Box::new(e),
+                op: LogicalOp::And,
+                right: Box::new(r),
+                span,
+            };
+        }
+        Ok(e)
     }
     fn equality(&mut self) -> Result<Expr, FrontendError> {
         let mut e = self.comparison()?;
@@ -606,6 +848,7 @@ impl Parser {
             let op = match &self.peek().kind {
                 TokenKind::Star => BinaryOp::Mul,
                 TokenKind::Slash => BinaryOp::Div,
+                TokenKind::Percent => BinaryOp::Mod,
                 _ => break,
             };
             self.advance();
@@ -657,6 +900,7 @@ impl Parser {
                 e = Expr::Index {
                     value: Box::new(e),
                     index: Box::new(index),
+                    property: false,
                     span,
                 };
             } else if self.match_kind(&TokenKind::Dot) {
@@ -670,6 +914,7 @@ impl Parser {
                         value: Value::String(name),
                         span: token.span,
                     }),
+                    property: true,
                     span,
                 };
             } else {
@@ -807,11 +1052,17 @@ pub fn parse(source: &str) -> Result<Program, FrontendError> {
     Parser::new(lex(source)?).parse()
 }
 
+struct LoopContext {
+    breaks: Vec<usize>,
+    continues: Vec<usize>,
+}
+
 struct Builder<const DEBUG: bool> {
     name: String,
     params: Vec<String>,
     code: Vec<Instruction>,
     scopes: Vec<HashMap<String, Binding>>,
+    loops: Vec<LoopContext>,
     next_slot: usize,
     result_type: Option<ValueType>,
     debug: FunctionDebugInfo,
@@ -830,6 +1081,7 @@ impl<const DEBUG: bool> Builder<DEBUG> {
             params,
             code: Vec::new(),
             scopes: vec![HashMap::new()],
+            loops: Vec::new(),
             next_slot: 0,
             result_type,
             debug: FunctionDebugInfo::default(),
@@ -840,6 +1092,32 @@ impl<const DEBUG: bool> Builder<DEBUG> {
         self.code.push(instruction);
         if DEBUG {
             self.debug.spans.push(span);
+        }
+    }
+
+    fn alloc_temp(&mut self, label: &str) -> usize {
+        let slot = self.next_slot;
+        self.next_slot += 1;
+        if DEBUG {
+            self.debug.locals.push(format!("${label}"));
+        }
+        slot
+    }
+
+    fn push_loop(&mut self) {
+        self.loops.push(LoopContext {
+            breaks: Vec::new(),
+            continues: Vec::new(),
+        });
+    }
+
+    fn pop_loop(&mut self, continue_target: usize, break_target: usize) {
+        let context = self.loops.pop().expect("balanced loop stack");
+        for patch in context.continues {
+            self.code[patch] = Instruction::Jump(continue_target);
+        }
+        for patch in context.breaks {
+            self.code[patch] = Instruction::Jump(break_target);
         }
     }
 
@@ -1068,10 +1346,128 @@ impl<const DEBUG: bool> Compiler<DEBUG> {
                     Instruction::JumpIfFalse(usize::MAX),
                     Some(expr_span(condition)),
                 );
+                builder.push_loop();
                 self.compile_block(builder, body)?;
                 builder.emit(Instruction::Jump(start), None);
                 let end = builder.code.len();
                 builder.code[jump_if_false] = Instruction::JumpIfFalse(end);
+                builder.pop_loop(start, end);
+            }
+            Stmt::ForRange {
+                name,
+                start,
+                end,
+                inclusive,
+                body,
+                span,
+            } => {
+                builder.enter();
+                let start_kind = self.compile_expression(builder, start)?;
+                require_type(start_kind, &[ValueType::Number], expr_span(start))?;
+                let var_slot = builder.define(name.clone(), Some(ValueType::Number));
+                builder.emit(Instruction::Store(var_slot), Some(*span));
+
+                let end_kind = self.compile_expression(builder, end)?;
+                require_type(end_kind, &[ValueType::Number], expr_span(end))?;
+                let end_slot = builder.alloc_temp("for_end");
+                builder.emit(Instruction::Store(end_slot), None);
+
+                let cond_start = builder.code.len();
+                builder.emit(Instruction::Load(var_slot), Some(*span));
+                builder.emit(Instruction::Load(end_slot), None);
+                builder.emit(
+                    if *inclusive {
+                        Instruction::Le
+                    } else {
+                        Instruction::Lt
+                    },
+                    Some(*span),
+                );
+                let jump_if_false = builder.code.len();
+                builder.emit(Instruction::JumpIfFalse(usize::MAX), Some(*span));
+
+                builder.push_loop();
+                self.compile_block(builder, body)?;
+                let step_start = builder.code.len();
+                builder.emit(Instruction::Load(var_slot), None);
+                builder.emit(Instruction::Const(Value::Number(1)), None);
+                builder.emit(Instruction::Add, None);
+                builder.emit(Instruction::Store(var_slot), None);
+                builder.emit(Instruction::Jump(cond_start), None);
+                let loop_end = builder.code.len();
+                builder.code[jump_if_false] = Instruction::JumpIfFalse(loop_end);
+                builder.pop_loop(step_start, loop_end);
+                builder.leave();
+            }
+            Stmt::ForEach {
+                name,
+                iterable,
+                body,
+                span,
+            } => {
+                builder.enter();
+                let iter_kind = self.compile_expression(builder, iterable)?;
+                builder.enforce_type(iter_kind, Some(ValueType::Array), expr_span(iterable))?;
+                let arr_slot = builder.alloc_temp("for_arr");
+                builder.emit(Instruction::Store(arr_slot), None);
+
+                builder.emit(Instruction::Load(arr_slot), None);
+                builder.emit(Instruction::Builtin(Builtin::Len), None);
+                let len_slot = builder.alloc_temp("for_len");
+                builder.emit(Instruction::Store(len_slot), None);
+
+                builder.emit(Instruction::Const(Value::Number(0)), None);
+                let idx_slot = builder.alloc_temp("for_idx");
+                builder.emit(Instruction::Store(idx_slot), None);
+
+                let var_slot = builder.define(name.clone(), None);
+
+                let cond_start = builder.code.len();
+                builder.emit(Instruction::Load(idx_slot), Some(*span));
+                builder.emit(Instruction::Load(len_slot), None);
+                builder.emit(Instruction::Lt, Some(*span));
+                let jump_if_false = builder.code.len();
+                builder.emit(Instruction::JumpIfFalse(usize::MAX), Some(*span));
+
+                builder.emit(Instruction::Load(arr_slot), None);
+                builder.emit(Instruction::Load(idx_slot), None);
+                builder.emit(Instruction::Index, Some(*span));
+                builder.emit(Instruction::Store(var_slot), Some(*span));
+
+                builder.push_loop();
+                self.compile_block(builder, body)?;
+                let step_start = builder.code.len();
+                builder.emit(Instruction::Load(idx_slot), None);
+                builder.emit(Instruction::Const(Value::Number(1)), None);
+                builder.emit(Instruction::Add, None);
+                builder.emit(Instruction::Store(idx_slot), None);
+                builder.emit(Instruction::Jump(cond_start), None);
+                let loop_end = builder.code.len();
+                builder.code[jump_if_false] = Instruction::JumpIfFalse(loop_end);
+                builder.pop_loop(step_start, loop_end);
+                builder.leave();
+            }
+            Stmt::Break { span } => {
+                let Some(current) = builder.loops.last_mut() else {
+                    return Err(FrontendError {
+                        message: "`break` outside of loop".into(),
+                        span: *span,
+                    });
+                };
+                let patch = builder.code.len();
+                current.breaks.push(patch);
+                builder.emit(Instruction::Jump(usize::MAX), Some(*span));
+            }
+            Stmt::Continue { span } => {
+                let Some(current) = builder.loops.last_mut() else {
+                    return Err(FrontendError {
+                        message: "`continue` outside of loop".into(),
+                        span: *span,
+                    });
+                };
+                let patch = builder.code.len();
+                current.continues.push(patch);
+                builder.emit(Instruction::Jump(usize::MAX), Some(*span));
             }
         }
         Ok(())
@@ -1118,6 +1514,45 @@ impl<const DEBUG: bool> Compiler<DEBUG> {
                 builder.emit(Instruction::Load(binding.slot), Some(*span));
                 binding.annotation.or(kind)
             }
+            Expr::IndexAssign {
+                name,
+                index,
+                value,
+                property,
+                span,
+            } => {
+                let binding = builder.resolve(name).ok_or_else(|| FrontendError {
+                    message: format!("undefined variable `{}`", name),
+                    span: *span,
+                })?;
+                require_type(binding.annotation, &[Array, Object], *span)?;
+                builder.emit(Instruction::Load(binding.slot), Some(*span));
+                let key_kind = self.compile_expression(builder, index)?;
+                let use_object =
+                    *property || binding.annotation == Some(Object) || key_kind == Some(String);
+                if use_object {
+                    require_type(binding.annotation, &[Object], *span)?;
+                    require_type(key_kind, &[String], expr_span(index))?;
+                } else {
+                    require_type(binding.annotation, &[Array], *span)?;
+                    require_type(key_kind, &[Number], expr_span(index))?;
+                }
+                let val_kind = self.compile_expression(builder, value)?;
+                let val_temp = builder.alloc_temp("assign_val");
+                builder.emit(Instruction::Store(val_temp), None);
+                builder.emit(Instruction::Load(val_temp), None);
+                builder.emit(
+                    Instruction::Builtin(if use_object {
+                        Builtin::Set
+                    } else {
+                        Builtin::SetAt
+                    }),
+                    Some(*span),
+                );
+                builder.emit(Instruction::Store(binding.slot), Some(*span));
+                builder.emit(Instruction::Load(val_temp), Some(*span));
+                val_kind
+            }
             Expr::Unary { op, right, span } => {
                 let kind = self.compile_expression(builder, right)?;
                 let (instruction, result) = match op {
@@ -1129,6 +1564,54 @@ impl<const DEBUG: bool> Compiler<DEBUG> {
                 };
                 builder.emit(instruction, Some(*span));
                 Some(result)
+            }
+            Expr::Logical {
+                left,
+                op,
+                right,
+                span,
+            } => {
+                self.compile_expression(builder, left)?;
+                match op {
+                    LogicalOp::And => {
+                        let jump_false_1 = builder.code.len();
+                        builder.emit(Instruction::JumpIfFalse(usize::MAX), Some(*span));
+                        self.compile_expression(builder, right)?;
+                        let jump_false_2 = builder.code.len();
+                        builder.emit(Instruction::JumpIfFalse(usize::MAX), Some(*span));
+                        builder.emit(Instruction::Const(Value::Bool(true)), Some(*span));
+                        let jump_end = builder.code.len();
+                        builder.emit(Instruction::Jump(usize::MAX), None);
+                        let false_label = builder.code.len();
+                        builder.emit(Instruction::Const(Value::Bool(false)), Some(*span));
+                        let end = builder.code.len();
+                        builder.code[jump_false_1] = Instruction::JumpIfFalse(false_label);
+                        builder.code[jump_false_2] = Instruction::JumpIfFalse(false_label);
+                        builder.code[jump_end] = Instruction::Jump(end);
+                    }
+                    LogicalOp::Or => {
+                        let jump_right = builder.code.len();
+                        builder.emit(Instruction::JumpIfFalse(usize::MAX), Some(*span));
+                        builder.emit(Instruction::Const(Value::Bool(true)), Some(*span));
+                        let jump_end_1 = builder.code.len();
+                        builder.emit(Instruction::Jump(usize::MAX), None);
+                        let right_label = builder.code.len();
+                        self.compile_expression(builder, right)?;
+                        let jump_false = builder.code.len();
+                        builder.emit(Instruction::JumpIfFalse(usize::MAX), Some(*span));
+                        builder.emit(Instruction::Const(Value::Bool(true)), Some(*span));
+                        let jump_end_2 = builder.code.len();
+                        builder.emit(Instruction::Jump(usize::MAX), None);
+                        let false_label = builder.code.len();
+                        builder.emit(Instruction::Const(Value::Bool(false)), Some(*span));
+                        let end = builder.code.len();
+                        builder.code[jump_right] = Instruction::JumpIfFalse(right_label);
+                        builder.code[jump_false] = Instruction::JumpIfFalse(false_label);
+                        builder.code[jump_end_1] = Instruction::Jump(end);
+                        builder.code[jump_end_2] = Instruction::Jump(end);
+                    }
+                }
+                Some(Bool)
             }
             Expr::Binary {
                 left,
@@ -1142,20 +1625,38 @@ impl<const DEBUG: bool> Compiler<DEBUG> {
                     require_type(left_kind, &[Number], expr_span(left))?;
                     require_type(right_kind, &[Number], expr_span(right))?;
                 }
-                let (instruction, result) = match op {
-                    BinaryOp::Add => (Instruction::Add, Number),
-                    BinaryOp::Sub => (Instruction::Sub, Number),
-                    BinaryOp::Mul => (Instruction::Mul, Number),
-                    BinaryOp::Div => (Instruction::Div, Number),
-                    BinaryOp::Eq => (Instruction::Eq, Bool),
-                    BinaryOp::Ne => (Instruction::Ne, Bool),
-                    BinaryOp::Lt => (Instruction::Lt, Bool),
-                    BinaryOp::Le => (Instruction::Le, Bool),
-                    BinaryOp::Gt => (Instruction::Gt, Bool),
-                    BinaryOp::Ge => (Instruction::Ge, Bool),
-                };
-                builder.emit(instruction, Some(*span));
-                Some(result)
+                if *op == BinaryOp::Mod {
+                    // Lower `a % b` into `a - (a / b) * b` with temp slots so existing ISA 1/2
+                    // VMs and `qian native` execute modulo with zero bytecode format changes.
+                    let right_slot = builder.alloc_temp("mod_r");
+                    let left_slot = builder.alloc_temp("mod_l");
+                    builder.emit(Instruction::Store(right_slot), None);
+                    builder.emit(Instruction::Store(left_slot), None);
+                    builder.emit(Instruction::Load(left_slot), None);
+                    builder.emit(Instruction::Load(left_slot), None);
+                    builder.emit(Instruction::Load(right_slot), None);
+                    builder.emit(Instruction::Div, Some(*span));
+                    builder.emit(Instruction::Load(right_slot), None);
+                    builder.emit(Instruction::Mul, Some(*span));
+                    builder.emit(Instruction::Sub, Some(*span));
+                    Some(Number)
+                } else {
+                    let (instruction, result) = match op {
+                        BinaryOp::Add => (Instruction::Add, Number),
+                        BinaryOp::Sub => (Instruction::Sub, Number),
+                        BinaryOp::Mul => (Instruction::Mul, Number),
+                        BinaryOp::Div => (Instruction::Div, Number),
+                        BinaryOp::Mod => unreachable!(),
+                        BinaryOp::Eq => (Instruction::Eq, Bool),
+                        BinaryOp::Ne => (Instruction::Ne, Bool),
+                        BinaryOp::Lt => (Instruction::Lt, Bool),
+                        BinaryOp::Le => (Instruction::Le, Bool),
+                        BinaryOp::Gt => (Instruction::Gt, Bool),
+                        BinaryOp::Ge => (Instruction::Ge, Bool),
+                    };
+                    builder.emit(instruction, Some(*span));
+                    Some(result)
+                }
             }
             Expr::Call {
                 callee,
@@ -1187,7 +1688,9 @@ impl<const DEBUG: bool> Compiler<DEBUG> {
                 );
                 Some(Object)
             }
-            Expr::Index { value, index, span } => {
+            Expr::Index {
+                value, index, span, ..
+            } => {
                 let receiver = self.compile_expression(builder, value)?;
                 require_type(receiver, &[Array, Object], expr_span(value))?;
                 let key = self.compile_expression(builder, index)?;
@@ -1750,6 +2253,55 @@ mod tests {
                 },
                 DisplayCommand::Present,
             ]
+        );
+    }
+
+    #[test]
+    fn modern_qian_operators_control_flow_and_indexed_assignment() {
+        let vm = run(concat!(
+            "fn touch(label) { print(label); return true; }\n",
+            "let sum = 0;\n",
+            "for i in 1..=10 {\n",
+            "  if i % 2 == 0 { continue; }\n",
+            "  if i > 7 { break; }\n",
+            "  sum += i;\n",
+            "}\n",
+            "let arr = [10, 20, 30];\n",
+            "arr[1] = 25;\n",
+            "let total = 0;\n",
+            "for v in arr { total += v; }\n",
+            "let st = { hp: 0x10, tag: \"ok\" };\n",
+            "st.hp -= 6;\n",
+            "st.hp *= 2;\n",
+            "st.hp %= 15;\n",
+            "let a = false && touch(\"never-and\");\n",
+            "let b = true || touch(\"never-or\");\n",
+            "let c = true && touch(\"ran-and\");\n",
+            "let tier = \"\";\n",
+            "if sum < 10 { tier = \"low\"; } else if sum == 16 { tier = \"exact\"; } else { tier = \"high\"; }\n",
+            "print(sum, total, st.hp, a, b, c, tier);\n",
+        ))
+        .unwrap();
+        assert_eq!(vm.output, ["ran-and", "16 65 5 false true true exact"]);
+    }
+
+    #[test]
+    fn modern_qian_rejects_invalid_loop_controls_and_hex() {
+        assert_eq!(
+            compile("break;").unwrap_err().message,
+            "`break` outside of loop"
+        );
+        assert_eq!(
+            compile("continue;").unwrap_err().message,
+            "`continue` outside of loop"
+        );
+        assert_eq!(
+            compile("let x = 0x;").unwrap_err().message,
+            "invalid integer"
+        );
+        assert_eq!(
+            compile("let x: number = 1; x[0] = 2;").unwrap_err().message,
+            "expected array or object, got number"
         );
     }
 }
