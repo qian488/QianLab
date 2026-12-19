@@ -90,6 +90,8 @@ jobs:
       - run: /tmp/qian-elf-parser
       - run: rustc --edition=2021 --test os/src/initramfs.rs -o /tmp/qian-initramfs-parser
       - run: /tmp/qian-initramfs-parser
+      - run: rustc --edition=2021 --test os/src/qfs.rs -o /tmp/qian-qfs
+      - run: /tmp/qian-qfs
       - run: python os/build.py memory-test
       - run: python os/build.py memory-test --release
       - run: python os/build.py native-test
@@ -145,6 +147,12 @@ jobs:
       - run: python os/build.py smp-r12-test --release --smoke
       - run: python os/build.py computer-test
       - run: python os/build.py computer-test --release
+      - run: python os/build.py virtio-blk-test
+      - run: python os/build.py virtio-blk-test --release
+      - run: python os/build.py qfs-test
+      - run: python os/build.py qfs-test --release
+      - run: python os/build.py smp-qfs-test
+      - run: python os/build.py smp-qfs-test --release
       - run: python os/build.py smoke --count 5
       - run: python os/build.py smoke --count 5 --release
       - run: cargo build -p qian-cli --locked
@@ -206,6 +214,10 @@ jobs:
             os/target/smp-scaling-bench/
             os/target/smp-locality/
             os/target/smp-r12/
+            os/target/computer/
+            os/target/virtio-blk/
+            os/target/qfs/
+            os/target/smp-qfs/
             os/target/replay/
             target/lantern.qbc
           if-no-files-found: ignore

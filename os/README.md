@@ -63,9 +63,9 @@ interrupt: timer tick
 
 ## 启动与设备
 
-- `boot.asm` 通过 BIOS 扩展磁盘服务将内核装入物理地址 `0x10000`，设置 VGA 320×200 画面，构建前 2 MiB 的恒等映射并进入 64 位模式。
-- `kernel.ld` 固定入口和内存布局。入口汇编初始化 BSS 后进入 Rust，内核设置 COM1、中断描述符表、8259 中断控制器、PIT 定时器与 PS/2 键盘中断。
-- `build.rs` 把诊断脚本或卡带字节码嵌入镜像。共用的 Qian VM 解码并执行字节码，内核在 1–2 MiB 物理地址范围提供 1 MiB 可回收堆。
+- `boot.asm`（Stage 1 MBR，512 B @ `0x7c00`）与 `stage2.asm`（Stage 2 @ `0x9000`，避开 SMP trampoline `0x8000`）构成两阶段高内存引导器：启用 A20、设置 VGA 320×200、采集 E820 内存图至 `0x5000`，经 16 KiB 中转缓冲将内核从 LBA 3+ 搬运至 `0x100000..0x1e0000`（896 KiB 窗口，约原 458 KiB 窗口的两倍），随后构建前 2 MiB 恒等映射并进入 64 位长模式。
+- `kernel.ld` 固定内核基址 `0x100000` 与 `0x1e0000` 上界，保持物理帧池起点 `FIRST_FREE = 0x200000` 不变。`allocator.rs` 将低端内存（`0x10000..0x7e000`）与扩展内存（`align_up(__bss_end, 4096)..0x200000`）串联为 >1 MiB 的 2 MiB 以下恒等映射内核堆，使 ATA DMA 与 VirtIO-Blk split-virtqueue 均无需地址翻译；BSP 栈位于 `0x7e000..0x9e000`（128 KiB）。
+- `build.rs` 把诊断脚本或卡带字节码嵌入镜像，内核同时支持 Legacy PCI VirtIO-Blk（`0x1af4:0x1001`）块设备与崩溃一致性持久化文件系统 QianFS。
 
 实验环境为 QEMU PC、SeaBIOS 和传统 VGA/PS/2 设备。
 
@@ -367,3 +367,17 @@ python os/build.py smp-performance-test --release
 每项负载分别使用 R5 单核、R4 双核批次、R5 双核轮询和 R5 双核原子序号等待。四项负载覆盖整数计算、跨核 futex、内存压力下的异步匿名页换入，以及同地址空间的系统调用等待。完整运行每个配置预热两次，采集九轮计时与九轮较短的诊断记录，各轮轮换配置顺序。快速验收缩短负载，每个配置运行一轮计时和一轮诊断。R5 自备归档可在 `/etc/smp-stop-wait` 写入 `epoch` 启用序号等待。 [负载和测量方法](../docs/24-smp-concurrent-kernel-plan.md#r6-双核性能基准)
 
 结果位于 `os/target/smp-performance/{debug,release}/`，快速验收写入其中的 `smoke/`。打开 `report.md` 查看吞吐 p50、延迟 p50/p95、锁等待和同根重查，并跟随配置链接打开每核事件时间线。用 `summary.json` 查看采样、校验和、时钟偏移和原始事件。同名 `.run.json` 保留启动命令与镜像校验和，可配合串口日志复核单次运行。
+
+## R14–R16 现代内核进阶（高内存引导、VirtIO-Blk、锁外子系统与 QianFS）
+
+```sh
+rustc --edition=2021 --test os/src/qfs.rs -o /tmp/qian-qfs && /tmp/qian-qfs
+python os/build.py virtio-blk-test --release
+python os/build.py qfs-test --release
+python os/build.py smp-qfs-test --release
+```
+
+- **R14-A 两阶段高内存引导器**：`os/boot.asm` + `os/stage2.asm` 将内核移至 `0x100000..0x1e0000`（896 KiB，1,792 扇区上限），兼顾 2 MiB 以下 >1 MiB DMA 恒等映射堆与既有全部物理页基线（`7648` / `15840` / `224` / `480` / `7646`）。
+- **R14-B Legacy PCI VirtIO-Blk DMA 驱动**：`os/src/virtio_blk.rs` 实现 PCI 枚举、BAR0 I/O、4 KiB 对齐 split virtqueue 环与 4 KiB DMA 中转缓冲，开放 53–56 号系统调用（`SYS_VBLK_INFO`/`READ`/`WRITE`/`FLUSH`），由独立 `VBLK_DEVICE` 锁保护。`virtio-blk-test` 覆盖 PCI 发现、4 KiB DMA 读写刷盘、越界 `-22` 检查与冷重启逐字节校验。
+- **R15 全局 `RUNTIME` 锁拆分深化**：在 `os/src/process/concurrent.rs` 中将 `record_stop` 与首次静默检查合并为单次 `RUNTIME` 持锁（非争用路径持锁往返减半），通过 `smp::address_space::active_mask(root)` 对同根等待做无锁原子自旋（避免无关页表根唤醒导致的虚假锁争用），并将 53–62 号存储系统调用（VirtIO-Blk / QianFS）在钉住并静默目标 `root` 后完全移出 `RUNTIME` 锁执行。`smp-qfs-test` 在双核并发模式验证两核同时执行锁外 QianFS 写/读/列目录与冷重启持久化。
+- **R16 QianFS 崩溃一致性文件系统**：`os/src/qfs.rs` 构建于 VirtIO-Blk 之上的 512 B 扇区层级文件系统（CRC32 超级块 + 32 项 inode 表支持多级目录与 6 KiB 单文件 + 位图 + 16 扇区 CRC32 redo 日志），开放 57–62 号系统调用（`SYS_QFS_MOUNT`/`MKDIR`/`WRITE`/`READ`/`UNLINK`/`LIST`），由独立 `QFS_STATE` 锁保护。`qfs-test` 通过四轮冷启动验证格式化建目录、跨页文件持久化与删除、已提交日志崩溃回放（`seq=99`）及未提交残缺日志安全丢弃。

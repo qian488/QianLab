@@ -214,3 +214,12 @@ R12 在提交 `be0f9ba` 完成阶段复验。本地 Debug 和 Release 短矩阵�
 - **内核媒体与交互 ABI（48–52 号系统调用）**：在 `os/src/user/abi.rs` 增设 `SYS_VGA_BLIT`（支持 32×20 10× 缩放与 64×64 3× 居中缩放）、`SYS_BUTTONS`、`SYS_SPEAKER`（共享 PIT 通道 2 定时自动静音 [speaker.rs](../os/src/speaker.rs)）、`SYS_SERIAL_WRITE` 与 `SYS_POLL_KEY`。
 - **Ring-3 用户态系统（`os/userland/`）**：新增零外部依赖的 `no_std` ELF64 用户态启动器 `/bin/init`（16 KiB）与独立地址空间 Qian VM 卡带运行时 `/bin/vm`（68 KiB，带 512 KiB 堆与 64 KiB 栈），通过 `fork`+`exec(argv)`+`wait` 隔离运行各卡带与 `qian native --target qian-os-elf` 编译出的原生 ELF64，并通过内核 ATA CRC32 redo 日志（`SYS_COMMIT_DISK` / `SYS_RECOVER_DISK`）在 LBA 16–17 原子持久化 4 组卡带存档。
 - **三轮冷启动全栈验收（`python os/build.py computer-test` / `--release`）**：Debug（576 扇区）与 Release（507 扇区）均通过三轮冷启动验证——包含 ring-3 `qian native` 递归 ELF、16+1 帧 `qian-raster` 3D 画面哈希、ring-3 VM 跨冷启动 ATA 存档恢复（《星匣》前后段与 CLI 逐帧及存档槽一致）、40 帧《灯径》末帧 VGA 截图哈希、以及 PS/2 交互启动器菜单与安全关机，三轮结束后均恢复全部 7,648 个物理页。 [启动与测试命令](../os/README.md#千言微型计算机qianos-10-全栈体验)
+
+## R14–R16 现代内核深水区（高内存引导、VirtIO-Blk、锁拆分与 QianFS）
+
+完成路线 B 全部四项核心架构升级，均在 Windows 本地 QEMU TCG 的 Debug 与 Release 配置通过验收并接入 CI：
+
+- **R14-A 两阶段 BIOS 高内存引导器**：将原 512 B 单阶段引导拆分为 Stage 1 MBR（[boot.asm](../os/boot.asm)）与 Stage 2 高内存加载器（[stage2.asm](../os/stage2.asm)，驻留 `0x9000`），内核加载基址提升至 `0x100000..0x1e0000`（896 KiB 窗口，近原 458 KiB 的 2 倍），[allocator.rs](../os/src/allocator.rs) 将低端内存（`0x10000..0x7e000`）与内核后扩展内存（`__bss_end..0x200000`）串联为 >1 MiB 的 2 MiB 以下恒等映射内核堆，保持 `FIRST_FREE = 0x200000` 与全部历史物理页基线不变。
+- **R14-B Legacy PCI VirtIO-Blk DMA 驱动**：新增 [virtio_blk.rs](../os/src/virtio_blk.rs)，实现 PCI 扫描（`0x1af4:0x1001`）、4 KiB 对齐 split virtqueue 与 4 KiB DMA 缓冲，以独立 `VBLK_DEVICE` 锁保护并开放 53–56 号系统调用。`virtio-blk-test`（Debug / Release）通过 PCI 枚举、4 KiB DMA 写刷盘、越界检查与冷重启读回，物理页基线精确归零。
+- **R15 全局 `RUNTIME` 锁拆分深化**：在 [concurrent.rs](../os/src/process/concurrent.rs) 中合并 `record_stop` 与首次同根静默检查至单次 `RUNTIME` 持锁；在 [address_space.rs](../os/src/smp/address_space.rs) 暴露无锁 `active_mask(root)` 实现定向原子自旋；并将 53–62 号存储系统调用（VirtIO-Blk / QianFS）在钉住并静默目标页表根后完全移出 `RUNTIME` 锁，在独立 `QFS_STATE` / `VBLK_DEVICE` 锁下执行。`smp-concurrency-test --release`（全部 30 项子用例）、`smp-r12-test --smoke` 及新增的双核并发存储测试 `smp-qfs-test`（CPU 0 19 次 + CPU 1 16 次锁外存储并发与冷重启持久化，空闲页 `7643/7643`）全部通过。
+- **R16 QianFS 崩溃一致性持久化文件系统**：新增 [qfs.rs](../os/src/qfs.rs)（CRC32 超级块 + 32 项多级目录/文件 inode + 4096 位图 + 16 扇区 CRC32 redo 日志）及 57–62 号系统调用。独立宿主机单元测试（`rustc --edition=2021 --test os/src/qfs.rs`，2/2）与四轮冷启动 QEMU 验收 `qfs-test`（Debug / Release：格式化建目录→冷重启持久化与删除→宿主注入已提交日志 `seq=99` 回放→宿主注入残缺日志安全丢弃，零页泄漏）全部通过。 [复现命令](../os/README.md#r14r16-现代内核进阶高内存引导virtio-blk锁外子系统与-qianfs)
