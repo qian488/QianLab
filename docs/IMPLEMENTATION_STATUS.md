@@ -245,3 +245,11 @@ R12 在提交 `be0f9ba` 完成阶段复验。本地 Debug 和 Release 短矩阵�
 
 - **QianFS v2 一级间接块（[qfs.rs](../os/src/qfs.rs)）**：inode 采用 11 个直接块指针 + 1 个一级间接块指针（`256 × u16`，最大单文件 `136,704 B`）；小文件沿用全数据+元数据 Redo 日志提交，超过 11 块的大文件采用类 ext4 `data=ordered` 策略（先向未引用 COW 块写入数据与间接块并刷盘，再以 3 扇区 CRC32 Redo 日志原子提交超级块/inode/位图），删除与覆写自动回收间接块及其全部数据块（`rustc --test os/src/qfs.rs` 3/3 通过）。
 - **统一 VFS 挂载（[files.rs](../os/src/files.rs) / [abi.rs](../os/src/user/abi.rs)）**：`open / read / write / close` 同时支持只读 `/`（initramfs，写入返回 `-9 EBADF`）与读写 `/disk/...`（QianFS，支持 `O_WRONLY | O_CREAT | O_TRUNC` 分块写入并在最后引用关闭时原子刷盘）。`qfs-test`（Debug / Release）扩展验证跨冷启动的 10 KiB 间接块文件读写、全块回收与日志回放，[web/kernel-lab/](../web/kernel-lab/index.html) 扇区热力图同步高亮一级间接指针块。
+
+## R18 VirtIO-Net 网卡驱动、轻量内核网络栈与封包可视化（Phase 3）
+
+新增完整 PCI 网卡 DMA 驱动与四层网络协议栈，并将真实 QEMU 抓包接入交互式实验台第 5 视图：
+
+- **Legacy PCI VirtIO-Net 驱动（[virtio_net.rs](../os/src/virtio_net.rs)）**：PCI 枚举 `0x1af4:0x1000`，初始化 4 KiB 对齐双 split-virtqueue（RX 队列 0 预投 8 块 2 KiB DMA 缓冲、TX 队列 1 发送），由独立 `VNET_DEVICE` 锁保护并位于全局 `RUNTIME` 锁之外。
+- **Ethernet / ARP / IPv4 / ICMP / UDP 协议栈（[net.rs](../os/src/net.rs)）**：实现网际校验和、ARP 请求/应答缓存、ICMP Echo 收发与 UDP 校验和分用，开放 64–67 号锁外系统调用（`SYS_NET_INFO`、`SYS_NET_PING`、`SYS_NET_UDP_SEND`、`SYS_NET_UDP_RECV`）。独立单测（`rustc --test os/src/net.rs` 2/2）与 QEMU `virtio-net-test`（Debug / Release：真实 ARP 解析 `10.0.2.2`、真实 ICMP `ping`、宿主机 Python UDP ↔ QianOS ring-3 双向收发 `QIAN-UDP-PING` / `QIAN-UDP-PONG-R18`，物理页 `7648→7648` 零泄漏）全部通过。
+- **Kernel Lab 第 5 视图**：[web/kernel-lab/](../web/kernel-lab/index.html) 新增「VirtIO-Net 与网络协议栈」视图，逐层拆解真实 QEMU 捕获的 6 个 ARP / ICMP / UDP 封包（VirtIO-Net 10B 头 → L2 Ethernet → L3 IPv4/ARP → L4 ICMP/UDP → Payload），Playwright 12/12 E2E 全部通过。

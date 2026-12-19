@@ -23,6 +23,9 @@ let qfsSelectedLba = 0;
 // VirtIO state
 let virtioStep = 0;
 
+// VirtIO-Net state
+let netStep = 0;
+
 function showError(msg = "") {
   const el = $("loadError");
   el.hidden = !msg;
@@ -36,7 +39,7 @@ function switchView(view) {
     btn.classList.toggle("active", on);
     btn.setAttribute("aria-selected", String(on));
   }
-  for (const id of ["smp", "vm", "qfs", "virtio"]) {
+  for (const id of ["smp", "vm", "qfs", "virtio", "net"]) {
     $(`view-${id}`).hidden = id !== view;
   }
   if (view !== "smp") stopSmpPlay();
@@ -521,6 +524,64 @@ function renderVirtio() {
   $("virtioLogBox").textContent = logLines.join("\n");
 }
 
+/* ==================== VIEW 5: VIRTIO-NET ==================== */
+
+function renderNet() {
+  const n = data.net;
+  if (!n || !n.packets.length) return;
+  const pkt = n.packets[netStep];
+
+  const kpis = [
+    ["PCI 网卡 ID", n.pci.vendor_device, "accent"],
+    ["Guest MAC / IP", `${n.pci.mac} · ${n.pci.local_ip}`, ""],
+    ["Gateway ARP 解析", `${n.pci.gateway_ip} → ${n.pci.gateway_mac}`, "ok"],
+    ["RX / TX Virtqueue", `RX used=${pkt.rx_used} · TX used=${pkt.tx_used}`, "accent"],
+  ];
+  $("netKpis").replaceChildren(...kpis.map(([label, val, cls]) => {
+    const box = document.createElement("div");
+    box.className = "kpi";
+    box.innerHTML = `<div class="kpi-label"></div><div class="kpi-val ${cls}"></div>`;
+    box.children[0].textContent = label;
+    box.children[1].textContent = String(val);
+    return box;
+  }));
+
+  const pills = $("netPacketPills");
+  pills.replaceChildren();
+  n.packets.forEach((p, idx) => {
+    const btn = document.createElement("button");
+    btn.textContent = `${p.step}. ${p.dir} ${p.proto}`;
+    btn.classList.toggle("active", idx === netStep);
+    btn.addEventListener("click", () => {
+      netStep = idx;
+      renderNet();
+    });
+    pills.append(btn);
+  });
+
+  $("netPrevBtn").disabled = netStep === 0;
+  $("netNextBtn").disabled = netStep === n.packets.length - 1;
+  $("netPacketTitle").textContent = pkt.summary;
+  const badge = $("netDirBadge");
+  badge.textContent = `${pkt.dir} · ${pkt.proto}`;
+  badge.className = `lock-pill ${pkt.dir === "TX" ? "pill-shootdown" : "pill-storage"}`;
+
+  const layers = $("netLayers");
+  layers.replaceChildren();
+  for (const layer of pkt.layers) {
+    const div = document.createElement("div");
+    div.className = "net-layer mono";
+    const strong = document.createElement("strong");
+    strong.textContent = layer.name;
+    const text = document.createElement("span");
+    text.textContent = layer.fields;
+    div.append(strong, text);
+    layers.append(div);
+  }
+  $("netPayload").textContent = `Payload: ${pkt.payload}`;
+  $("netLogBox").textContent = n.log.map((l, i) => (i + 1 === pkt.line ? `>> ${l}` : `   ${l}`)).join("\n");
+}
+
 /* ==================== WIRING & INIT ==================== */
 
 $("viewTabs").addEventListener("click", (event) => {
@@ -604,6 +665,10 @@ $("virtioPrevBtn").addEventListener("click", () => { if (virtioStep > 0) { virti
 $("virtioNextBtn").addEventListener("click", () => { if (virtioStep < data.virtio.steps.length - 1) { virtioStep += 1; renderVirtio(); } });
 $("virtioResetBtn").addEventListener("click", () => { virtioStep = 0; renderVirtio(); });
 
+$("netPrevBtn").addEventListener("click", () => { if (netStep > 0) { netStep -= 1; renderNet(); } });
+$("netNextBtn").addEventListener("click", () => { if (netStep < data.net.packets.length - 1) { netStep += 1; renderNet(); } });
+$("netResetBtn").addEventListener("click", () => { netStep = 0; renderNet(); });
+
 $("logFileInput").addEventListener("change", async (event) => {
   const file = event.target.files?.[0];
   event.target.value = "";
@@ -631,6 +696,7 @@ async function init() {
     renderVmMode();
     renderQfs();
     renderVirtio();
+    renderNet();
   } catch (error) {
     showError(error.message);
   }

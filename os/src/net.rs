@@ -1,0 +1,626 @@
+//! Lightweight Ethernet / ARP / IPv4 / ICMP / UDP kernel network stack over VirtIO-Net.
+//!
+//! Designed for QEMU user-mode networking (`10.0.2.15/24`, gateway `10.0.2.2`), protected by
+//! its own `NET_STATE` spinlock independent of the global scheduler `RUNTIME` lock.
+
+#![cfg_attr(not(test), allow(dead_code))]
+
+extern crate alloc;
+
+use alloc::collections::VecDeque;
+use alloc::vec::Vec;
+
+#[cfg(not(test))]
+use crate::spin::SpinLock;
+#[cfg(not(test))]
+use crate::{interrupts, virtio_net, Serial};
+#[cfg(not(test))]
+use core::fmt::Write;
+
+pub(crate) const LOCAL_IP: [u8; 4] = [10, 0, 2, 15];
+pub(crate) const GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
+#[cfg(not(test))]
+pub(crate) const MAX_UDP_PAYLOAD: usize = 1024;
+
+const ETH_HEADER_LEN: usize = 14;
+const ARP_LEN: usize = 28;
+const IPV4_HEADER_LEN: usize = 20;
+const ICMP_HEADER_LEN: usize = 8;
+const UDP_HEADER_LEN: usize = 8;
+
+const ETHERTYPE_IPV4: u16 = 0x0800;
+const ETHERTYPE_ARP: u16 = 0x0806;
+const IP_PROTO_ICMP: u8 = 1;
+const IP_PROTO_UDP: u8 = 17;
+
+#[cfg(not(test))]
+const BROADCAST_MAC: [u8; 6] = [0xff; 6];
+
+#[cfg(not(test))]
+const EAGAIN: i64 = -11;
+#[cfg(not(test))]
+const EINVAL: i64 = -22;
+#[cfg(not(test))]
+const ETIMEDOUT: i64 = -110;
+
+pub(crate) struct UdpDatagram {
+    pub(crate) src_ip: [u8; 4],
+    pub(crate) src_port: u16,
+    pub(crate) dst_port: u16,
+    pub(crate) payload: Vec<u8>,
+}
+
+pub(crate) struct NetStack {
+    arp_ip: Option<[u8; 4]>,
+    arp_mac: [u8; 6],
+    ip_id: u16,
+    icmp_reply_seq: Option<(u16, [u8; 4])>,
+    udp_queue: VecDeque<UdpDatagram>,
+}
+
+impl NetStack {
+    pub(crate) const fn new() -> Self {
+        Self {
+            arp_ip: None,
+            arp_mac: [0; 6],
+            ip_id: 1,
+            icmp_reply_seq: None,
+            udp_queue: VecDeque::new(),
+        }
+    }
+
+    pub(crate) fn next_ip_id(&mut self) -> u16 {
+        let id = self.ip_id;
+        self.ip_id = self.ip_id.wrapping_add(1);
+        id
+    }
+
+    pub(crate) fn cached_mac(&self, ip: [u8; 4]) -> Option<[u8; 6]> {
+        (self.arp_ip == Some(ip)).then_some(self.arp_mac)
+    }
+
+    pub(crate) fn ingest_frame(&mut self, local_mac: [u8; 6], frame: &[u8]) -> Option<Vec<u8>> {
+        if frame.len() < ETH_HEADER_LEN {
+            return None;
+        }
+        let ethertype = u16::from_be_bytes([frame[12], frame[13]]);
+        let payload = &frame[ETH_HEADER_LEN..];
+        match ethertype {
+            ETHERTYPE_ARP => self.handle_arp(local_mac, payload),
+            ETHERTYPE_IPV4 => self.handle_ipv4(local_mac, payload),
+            _ => None,
+        }
+    }
+
+    fn handle_arp(&mut self, local_mac: [u8; 6], arp: &[u8]) -> Option<Vec<u8>> {
+        if arp.len() < ARP_LEN {
+            return None;
+        }
+        let op = u16::from_be_bytes([arp[6], arp[7]]);
+        let mut sender_mac = [0u8; 6];
+        sender_mac.copy_from_slice(&arp[8..14]);
+        let mut sender_ip = [0u8; 4];
+        sender_ip.copy_from_slice(&arp[14..18]);
+        let mut target_ip = [0u8; 4];
+        target_ip.copy_from_slice(&arp[24..28]);
+
+        if op == 2 && target_ip == LOCAL_IP {
+            // ARP Reply
+            self.arp_ip = Some(sender_ip);
+            self.arp_mac = sender_mac;
+            #[cfg(not(test))]
+            writeln!(
+                Serial,
+                "net: arp resolved ip={}.{}.{}.{} mac={:02x}:{:02x}:{:02x}:{:02x}:{:02x}:{:02x}",
+                sender_ip[0],
+                sender_ip[1],
+                sender_ip[2],
+                sender_ip[3],
+                sender_mac[0],
+                sender_mac[1],
+                sender_mac[2],
+                sender_mac[3],
+                sender_mac[4],
+                sender_mac[5]
+            )
+            .ok();
+            return None;
+        }
+        if op == 1 && target_ip == LOCAL_IP {
+            // ARP Request for our IP -> craft ARP Reply
+            self.arp_ip = Some(sender_ip);
+            self.arp_mac = sender_mac;
+            return Some(build_arp_frame(
+                local_mac, sender_mac, 2, LOCAL_IP, sender_ip,
+            ));
+        }
+        None
+    }
+
+    fn handle_ipv4(&mut self, local_mac: [u8; 6], ip: &[u8]) -> Option<Vec<u8>> {
+        if ip.len() < IPV4_HEADER_LEN || (ip[0] >> 4) != 4 {
+            return None;
+        }
+        let ihl = usize::from(ip[0] & 0x0f) * 4;
+        if ihl < IPV4_HEADER_LEN || ip.len() < ihl {
+            return None;
+        }
+        let total_len = usize::from(u16::from_be_bytes([ip[2], ip[3]]));
+        if total_len < ihl || total_len > ip.len() {
+            return None;
+        }
+        if internet_checksum(&ip[..ihl]) != 0 {
+            return None;
+        }
+        let proto = ip[9];
+        let mut src_ip = [0u8; 4];
+        src_ip.copy_from_slice(&ip[12..16]);
+        let mut dst_ip = [0u8; 4];
+        dst_ip.copy_from_slice(&ip[16..20]);
+        if dst_ip != LOCAL_IP {
+            return None;
+        }
+        let body = &ip[ihl..total_len];
+        match proto {
+            IP_PROTO_ICMP => self.handle_icmp(local_mac, src_ip, body),
+            IP_PROTO_UDP => {
+                self.handle_udp(src_ip, body);
+                None
+            }
+            _ => None,
+        }
+    }
+
+    fn handle_icmp(&mut self, local_mac: [u8; 6], src_ip: [u8; 4], icmp: &[u8]) -> Option<Vec<u8>> {
+        if icmp.len() < ICMP_HEADER_LEN || internet_checksum(icmp) != 0 {
+            return None;
+        }
+        let icmp_type = icmp[0];
+        let id = u16::from_be_bytes([icmp[4], icmp[5]]);
+        let seq = u16::from_be_bytes([icmp[6], icmp[7]]);
+        if icmp_type == 0 {
+            // Echo Reply
+            self.icmp_reply_seq = Some((seq, src_ip));
+            #[cfg(not(test))]
+            writeln!(
+                Serial,
+                "net: icmp rx type=echo-reply src={}.{}.{}.{} id={id:#x} seq={seq} len={}",
+                src_ip[0],
+                src_ip[1],
+                src_ip[2],
+                src_ip[3],
+                icmp.len()
+            )
+            .ok();
+            return None;
+        }
+        if icmp_type == 8 {
+            // Echo Request -> send Echo Reply if peer MAC is cached
+            let dst_mac = self.cached_mac(src_ip)?;
+            let ip_id = self.next_ip_id();
+            return Some(build_icmp_frame(
+                local_mac,
+                dst_mac,
+                LOCAL_IP,
+                src_ip,
+                ip_id,
+                0,
+                id,
+                seq,
+                &icmp[ICMP_HEADER_LEN..],
+            ));
+        }
+        None
+    }
+
+    fn handle_udp(&mut self, src_ip: [u8; 4], udp: &[u8]) {
+        if udp.len() < UDP_HEADER_LEN {
+            return;
+        }
+        let src_port = u16::from_be_bytes([udp[0], udp[1]]);
+        let dst_port = u16::from_be_bytes([udp[2], udp[3]]);
+        let udp_len = usize::from(u16::from_be_bytes([udp[4], udp[5]]));
+        if udp_len < UDP_HEADER_LEN || udp_len > udp.len() {
+            return;
+        }
+        let payload = udp[UDP_HEADER_LEN..udp_len].to_vec();
+        #[cfg(not(test))]
+        writeln!(
+            Serial,
+            "net: udp rx src={}.{}.{}.{}:{src_port} dst={}.{}.{}.{}:{dst_port} len={}",
+            src_ip[0],
+            src_ip[1],
+            src_ip[2],
+            src_ip[3],
+            LOCAL_IP[0],
+            LOCAL_IP[1],
+            LOCAL_IP[2],
+            LOCAL_IP[3],
+            payload.len()
+        )
+        .ok();
+        if self.udp_queue.len() >= 16 {
+            self.udp_queue.pop_front();
+        }
+        self.udp_queue.push_back(UdpDatagram {
+            src_ip,
+            src_port,
+            dst_port,
+            payload,
+        });
+    }
+
+    pub(crate) fn pop_udp(&mut self, local_port: u16) -> Option<UdpDatagram> {
+        let pos = self
+            .udp_queue
+            .iter()
+            .position(|d| local_port == 0 || d.dst_port == local_port)?;
+        self.udp_queue.remove(pos)
+    }
+}
+
+pub(crate) fn build_arp_frame(
+    src_mac: [u8; 6],
+    dst_mac: [u8; 6],
+    op: u16,
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+) -> Vec<u8> {
+    let mut frame = Vec::with_capacity(ETH_HEADER_LEN + ARP_LEN);
+    frame.extend_from_slice(&dst_mac);
+    frame.extend_from_slice(&src_mac);
+    frame.extend_from_slice(&ETHERTYPE_ARP.to_be_bytes());
+
+    frame.extend_from_slice(&1u16.to_be_bytes()); // Ethernet
+    frame.extend_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
+    frame.push(6); // hw len
+    frame.push(4); // proto len
+    frame.extend_from_slice(&op.to_be_bytes());
+    frame.extend_from_slice(&src_mac);
+    frame.extend_from_slice(&src_ip);
+    frame.extend_from_slice(&(if op == 1 { [0u8; 6] } else { dst_mac }));
+    frame.extend_from_slice(&dst_ip);
+    frame
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_icmp_frame(
+    src_mac: [u8; 6],
+    dst_mac: [u8; 6],
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    ip_id: u16,
+    icmp_type: u8,
+    icmp_id: u16,
+    icmp_seq: u16,
+    data: &[u8],
+) -> Vec<u8> {
+    let mut icmp = Vec::with_capacity(ICMP_HEADER_LEN + data.len());
+    icmp.push(icmp_type);
+    icmp.push(0); // code
+    icmp.extend_from_slice(&[0, 0]); // checksum placeholder
+    icmp.extend_from_slice(&icmp_id.to_be_bytes());
+    icmp.extend_from_slice(&icmp_seq.to_be_bytes());
+    icmp.extend_from_slice(data);
+    let csum = internet_checksum(&icmp);
+    icmp[2..4].copy_from_slice(&csum.to_be_bytes());
+    build_ipv4_frame(
+        src_mac,
+        dst_mac,
+        src_ip,
+        dst_ip,
+        ip_id,
+        IP_PROTO_ICMP,
+        &icmp,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_udp_frame(
+    src_mac: [u8; 6],
+    dst_mac: [u8; 6],
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    ip_id: u16,
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+) -> Vec<u8> {
+    let udp_len = (UDP_HEADER_LEN + payload.len()) as u16;
+    let mut udp = Vec::with_capacity(usize::from(udp_len));
+    udp.extend_from_slice(&src_port.to_be_bytes());
+    udp.extend_from_slice(&dst_port.to_be_bytes());
+    udp.extend_from_slice(&udp_len.to_be_bytes());
+    udp.extend_from_slice(&[0, 0]); // checksum placeholder
+    udp.extend_from_slice(payload);
+
+    let csum = udp_checksum(src_ip, dst_ip, &udp);
+    udp[6..8].copy_from_slice(&csum.to_be_bytes());
+    build_ipv4_frame(src_mac, dst_mac, src_ip, dst_ip, ip_id, IP_PROTO_UDP, &udp)
+}
+
+fn build_ipv4_frame(
+    src_mac: [u8; 6],
+    dst_mac: [u8; 6],
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    ip_id: u16,
+    proto: u8,
+    body: &[u8],
+) -> Vec<u8> {
+    let total_len = (IPV4_HEADER_LEN + body.len()) as u16;
+    let mut ip = [0u8; IPV4_HEADER_LEN];
+    ip[0] = 0x45;
+    ip[2..4].copy_from_slice(&total_len.to_be_bytes());
+    ip[4..6].copy_from_slice(&ip_id.to_be_bytes());
+    ip[6..8].copy_from_slice(&0x4000u16.to_be_bytes()); // DF
+    ip[8] = 64; // TTL
+    ip[9] = proto;
+    ip[12..16].copy_from_slice(&src_ip);
+    ip[16..20].copy_from_slice(&dst_ip);
+    let csum = internet_checksum(&ip);
+    ip[10..12].copy_from_slice(&csum.to_be_bytes());
+
+    let mut frame = Vec::with_capacity(ETH_HEADER_LEN + IPV4_HEADER_LEN + body.len());
+    frame.extend_from_slice(&dst_mac);
+    frame.extend_from_slice(&src_mac);
+    frame.extend_from_slice(&ETHERTYPE_IPV4.to_be_bytes());
+    frame.extend_from_slice(&ip);
+    frame.extend_from_slice(body);
+    frame
+}
+
+pub(crate) fn internet_checksum(data: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    let mut i = 0;
+    while i + 1 < data.len() {
+        sum += u32::from(u16::from_be_bytes([data[i], data[i + 1]]));
+        i += 2;
+    }
+    if i < data.len() {
+        sum += u32::from(data[i]) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    !(sum as u16)
+}
+
+fn udp_checksum(src_ip: [u8; 4], dst_ip: [u8; 4], udp: &[u8]) -> u16 {
+    let mut sum = 0u32;
+    sum += u32::from(u16::from_be_bytes([src_ip[0], src_ip[1]]));
+    sum += u32::from(u16::from_be_bytes([src_ip[2], src_ip[3]]));
+    sum += u32::from(u16::from_be_bytes([dst_ip[0], dst_ip[1]]));
+    sum += u32::from(u16::from_be_bytes([dst_ip[2], dst_ip[3]]));
+    sum += u32::from(IP_PROTO_UDP);
+    sum += udp.len() as u32;
+    let mut i = 0;
+    while i + 1 < udp.len() {
+        sum += u32::from(u16::from_be_bytes([udp[i], udp[i + 1]]));
+        i += 2;
+    }
+    if i < udp.len() {
+        sum += u32::from(udp[i]) << 8;
+    }
+    while (sum >> 16) != 0 {
+        sum = (sum & 0xffff) + (sum >> 16);
+    }
+    let res = !(sum as u16);
+    if res == 0 {
+        0xffff
+    } else {
+        res
+    }
+}
+
+#[cfg(not(test))]
+static NET_STATE: SpinLock<NetStack> = SpinLock::new(NetStack::new());
+
+#[cfg(not(test))]
+fn drain_rx(stack: &mut NetStack, local_mac: [u8; 6]) -> Result<(), i64> {
+    let mut buf = [0u8; virtio_net::MAX_FRAME_LEN];
+    while let Some(len) = virtio_net::poll_rx_frame(&mut buf)? {
+        if let Some(reply) = stack.ingest_frame(local_mac, &buf[..len]) {
+            virtio_net::send_frame(&reply)?;
+        }
+    }
+    Ok(())
+}
+
+#[cfg(not(test))]
+fn resolve_next_hop(
+    stack: &mut NetStack,
+    local_mac: [u8; 6],
+    dst_ip: [u8; 4],
+) -> Result<[u8; 6], i64> {
+    let next_hop = if dst_ip[0] == 10 && dst_ip[1] == 0 && dst_ip[2] == 2 {
+        dst_ip
+    } else {
+        GATEWAY_IP
+    };
+    if let Some(mac) = stack.cached_mac(next_hop) {
+        return Ok(mac);
+    }
+    let req = build_arp_frame(local_mac, BROADCAST_MAC, 1, LOCAL_IP, next_hop);
+    writeln!(
+        Serial,
+        "net: arp tx who-has {}.{}.{}.{} tell {}.{}.{}.{}",
+        next_hop[0],
+        next_hop[1],
+        next_hop[2],
+        next_hop[3],
+        LOCAL_IP[0],
+        LOCAL_IP[1],
+        LOCAL_IP[2],
+        LOCAL_IP[3]
+    )
+    .ok();
+    virtio_net::send_frame(&req)?;
+
+    let deadline = interrupts::ticks() + 200;
+    while interrupts::ticks() < deadline {
+        drain_rx(stack, local_mac)?;
+        if let Some(mac) = stack.cached_mac(next_hop) {
+            return Ok(mac);
+        }
+        core::hint::spin_loop();
+    }
+    Err(ETIMEDOUT)
+}
+
+/// Syscall 64 (`SYS_NET_INFO`): probe VirtIO-Net and return local IPv4 as big-endian u32.
+#[cfg(not(test))]
+pub(crate) fn info() -> Result<i64, i64> {
+    let _mac = virtio_net::mac_address()?;
+    Ok(i64::from(u32::from_be_bytes(LOCAL_IP)))
+}
+
+/// Syscall 65 (`SYS_NET_PING`): ARP-resolve and send an ICMP Echo Request, wait for Echo Reply.
+#[cfg(not(test))]
+pub(crate) fn ping(dst_ip_be: u32, seq: u16) -> Result<i64, i64> {
+    let dst_ip = dst_ip_be.to_be_bytes();
+    let local_mac = virtio_net::mac_address()?;
+    let mut stack = NET_STATE.lock();
+    let dst_mac = resolve_next_hop(&mut stack, local_mac, dst_ip)?;
+    stack.icmp_reply_seq = None;
+    let ip_id = stack.next_ip_id();
+    let payload = b"QIANOS-PING-R18";
+    let frame = build_icmp_frame(
+        local_mac, dst_mac, LOCAL_IP, dst_ip, ip_id, 8, 0x514e, seq, payload,
+    );
+    let start = interrupts::ticks();
+    writeln!(
+        Serial,
+        "net: icmp tx type=echo-request dst={}.{}.{}.{} id=0x514e seq={seq} len={}",
+        dst_ip[0],
+        dst_ip[1],
+        dst_ip[2],
+        dst_ip[3],
+        ICMP_HEADER_LEN + payload.len()
+    )
+    .ok();
+    virtio_net::send_frame(&frame)?;
+
+    let deadline = start + 250;
+    while interrupts::ticks() < deadline {
+        drain_rx(&mut stack, local_mac)?;
+        if stack.icmp_reply_seq == Some((seq, dst_ip)) {
+            let rtt = interrupts::ticks().saturating_sub(start);
+            return Ok(rtt as i64);
+        }
+        core::hint::spin_loop();
+    }
+    Err(ETIMEDOUT)
+}
+
+/// Syscall 66 (`SYS_NET_UDP_SEND`): send a UDP datagram to `dst_ip:dst_port` from `src_port`.
+#[cfg(not(test))]
+pub(crate) fn udp_send(
+    dst_ip_be: u32,
+    src_port: u16,
+    dst_port: u16,
+    payload: &[u8],
+) -> Result<usize, i64> {
+    if payload.len() > MAX_UDP_PAYLOAD || dst_port == 0 {
+        return Err(EINVAL);
+    }
+    let dst_ip = dst_ip_be.to_be_bytes();
+    let local_mac = virtio_net::mac_address()?;
+    let mut stack = NET_STATE.lock();
+    let dst_mac = resolve_next_hop(&mut stack, local_mac, dst_ip)?;
+    let ip_id = stack.next_ip_id();
+    let frame = build_udp_frame(
+        local_mac, dst_mac, LOCAL_IP, dst_ip, ip_id, src_port, dst_port, payload,
+    );
+    writeln!(
+        Serial,
+        "net: udp tx src={}.{}.{}.{}:{src_port} dst={}.{}.{}.{}:{dst_port} len={}",
+        LOCAL_IP[0],
+        LOCAL_IP[1],
+        LOCAL_IP[2],
+        LOCAL_IP[3],
+        dst_ip[0],
+        dst_ip[1],
+        dst_ip[2],
+        dst_ip[3],
+        payload.len()
+    )
+    .ok();
+    virtio_net::send_frame(&frame)?;
+    Ok(payload.len())
+}
+
+/// Syscall 67 (`SYS_NET_UDP_RECV`): receive a UDP datagram matching `local_port` (with bounded poll wait).
+#[cfg(not(test))]
+pub(crate) fn udp_recv(local_port: u16, out: &mut [u8], timeout_ticks: u64) -> Result<usize, i64> {
+    let local_mac = virtio_net::mac_address()?;
+    let deadline = interrupts::ticks() + timeout_ticks.min(300);
+    loop {
+        {
+            let mut stack = NET_STATE.lock();
+            drain_rx(&mut stack, local_mac)?;
+            if let Some(dgram) = stack.pop_udp(local_port) {
+                let n = dgram.payload.len().min(out.len());
+                out[..n].copy_from_slice(&dgram.payload[..n]);
+                return Ok(n);
+            }
+        }
+        if interrupts::ticks() >= deadline {
+            return Err(if timeout_ticks == 0 {
+                EAGAIN
+            } else {
+                ETIMEDOUT
+            });
+        }
+        core::hint::spin_loop();
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn arp_and_icmp_echo_round_trip() {
+        let local_mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+        let gw_mac = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02];
+        let mut stack = NetStack::new();
+
+        // Ingest an ARP reply from gateway 10.0.2.2
+        let arp_reply = build_arp_frame(gw_mac, local_mac, 2, GATEWAY_IP, LOCAL_IP);
+        assert!(stack.ingest_frame(local_mac, &arp_reply).is_none());
+        assert_eq!(stack.cached_mac(GATEWAY_IP), Some(gw_mac));
+
+        // Build an ICMP Echo Reply from gateway -> guest and verify checksum & seq capture
+        let echo_reply = build_icmp_frame(
+            gw_mac, local_mac, GATEWAY_IP, LOCAL_IP, 1, 0, 0x514e, 7, b"QIAN",
+        );
+        assert!(stack.ingest_frame(local_mac, &echo_reply).is_none());
+        assert_eq!(stack.icmp_reply_seq, Some((7, GATEWAY_IP)));
+    }
+
+    #[test]
+    fn udp_packet_build_and_demux() {
+        let local_mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+        let gw_mac = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02];
+        let mut stack = NetStack::new();
+
+        let udp = build_udp_frame(
+            gw_mac,
+            local_mac,
+            GATEWAY_IP,
+            LOCAL_IP,
+            2,
+            9000,
+            40000,
+            b"QIAN-UDP-PONG-R18",
+        );
+        assert!(stack.ingest_frame(local_mac, &udp).is_none());
+        let dgram = stack.pop_udp(40000).expect("queued UDP datagram");
+        assert_eq!(dgram.src_ip, GATEWAY_IP);
+        assert_eq!(dgram.src_port, 9000);
+        assert_eq!(dgram.dst_port, 40000);
+        assert_eq!(dgram.payload, b"QIAN-UDP-PONG-R18");
+        assert!(stack.pop_udp(40000).is_none());
+    }
+}

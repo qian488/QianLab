@@ -58,6 +58,7 @@ import swap_in_scheduling_test
 import sync_test
 import timed_futex_test
 import virtio_blk_test
+import virtio_net_test
 import vmem_test
 
 
@@ -231,8 +232,8 @@ def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, nativ
     return image
 
 
-def qemu_args(image, memory_mib=32, *, data_drive=None, virtio_drive=None, persistent_data=False, cpus=1,
-              threaded_tcg=False, explicit_topology=False):
+def qemu_args(image, memory_mib=32, *, data_drive=None, virtio_drive=None, virtio_net=False,
+              persistent_data=False, cpus=1, threaded_tcg=False, explicit_topology=False):
     # QEMU treats a comma inside a -drive value as a separator unless doubled.
     image = str(image).replace(",", ",,")
     boot_drive = f"format=raw,file={image}" + (",snapshot=on" if persistent_data else "")
@@ -256,6 +257,11 @@ def qemu_args(image, memory_mib=32, *, data_drive=None, virtio_drive=None, persi
         command += [
             "-drive", f"if=none,id=qian-vblk,format=raw,file={filename}",
             "-device", "virtio-blk-pci,drive=qian-vblk,disable-modern=on",
+        ]
+    if virtio_net:
+        command += [
+            "-netdev", "user,id=qian-net",
+            "-device", "virtio-net-pci,netdev=qian-net,disable-modern=on,mac=52:54:00:12:34:56",
         ]
     return command
 
@@ -307,15 +313,15 @@ def image_pixels(file):
 
 @contextmanager
 def qemu_monitor(image, serial, errors, memory_mib=32, *, deterministic=False,
-                 data_drive=None, virtio_drive=None, persistent_data=False, cpus=1, record_profile=None,
-                 threaded_tcg=False, explicit_topology=False):
+                 data_drive=None, virtio_drive=None, virtio_net=False, persistent_data=False, cpus=1,
+                 record_profile=None, threaded_tcg=False, explicit_topology=False):
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
         port = reserved.getsockname()[1]
     serial.write_text("", encoding="utf-8")
     command = qemu_args(image, memory_mib, data_drive=data_drive, virtio_drive=virtio_drive,
-                        persistent_data=persistent_data, cpus=cpus, threaded_tcg=threaded_tcg,
-                        explicit_topology=explicit_topology) + [
+                        virtio_net=virtio_net, persistent_data=persistent_data, cpus=cpus,
+                        threaded_tcg=threaded_tcg, explicit_topology=explicit_topology) + [
         "-display", "none", "-serial", "file:" + str(serial), "-monitor", "none",
         "-qmp", f"tcp:127.0.0.1:{port},server=on,wait=off",
     ]
@@ -715,6 +721,7 @@ def main():
         "smp-r12-test": smp_r12_test,
         "computer-test": computer_test,
         "virtio-blk-test": virtio_blk_test,
+        "virtio-net-test": virtio_net_test,
         "qfs-test": qfs_test,
         "smp-qfs-test": smp_qfs_test,
     }
@@ -726,7 +733,7 @@ def main():
                            "pressure-scheduling-test", "swap-in-scheduling-test", "smp-concurrency-test",
                            "smp-performance-test", "smp-scaling-test", "smp-scaling-bench",
                            "smp-locality-test", "smp-locality-bench", "smp-r12-test",
-                           "virtio-blk-test", "qfs-test", "smp-qfs-test"}
+                           "virtio-blk-test", "virtio-net-test", "qfs-test", "smp-qfs-test"}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["check", "build", "run", "computer", "smoke", "replay", "memory-test",
                                            "native-test", "scheduler-test", "advanced-test", "keyboard-test", "elf-test", "smp-test",

@@ -28,6 +28,7 @@
         <button role="tab" aria-selected="false" data-view="vm">2 · 虚拟内存 · COW · 换页</button>
         <button role="tab" aria-selected="false" data-view="qfs">3 · QianFS 磁盘与崩溃恢复</button>
         <button role="tab" aria-selected="false" data-view="virtio">4 · VirtIO-Blk DMA 环路</button>
+        <button role="tab" aria-selected="false" data-view="net">5 · VirtIO-Net 与网络协议栈</button>
       </nav>
 
       <div id="loadError" class="error-banner" role="alert" hidden></div>
@@ -257,6 +258,39 @@
           <div class="inspector-title" id="virtioPhaseTitle"></div>
           <p id="virtioPhaseDesc" class="inspector-desc"></p>
           <pre id="virtioLogBox" class="raw-log"></pre>
+        </div>
+      </section>
+
+      <!-- View 5: VirtIO-Net & Ethernet/ARP/IPv4/ICMP/UDP Stack -->
+      <section id="view-net" class="panel view-section" aria-label="VirtIO-Net 与网络协议栈" hidden>
+        <div class="section-head">
+          <div>
+            <h2>Legacy PCI VirtIO-Net 与内核协议栈（R18）</h2>
+            <p class="muted">真实 QEMU user-net 抓包回放：ARP 网关解析 → ICMP Echo Ping → 宿主机↔QianOS Ring-3 双向 UDP。</p>
+          </div>
+          <div class="playback-buttons">
+            <button id="netPrevBtn">上一包</button>
+            <button id="netNextBtn" class="primary">下一包</button>
+            <button id="netResetBtn">重置</button>
+          </div>
+        </div>
+
+        <div class="kpi-strip" id="netKpis"></div>
+        <div class="stage-pills" id="netPacketPills"></div>
+
+        <div class="net-grid">
+          <div class="subcard">
+            <div class="subcard-head">
+              <strong id="netPacketTitle">封包协议栈解剖</strong>
+              <span class="lock-pill" id="netDirBadge">TX</span>
+            </div>
+            <div id="netLayers" class="net-layers"></div>
+            <div class="net-payload mono" id="netPayload"></div>
+          </div>
+          <div class="subcard">
+            <div class="subcard-head"><strong>真实 QEMU VirtIO-Net 串口轨迹</strong></div>
+            <pre id="netLogBox" class="raw-log"></pre>
+          </div>
         </div>
       </section>
 

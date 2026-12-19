@@ -180,10 +180,16 @@ select { background: #1b243c; color: inherit; border: 1px solid var(--line); bor
 .ring-slot { text-align: center; padding: 7px 4px; border-radius: 6px; background: #0d1323; border: 1px solid #273350; font-size: 11.5px; }
 .ring-slot.filled { border-color: var(--green); background: rgba(74, 222, 128, .16); color: #cffce0; font-weight: 700; }
 
+.net-grid { display: grid; grid-template-columns: minmax(0, 1.3fr) minmax(0, 1fr); gap: 14px; align-items: start; margin-top: 12px; }
+.net-layers { display: flex; flex-direction: column; gap: 7px; }
+.net-layer { padding: 9px 11px; border-radius: 8px; background: #0f1627; border-left: 3px solid var(--cyan); font-size: 12.5px; }
+.net-layer strong { display: block; color: var(--accent); margin-bottom: 3px; font-size: 12px; }
+.net-payload { margin-top: 10px; padding: 9px 11px; border-radius: 8px; background: #081512; border: 1px solid #1d4d3a; color: var(--green); font-size: 12.5px; }
+
 .footer { margin-top: 18px; display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; color: var(--muted); font-size: 12px; }
 
 @media (max-width: 900px) {
-  .cpu-board, .qfs-grid, .virtio-diagram { grid-template-columns: minmax(0, 1fr); }
+  .cpu-board, .qfs-grid, .virtio-diagram, .net-grid { grid-template-columns: minmax(0, 1fr); }
   .swimlane-header, .swimlane-row { grid-template-columns: 44px minmax(0, 1fr) minmax(0, 1fr); }
   .swimlane-header span:nth-child(4), .swimlane-row > div:nth-child(4) { display: none; }
 }

@@ -74,4 +74,12 @@ test("renders real QEMU traces across all four Kernel Lab views and supports log
   await page.locator("#virtioNextBtn").click();
   await expect(page.locator("#virtioPhaseTitle")).toContainText("步骤 3 / 6");
   await expect(page.locator("#virtioDiagram")).toContainText("idx=1");
+
+  // View 5: VirtIO-Net & Ethernet/ARP/IPv4/ICMP/UDP packet stack
+  await page.locator('#viewTabs button[data-view="net"]').click();
+  await expect(page.locator("#netKpis")).toContainText("0x1af4:0x1000");
+  await expect(page.locator("#netKpis")).toContainText("52:54:00:12:34:56");
+  await expect(page.locator("#netPacketPills button")).toHaveCount(6);
+  await page.locator("#netPacketPills button").nth(5).click();
+  await expect(page.locator("#netPayload")).toContainText("QIAN-UDP-PONG-R18");
 });

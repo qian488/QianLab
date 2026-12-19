@@ -7,7 +7,7 @@ use crate::files::{FileRead, EBADF};
 use crate::memory::Memory;
 use crate::pipe::{self, End, Operation, Request};
 use crate::vmem;
-use crate::{interrupts, qfs, screen, speaker, virtio_blk, Serial};
+use crate::{interrupts, net, qfs, screen, speaker, virtio_blk, Serial};
 
 use super::{
     Context, Outcome, RunState, MAX_PROGRAM_PATH, SAVED_R10, SAVED_R8, SAVED_R9, SAVED_RAX,
@@ -624,7 +624,7 @@ pub(super) fn dispatch_syscall(frame: &mut Context, state: &mut RunState) -> boo
             }
         }
         52 if state.process_calls => interrupts::key().map_or(-11, i64::from),
-        53..=62 if state.process_calls => {
+        53..=62 | 64..=67 if state.process_calls => {
             let memory = unsafe { &*state.memory };
             dispatch_storage_syscall(
                 number,
@@ -795,6 +795,58 @@ pub(super) fn dispatch_storage_syscall(
                             }
                         }
                         Err(error) => error,
+                    }
+                }
+                Err(error) => error,
+            }
+        }
+        64 => net::info().unwrap_or_else(|error| error),
+        65 => net::ping(arg0 as u32, arg1 as u16).unwrap_or_else(|error| error),
+        66 => {
+            let dst_ip = arg0 as u32;
+            let src_port = ((arg1 >> 16) & 0xffff) as u16;
+            let dst_port = (arg1 & 0xffff) as u16;
+            let len = arg3 as usize;
+            if len > net::MAX_UDP_PAYLOAD {
+                -22
+            } else {
+                let mut data = alloc::vec![0u8; len];
+                if !data.is_empty()
+                    && unsafe {
+                        Memory::copy_from_pinned_root(kernel_root, user_root, arg2, &mut data)
+                    }
+                    .is_err()
+                {
+                    -14
+                } else {
+                    net::udp_send(dst_ip, src_port, dst_port, &data)
+                        .map(|n| n as i64)
+                        .unwrap_or_else(|error| error)
+                }
+            }
+        }
+        67 => {
+            let local_port = arg0 as u16;
+            let buf_ptr = arg1;
+            let buf_len = (arg2 as usize).min(net::MAX_UDP_PAYLOAD);
+            let timeout = arg3;
+            let mut data = alloc::vec![0u8; buf_len];
+            match net::udp_recv(local_port, &mut data, timeout) {
+                Ok(n) => {
+                    if n == 0
+                        || unsafe {
+                            Memory::copy_to_pinned_root_writable(
+                                kernel_root,
+                                user_root,
+                                buf_ptr,
+                                &data[..n],
+                            )
+                        }
+                        .is_ok()
+                    {
+                        n as i64
+                    } else {
+                        -14
                     }
                 }
                 Err(error) => error,

@@ -730,6 +730,153 @@ def build_virtio_trace():
     }
 
 
+def build_net_trace():
+    log_path = OS_TARGET / "virtio-net" / "release" / "serial.log"
+    lines = log_path.read_text(encoding="utf-8").splitlines() if log_path.is_file() else []
+    pci_line = next((l for l in lines if l.startswith("virtio-net: pci ")), "")
+    pci = kv_pairs(pci_line)
+    arp_line = next((l for l in lines if l.startswith("net: arp resolved ")), "")
+    gw_mac = kv_pairs(arp_line).get("mac", "52:55:0a:00:02:02")
+    udp_tx_line = next((l for l in lines if l.startswith("net: udp tx ")), "")
+    udp_dst = kv_pairs(udp_tx_line).get("dst", "10.0.2.2:50000")
+    host_port = int(udp_dst.split(":")[1]) if ":" in udp_dst else 50000
+    guest_mac = pci.get("mac", "52:54:00:12:34:56")
+
+    packets = []
+    tx_used = 0
+    rx_used = 0
+    for line_no, raw in enumerate(lines, 1):
+        if raw.startswith("net: arp tx "):
+            tx_used += 1
+            packets.append({
+                "step": len(packets) + 1,
+                "line": line_no,
+                "dir": "TX",
+                "proto": "ARP",
+                "summary": "ARP Request · Who has 10.0.2.2? Tell 10.0.2.15",
+                "tx_used": tx_used,
+                "rx_used": rx_used,
+                "layers": [
+                    {"name": "VirtIO-Net Hdr (10 B)", "fields": "flags=0x00 · gso_type=NONE · TX Queue #1"},
+                    {"name": "L2 Ethernet II (14 B)", "fields": f"src={guest_mac} → dst=ff:ff:ff:ff:ff:ff (Broadcast) · EtherType=0x0806"},
+                    {"name": "L2.5 ARP (28 B)", "fields": f"op=1 (REQUEST) · sender=10.0.2.15 ({guest_mac}) · target=10.0.2.2"},
+                ],
+                "payload": "(无 L4 载荷 — 广播解析网关 MAC)",
+                "raw": raw,
+            })
+        elif raw.startswith("net: arp resolved "):
+            rx_used += 1
+            packets.append({
+                "step": len(packets) + 1,
+                "line": line_no,
+                "dir": "RX",
+                "proto": "ARP",
+                "summary": f"ARP Reply · 10.0.2.2 is at {gw_mac}",
+                "tx_used": tx_used,
+                "rx_used": rx_used,
+                "layers": [
+                    {"name": "VirtIO-Net Hdr (10 B)", "fields": "RX Queue #0 DMA 写入后重投 avail ring"},
+                    {"name": "L2 Ethernet II (14 B)", "fields": f"src={gw_mac} → dst={guest_mac} · EtherType=0x0806"},
+                    {"name": "L2.5 ARP (28 B)", "fields": f"op=2 (REPLY) · sender=10.0.2.2 ({gw_mac}) · 写入内核 ARP 缓存"},
+                ],
+                "payload": f"ARP Cache[10.0.2.2] = {gw_mac}",
+                "raw": raw,
+            })
+        elif raw.startswith("net: icmp tx "):
+            tx_used += 1
+            packets.append({
+                "step": len(packets) + 1,
+                "line": line_no,
+                "dir": "TX",
+                "proto": "ICMP",
+                "summary": "ICMP Echo Request (ping 10.0.2.2 seq=1)",
+                "tx_used": tx_used,
+                "rx_used": rx_used,
+                "layers": [
+                    {"name": "VirtIO-Net Hdr (10 B)", "fields": "TX Queue #1 · 10B 零头 + 57B 帧 DMA 发出"},
+                    {"name": "L2 Ethernet II (14 B)", "fields": f"src={guest_mac} → dst={gw_mac} · EtherType=0x0800"},
+                    {"name": "L3 IPv4 (20 B)", "fields": "src=10.0.2.15 → dst=10.0.2.2 · TTL=64 · proto=1 (ICMP) · 头部校验和 OK"},
+                    {"name": "L4 ICMP (8 B + 15 B)", "fields": "type=8 (Echo Request) · id=0x514e · seq=1 · CRC16 校验和 OK"},
+                ],
+                "payload": "QIANOS-PING-R18",
+                "raw": raw,
+            })
+        elif raw.startswith("net: icmp rx "):
+            rx_used += 1
+            packets.append({
+                "step": len(packets) + 1,
+                "line": line_no,
+                "dir": "RX",
+                "proto": "ICMP",
+                "summary": "ICMP Echo Reply (来自 QEMU 网关 10.0.2.2 seq=1)",
+                "tx_used": tx_used,
+                "rx_used": rx_used,
+                "layers": [
+                    {"name": "VirtIO-Net Hdr (10 B)", "fields": "RX Queue #0 DMA 接收并回收描述符"},
+                    {"name": "L2 Ethernet II (14 B)", "fields": f"src={gw_mac} → dst={guest_mac} · EtherType=0x0800"},
+                    {"name": "L3 IPv4 (20 B)", "fields": "src=10.0.2.2 → dst=10.0.2.15 · proto=1 (ICMP) · 头部校验和通过"},
+                    {"name": "L4 ICMP (8 B + 15 B)", "fields": "type=0 (Echo Reply) · id=0x514e · seq=1 · 唤醒 SYS_NET_PING"},
+                ],
+                "payload": "QIANOS-PING-R18",
+                "raw": raw,
+            })
+        elif raw.startswith("net: udp tx "):
+            tx_used += 1
+            packets.append({
+                "step": len(packets) + 1,
+                "line": line_no,
+                "dir": "TX",
+                "proto": "UDP",
+                "summary": f"UDP TX · 10.0.2.15:40000 → 10.0.2.2:{host_port} (13 B)",
+                "tx_used": tx_used,
+                "rx_used": rx_used,
+                "layers": [
+                    {"name": "VirtIO-Net Hdr (10 B)", "fields": "SYS_NET_UDP_SEND (66) 锁外封装并推送 TX Queue #1"},
+                    {"name": "L2 Ethernet II (14 B)", "fields": f"src={guest_mac} → dst={gw_mac} · EtherType=0x0800"},
+                    {"name": "L3 IPv4 (20 B)", "fields": "src=10.0.2.15 → dst=10.0.2.2 · proto=17 (UDP) · QEMU SLIRP 转发至宿主机 127.0.0.1"},
+                    {"name": "L4 UDP (8 B + 13 B)", "fields": f"src_port=40000 → dst_port={host_port} · len=21 · 伪首部校验和 OK"},
+                ],
+                "payload": "QIAN-UDP-PING",
+                "raw": raw,
+            })
+        elif raw.startswith("net: udp rx "):
+            rx_used += 1
+            packets.append({
+                "step": len(packets) + 1,
+                "line": line_no,
+                "dir": "RX",
+                "proto": "UDP",
+                "summary": f"UDP RX · 10.0.2.2:{host_port} → 10.0.2.15:40000 (17 B)",
+                "tx_used": tx_used,
+                "rx_used": rx_used,
+                "layers": [
+                    {"name": "VirtIO-Net Hdr (10 B)", "fields": "宿主机 Python UDP 应答经 QEMU NAT 写入 RX Queue #0"},
+                    {"name": "L2 Ethernet II (14 B)", "fields": f"src={gw_mac} → dst={guest_mac} · EtherType=0x0800"},
+                    {"name": "L3 IPv4 (20 B)", "fields": "src=10.0.2.2 → dst=10.0.2.15 · proto=17 (UDP)"},
+                    {"name": "L4 UDP (8 B + 17 B)", "fields": f"src_port={host_port} → dst_port=40000 · 入队并由 SYS_NET_UDP_RECV (67) 拷贝至用户态"},
+                ],
+                "payload": "QIAN-UDP-PONG-R18",
+                "raw": raw,
+            })
+
+    return {
+        "pci": {
+            "vendor_device": "0x1af4:0x1000",
+            "slot": int(pci.get("slot", 3)),
+            "io_base": pci.get("io", "0xc000"),
+            "rxq": int(pci.get("rxq", 256)),
+            "txq": int(pci.get("txq", 256)),
+            "mac": guest_mac,
+            "local_ip": "10.0.2.15",
+            "gateway_ip": "10.0.2.2",
+            "gateway_mac": gw_mac,
+            "host_port": host_port,
+        },
+        "packets": packets,
+        "log": lines,
+    }
+
+
 def main():
     smp_scenarios = []
     for path, sid, title, subtitle in (
@@ -828,6 +975,7 @@ def main():
         },
         "qfs": qfs_stages,
         "virtio": build_virtio_trace(),
+        "net": build_net_trace(),
     }
 
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)

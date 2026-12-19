@@ -20,6 +20,7 @@ mod initramfs;
 mod interrupts;
 mod journal;
 mod memory;
+mod net;
 mod pipe;
 mod process;
 mod qfs;
@@ -31,6 +32,7 @@ mod speaker;
 mod spin;
 mod user;
 mod virtio_blk;
+mod virtio_net;
 mod vmem;
 
 const NATIVE_PROGRAMS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/native-programs.bin"));
