@@ -1,6 +1,7 @@
 use std::fs;
 use std::path::PathBuf;
 use std::process::{Command, Output};
+use std::sync::atomic::{AtomicUsize, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 const SUM: &str = include_str!("fixtures/native-sum.qian");
@@ -11,11 +12,16 @@ struct Fixture {
 
 impl Fixture {
     fn new(source: &str) -> Self {
+        static NEXT_DIR: AtomicUsize = AtomicUsize::new(0);
+        let index = NEXT_DIR.fetch_add(1, Ordering::Relaxed);
         let stamp = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
-        let dir = std::env::temp_dir().join(format!("qian-native-{}-{stamp}", std::process::id()));
+        let dir = std::env::temp_dir().join(format!(
+            "qian-native-{}-{stamp}-{index}",
+            std::process::id()
+        ));
         fs::create_dir(&dir).unwrap();
         fs::write(dir.join("sample.qian"), source).unwrap();
         Self { dir }
