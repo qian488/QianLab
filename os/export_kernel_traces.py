@@ -1,0 +1,830 @@
+"""Export real QianOS QEMU serial logs and QianFS disk snapshots into JSON for web/kernel-lab."""
+
+import json
+from pathlib import Path
+import re
+import struct
+import zlib
+
+
+ROOT = Path(__file__).resolve().parents[1]
+OS_TARGET = ROOT / "os" / "target"
+OUTPUT = ROOT / "web" / "kernel-lab" / "data" / "traces.json"
+
+SECTOR = 512
+SECTORS = 256
+INODE_START_LBA = 1
+INODE_COUNT = 32
+INODE_BYTES = 64
+BITMAP_LBA = 5
+JOURNAL_HDR_LBA = 16
+JOURNAL_DATA_LBA = 17
+DATA_START_LBA = 48
+
+
+def kv_pairs(text):
+    return dict(re.findall(r"([a-zA-Z0-9_-]+)=([^\s]+)", text))
+
+
+def parse_smp_log(log_path, scenario_id, title, subtitle, cpus=2):
+    lines = log_path.read_text(encoding="utf-8").splitlines()
+    events = []
+    pages_before = None
+    pages_after = None
+    off_lock_storage = 0
+    cow_ops = 0
+    shootdowns = 0
+    dispatches = 0
+    roots = {}
+
+    for line_no, raw in enumerate(lines, 1):
+        kv = kv_pairs(raw)
+        event = None
+        if raw.startswith("smp-root: register "):
+            roots[kv["root"]] = {"incarnation": int(kv["incarnation"]), "version": 0, "active": True}
+            event = {
+                "kind": "root-register",
+                "lane": "root",
+                "cpu": 0,
+                "pid": None,
+                "root": kv["root"],
+                "seq": None,
+                "lock": "runtime",
+                "label": f"注册页表根 {kv['root']}",
+                "detail": f"incarnation={kv['incarnation']} version=0",
+            }
+        elif raw.startswith("smp-root: retire "):
+            if kv["root"] in roots:
+                roots[kv["root"]]["active"] = False
+                roots[kv["root"]]["version"] = int(kv.get("version", 0))
+            event = {
+                "kind": "root-retire",
+                "lane": "root",
+                "cpu": 0,
+                "pid": None,
+                "root": kv["root"],
+                "seq": None,
+                "lock": "runtime",
+                "label": f"退役页表根 {kv['root']}",
+                "detail": f"incarnation={kv['incarnation']} version={kv['version']}",
+            }
+        elif raw.startswith("smp-concurrent: process dispatch "):
+            dispatches += 1
+            event = {
+                "kind": "dispatch",
+                "lane": "cpu",
+                "cpu": int(kv["cpu"]),
+                "pid": int(kv["pid"]),
+                "root": kv["root"],
+                "seq": int(kv["seq"]),
+                "lock": "user",
+                "label": f"派发 PID {kv['pid']} (seq={kv['seq']})",
+                "detail": f"CPU {kv['cpu']} 切换 CR3={kv['root']} 进入 Ring-3",
+            }
+        elif raw.startswith("smp-concurrent: process stop "):
+            vec = kv["vector"]
+            vec_name = {"0x80": "INT 0x80", "0x81": "SYSCALL", "0xe": "#PF 缺页", "0xef": "LAPIC 抢占"}.get(vec, vec)
+            event = {
+                "kind": "stop",
+                "lane": "cpu",
+                "cpu": int(kv["cpu"]),
+                "pid": int(kv["pid"]),
+                "root": None,
+                "seq": int(kv["seq"]),
+                "lock": "runtime",
+                "label": f"陷入 {vec_name}",
+                "detail": f"PID {kv['pid']} seq={kv['seq']} ticks={kv['ticks']} local_queries={kv.get('local-queries', '0')}",
+            }
+        elif raw.startswith("smp-concurrent: process page-fault "):
+            event = {
+                "kind": "page-fault",
+                "lane": "cpu",
+                "cpu": int(kv["cpu"]),
+                "pid": int(kv["pid"]),
+                "root": None,
+                "seq": None,
+                "lock": "runtime",
+                "label": f"#PF {kv['address']} (err={kv['error']})",
+                "detail": f"CPU {kv['cpu']} PID {kv['pid']} 访问 {kv['address']} 错误码 {kv['error']}",
+            }
+        elif raw.startswith("smp-concurrent: off-lock storage "):
+            off_lock_storage += 1
+            event = {
+                "kind": "off-lock-storage",
+                "lane": "cpu",
+                "cpu": int(kv["cpu"]),
+                "pid": int(kv["pid"]),
+                "root": None,
+                "seq": int(kv["seq"]),
+                "lock": "off-lock-storage",
+                "label": f"锁外存储 I/O (reply={kv['reply']})",
+                "detail": f"R15：CPU {kv['cpu']} 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq={kv['seq']}",
+            }
+        elif raw.startswith("smp-cow: "):
+            action = raw.split()[1]
+            if action == "copied":
+                cow_ops += 1
+            lock_state = "off-lock-cow" if action == "copied" else "runtime"
+            action_cn = {
+                "prepare": "准备锁外 COW（钉住源帧）",
+                "copied": "锁外复制 4 KiB 物理帧",
+                "publish": "复核根版本并发布新 PTE",
+                "merge": "复核根版本直接合并（避免重复复制）",
+                "cancel": f"取消锁外 COW ({kv.get('reason', '')})",
+            }.get(action, action)
+            pid_val = int(kv["pid"]) if "pid" in kv else None
+            cpu_val = int(kv["cpu"]) if "cpu" in kv else (0 if pid_val == 1 else 1)
+            event = {
+                "kind": f"cow-{action}",
+                "lane": "cpu",
+                "cpu": cpu_val,
+                "pid": pid_val,
+                "root": kv.get("root"),
+                "seq": int(kv["seq"]) if "seq" in kv else None,
+                "lock": lock_state,
+                "label": action_cn,
+                "detail": f"addr={kv.get('address', '')} root={kv.get('root', '')} ver={kv.get('version', '-')}",
+            }
+        elif raw.startswith("smp-anon: "):
+            action = raw.split()[1]
+            lock_state = "off-lock-anon" if action == "zeroed" else "runtime"
+            action_cn = {
+                "prepare": "准备锁外匿名页分配",
+                "zeroed": "锁外清零 4 KiB 物理帧",
+                "publish": "发布匿名页 PTE",
+            }.get(action, action)
+            event = {
+                "kind": f"anon-{action}",
+                "lane": "cpu",
+                "cpu": int(kv["cpu"]),
+                "pid": int(kv["pid"]),
+                "root": kv.get("root"),
+                "seq": int(kv["seq"]) if "seq" in kv else None,
+                "lock": lock_state,
+                "label": action_cn,
+                "detail": f"addr={kv.get('address', '')} ver={kv.get('version', '-')}",
+            }
+        elif raw.startswith("smp-concurrent: vmem shootdown "):
+            shootdowns += 1
+            event = {
+                "kind": "shootdown-send",
+                "lane": "cpu",
+                "cpu": int(kv["cpu"]),
+                "target": int(kv["target"]),
+                "pid": int(kv["pid"]),
+                "root": kv["root"],
+                "seq": None,
+                "lock": "shootdown",
+                "label": f"发送 TLB Shootdown IPI → CPU {kv['target']}",
+                "detail": f"op={kv['op']} addr={kv['address']} pages={kv['pages']} gen={kv['generation']}",
+            }
+        elif raw.startswith("smp-concurrent: vmem ack "):
+            event = {
+                "kind": "shootdown-ack",
+                "lane": "cpu",
+                "cpu": int(kv["target"]),
+                "source_cpu": int(kv["cpu"]),
+                "pid": int(kv["pid"]),
+                "root": kv["root"],
+                "seq": None,
+                "lock": "shootdown",
+                "label": f"CPU {kv['target']} 执行 {kv['ack']} 并回复 ACK",
+                "detail": f"gen={kv['generation']} addr={kv['address']} pages={kv['pages']}",
+            }
+        elif raw.startswith("smp-concurrent: vmem complete "):
+            event = {
+                "kind": "shootdown-complete",
+                "lane": "cpu",
+                "cpu": int(kv["cpu"]),
+                "pid": int(kv["pid"]),
+                "root": kv["root"],
+                "seq": None,
+                "lock": "runtime",
+                "label": f"事务完成 · 回收 {kv['retired']} 物理帧",
+                "detail": f"op={kv['op']} gen={kv['generation']} addr={kv['address']}",
+            }
+        elif raw.startswith("smp-transaction: local-update "):
+            if kv["root"] in roots:
+                roots[kv["root"]]["version"] = int(kv["version"])
+            event = {
+                "kind": "tx-local",
+                "lane": "root",
+                "cpu": 0,
+                "pid": None,
+                "root": kv["root"],
+                "version": int(kv["version"]),
+                "seq": None,
+                "lock": "runtime",
+                "label": f"页表根 {kv['root']} → v{kv['version']} ({kv['op']})",
+                "detail": raw,
+            }
+        elif raw.startswith("smp-transaction: prepare "):
+            event = {
+                "kind": "tx-prepare",
+                "lane": "root",
+                "cpu": int(kv["cpu"]),
+                "pid": None,
+                "root": kv["root"],
+                "version": int(kv["new-version"]),
+                "seq": None,
+                "lock": "shootdown",
+                "label": f"开启事务 #{kv['id']} v{kv['old-version']}→v{kv['new-version']} ({kv['op']})",
+                "detail": f"active_mask={kv['active']} addr={kv['address']} pages={kv['pages']}",
+            }
+        elif raw.startswith("process: fork "):
+            event = {
+                "kind": "fork",
+                "lane": "cpu",
+                "cpu": 0,
+                "pid": int(kv["parent"]),
+                "child_pid": int(kv["pid"]),
+                "root": None,
+                "seq": None,
+                "lock": "runtime",
+                "label": f"fork() PID {kv['parent']} → PID {kv['pid']}",
+                "detail": f"共享 {kv['shared']} 页 · 空闲页 {kv['pages-before']}→{kv['pages-after']}",
+            }
+        elif raw.startswith("thread: create "):
+            event = {
+                "kind": "thread",
+                "lane": "cpu",
+                "cpu": 0,
+                "pid": int(kv["parent"]),
+                "child_pid": int(kv["pid"]),
+                "root": kv["root"],
+                "seq": None,
+                "lock": "runtime",
+                "label": f"创建同根线程 PID {kv['pid']}",
+                "detail": f"共享 root={kv['root']} stack={kv['stack']}",
+            }
+        elif raw.startswith("process: exit "):
+            event = {
+                "kind": "exit",
+                "lane": "cpu",
+                "cpu": 0 if int(kv["pid"]) == 1 else 1,
+                "pid": int(kv["pid"]),
+                "root": None,
+                "seq": None,
+                "lock": "runtime",
+                "label": f"PID {kv['pid']} 退出 (status={kv['status']})",
+                "detail": raw,
+            }
+        elif raw.startswith("process: fault "):
+            event = {
+                "kind": "fault-kill",
+                "lane": "cpu",
+                "cpu": 0 if int(kv["pid"]) == 1 else 1,
+                "pid": int(kv["pid"]),
+                "root": None,
+                "seq": None,
+                "lock": "runtime",
+                "label": f"PID {kv['pid']} 触发预期保护缺页终止 (vec={kv['vector']})",
+                "detail": raw,
+            }
+        elif raw.startswith("smp-concurrent: complete "):
+            pages_before = int(kv["pages-before"])
+            pages_after = int(kv["pages-after"])
+
+        if event is not None:
+            event["step"] = len(events) + 1
+            event["line"] = line_no
+            event["raw"] = raw
+            events.append(event)
+
+    return {
+        "id": scenario_id,
+        "title": title,
+        "subtitle": subtitle,
+        "cpus": cpus,
+        "source_log": str(log_path.relative_to(ROOT)).replace("\\", "/"),
+        "pages_before": pages_before,
+        "pages_after": pages_after,
+        "summary": {
+            "events": len(events),
+            "dispatches": dispatches,
+            "off_lock_storage": off_lock_storage,
+            "cow_copies": cow_ops,
+            "shootdowns": shootdowns,
+        },
+        "events": events,
+    }
+
+
+def parse_vm_pressure_log(log_path):
+    lines = log_path.read_text(encoding="utf-8").splitlines()
+    # Keep boot line + all events from filemap reserve onwards (skipping 200-line shmem drain loop)
+    start_idx = next(
+        (i for i, line in enumerate(lines) if line.startswith("filemap: reserve ")),
+        0,
+    )
+    selected = [(3, lines[2])] + [(i + 1, line) for i, line in enumerate(lines[start_idx:], start_idx)]
+    events = []
+    free_pages = 224
+    mappings = {}
+    swap_slots = {0: None, 1: None}
+
+    for line_no, raw in selected:
+        kv = kv_pairs(raw)
+        kind = None
+        label = None
+        detail = raw
+        if raw.startswith("fs: boot "):
+            free_pages = int(kv["pages"])
+            kind = "boot"
+            label = f"3 MiB 内核启动 · 总空闲页 {free_pages}（压测前已消耗至 2 页）"
+        elif raw.startswith("filemap: reserve "):
+            free_pages = int(kv["pages-after"])
+            mappings[kv["address"]] = {"type": "archive", "frame": None, "state": "reserved", "prot": "R"}
+            kind = "reserve"
+            label = f"映射干净归档文件页 A ({kv['address']})"
+        elif raw.startswith("filemap: fault "):
+            free_pages = int(kv["pages-after"])
+            mappings[kv["address"]] = {"type": "archive", "frame": kv["frame"], "state": "resident", "prot": "R"}
+            kind = "fault-map"
+            label = f"归档页 A 缺页装入物理帧 {kv['frame']}"
+        elif raw.startswith("vmem: reserve "):
+            free_pages = int(kv["pages-after"])
+            mappings["0x40012000"] = {"type": "anon", "frame": None, "state": "reserved", "prot": "RW"}
+            mappings["0x40013000"] = {"type": "anon", "frame": None, "state": "reserved", "prot": "RW"}
+            kind = "reserve"
+            label = "保留两页匿名区 X (0x40012000) & Y (0x40013000)"
+        elif raw.startswith("vmem: commit "):
+            free_pages = int(kv["pages-after"])
+            addr = kv["address"]
+            frame = "0x2df000" if addr in ("0x40012000", "0x40013000") else "auto"
+            mappings[addr] = {"type": "anon", "frame": frame, "state": "dirty", "prot": "RW"}
+            kind = "anon-commit"
+            label = f"匿名页 {addr} 缺页分配物理帧 (空闲页→{free_pages})"
+        elif raw.startswith("disk-file: reserve "):
+            mappings[kv["address"]] = {"type": "disk-file", "frame": None, "state": "reserved", "prot": "R"}
+            kind = "reserve"
+            label = f"保留磁盘文件映射 D ({kv['address']}，延迟 IRQ)"
+        elif raw.startswith("disk-file: block "):
+            mappings["0x40011000"]["state"] = "io-wait"
+            kind = "io-block"
+            label = f"PID 1 在磁盘文件页 D 缺页阻塞 (ticket={kv['ticket']})"
+        elif raw.startswith("ata-async: irq ") and len([e for e in events if e["kind"] == "ata-irq"]) < 2:
+            kind = "ata-irq"
+            label = f"ATA IRQ15 到达 (ticket={kv['ticket']} status={kv['status']}) · PID 2 并发推进"
+        elif raw.startswith("page-cache: reclaim "):
+            free_pages = 1
+            mappings["0x40010000"]["state"] = "reclaimed"
+            mappings["0x40010000"]["frame"] = None
+            kind = "reclaim"
+            label = f"0 空闲页触发回收：释放干净归档页 A 帧 {kv['frame']}"
+        elif raw.startswith("disk-file: map "):
+            free_pages = 0
+            mappings[kv["address"]] = {"type": "disk-file", "frame": kv["frame"], "state": "resident", "prot": "R"}
+            kind = "disk-map"
+            label = f"复用刚回收的帧 {kv['frame']} 安装磁盘文件页 D"
+        elif raw.startswith("swap: out "):
+            slot = int(kv["slot"])
+            addr = kv["address"]
+            free_pages = 1
+            swap_slots[slot] = {"address": addr, "frame": kv["frame"]}
+            mappings[addr] = {"type": "anon", "frame": None, "state": f"swapped(slot {slot})", "prot": "RW"}
+            kind = "swap-out"
+            label = f"内存耗尽触发换出：{addr} → Swap 槽 {slot} (释放 {kv['frame']})"
+        elif raw.startswith("swap: in "):
+            slot = int(kv["slot"])
+            addr = kv["address"]
+            free_pages = 0
+            swap_slots[slot] = None
+            mappings[addr] = {"type": "anon", "frame": "0x2df000", "state": "dirty", "prot": "RW"}
+            kind = "swap-in"
+            label = f"重访 {addr}：从 Swap 槽 {slot} 读回 4 KiB 并恢复可写映射"
+        elif raw.startswith("swap: discard "):
+            slot = int(kv["slot"])
+            swap_slots[slot] = None
+            kind = "swap-discard"
+            label = f"munmap 丢弃 Swap 槽 {slot}"
+        elif raw.startswith("vmem: unmap "):
+            free_pages = int(kv["pages-after"])
+            for a in ("0x40012000", "0x40013000"):
+                mappings.pop(a, None)
+            kind = "unmap"
+            label = f"解除匿名区映射，回收 {kv['resident']} 帧 (空闲页→{free_pages})"
+        elif raw.startswith("fs: complete "):
+            free_pages = int(kv["pages"])
+            mappings.clear()
+            kind = "complete"
+            label = f"实验完成：精确归还全部 {free_pages} 个物理页，0 换页槽残留"
+
+        if kind is not None:
+            events.append({
+                "step": len(events) + 1,
+                "line": line_no,
+                "kind": kind,
+                "label": label,
+                "detail": detail,
+                "free_pages": free_pages,
+                "mappings": {k: dict(v) for k, v in mappings.items()},
+                "swap_slots": {str(k): (dict(v) if v else None) for k, v in swap_slots.items()},
+            })
+
+    return {
+        "source_log": str(log_path.relative_to(ROOT)).replace("\\", "/"),
+        "events": events,
+    }
+
+
+def parse_fork_cow_log(log_path):
+    lines = log_path.read_text(encoding="utf-8").splitlines()
+    events = []
+    free_pages = 7648
+    p1 = {"0x601ff000": "unmapped", "0x60200000": "unmapped", "0x60201000": "unmapped"}
+    p2 = None
+
+    for line_no, raw in enumerate(lines, 1):
+        kv = kv_pairs(raw)
+        kind = None
+        label = None
+        if raw.startswith("fs: boot "):
+            free_pages = int(kv["pages"])
+            kind = "boot"
+            label = f"启动 PID 1 · 空闲物理页 {free_pages}"
+        elif raw.startswith("vmem: reserve "):
+            free_pages = int(kv["pages-after"])
+            p1 = {k: "reserved" for k in p1}
+            kind = "reserve"
+            label = f"PID 1 保留 3 页跨 2 MiB 边界匿名区 ({kv['address']})"
+        elif raw.startswith("vmem: commit "):
+            free_pages = int(kv["pages-after"])
+            pid = int(kv["pid"])
+            addr = kv["address"]
+            if pid == 1:
+                p1[addr] = f"private({addr[-4:]})"
+            elif p2 is not None:
+                p2[addr] = f"child-new({addr[-4:]})"
+            kind = "commit"
+            label = f"PID {pid} 按需缺页分配 {addr} (空闲页 {kv['pages-before']}→{kv['pages-after']})"
+        elif raw.startswith("process: fork "):
+            free_pages = int(kv["pages-after"])
+            p1["0x601ff000"] = "COW(shared-A)"
+            p1["0x60200000"] = "COW(shared-B)"
+            p2 = dict(p1)
+            kind = "fork"
+            label = f"fork() 共享 {kv['shared']} 数据页（零拷贝，仅建子页表 {kv['pages-before']}→{kv['pages-after']}）"
+        elif raw.startswith("cow: write "):
+            free_pages = int(kv["pages-after"])
+            pid = int(kv["pid"])
+            addr = kv["address"]
+            mode = kv["mode"]
+            if pid == 2 and p2 is not None:
+                p2[addr] = "private(copied)"
+            elif pid == 1:
+                p1[addr] = "private(reused)" if mode == "reuse" else "private(copied)"
+            kind = f"cow-{mode}"
+            if mode == "copy":
+                label = f"PID {pid} 写 {addr} 触发 COW 复制（分配新帧 {kv['pages-before']}→{kv['pages-after']}）"
+            else:
+                label = f"PID {pid} 写 {addr} 独占帧直接升可写（零分配复用 {kv['pages-before']}→{kv['pages-after']}）"
+        elif raw.startswith("cow: copyout "):
+            free_pages = int(kv["pages-after"])
+            if p2 is not None:
+                p2[kv["address"]] = "private(copyout)"
+            kind = "cow-copy"
+            label = f"PID {kv['pid']} 系统调用读入 {kv['address']} 触发内核 copyout COW 复制"
+        elif raw.startswith("process: exit "):
+            pid = int(kv["pid"])
+            if pid == 2:
+                p2 = None
+            kind = "exit"
+            label = f"PID {pid} 退出 (status={kv['status']})，释放其页表与独占帧"
+        elif raw.startswith("fs: complete "):
+            free_pages = int(kv["pages"])
+            kind = "complete"
+            label = f"实验完成：全部物理页精确恢复至 {free_pages}"
+
+        if kind is not None:
+            events.append({
+                "step": len(events) + 1,
+                "line": line_no,
+                "kind": kind,
+                "label": label,
+                "raw": raw,
+                "free_pages": free_pages,
+                "p1": dict(p1),
+                "p2": dict(p2) if p2 is not None else None,
+            })
+    return {
+        "source_log": str(log_path.relative_to(ROOT)).replace("\\", "/"),
+        "events": events,
+    }
+
+
+def parse_qfs_snapshot(disk_path, stage_id, title, description, log_path=None):
+    disk = disk_path.read_bytes()
+    sb_raw = disk[0:SECTOR]
+    sb_magic = sb_raw[0:8].decode("ascii", errors="replace").rstrip("\x00")
+    sb_version, sb_sectors = struct.unpack_from("<II", sb_raw, 8)
+    sb_jseq = struct.unpack_from("<Q", sb_raw, 16)[0]
+    sb_crc_stored = struct.unpack_from("<I", sb_raw, 24)[0]
+    sb_crc_calc = zlib.crc32(sb_raw[0:24]) & 0xFFFFFFFF
+
+    # Inodes
+    inodes = []
+    used_data_lbas = {}
+    for slot in range(INODE_COUNT):
+        off = INODE_START_LBA * SECTOR + slot * INODE_BYTES
+        raw = disk[off:off + INODE_BYTES]
+        kind_code, parent, name_len = raw[0], raw[1], raw[2]
+        if kind_code == 0:
+            continue
+        size = struct.unpack_from("<I", raw, 4)[0]
+        name = raw[8:8 + name_len].decode("utf-8", errors="replace")
+        blocks = [b for b in struct.unpack_from("<12H", raw, 40) if b != 0]
+        preview = ""
+        if kind_code == 1 and size > 0 and blocks:
+            chunks = bytearray()
+            for lba in blocks:
+                used_data_lbas[lba] = name
+                chunks.extend(disk[lba * SECTOR:(lba + 1) * SECTOR])
+            data = bytes(chunks[:min(size, 64)])
+            if all(32 <= b < 127 or b in (9, 10, 13) for b in data):
+                preview = data.decode("ascii")
+            else:
+                preview = f"<binary {size} B: {data[:16].hex(' ')} ...>"
+        inodes.append({
+            "ino": slot,
+            "kind": "dir" if kind_code == 2 else "file",
+            "parent": parent,
+            "name": name or "/",
+            "size": size,
+            "blocks": blocks,
+            "preview": preview,
+        })
+
+    # Journal header
+    jh = disk[JOURNAL_HDR_LBA * SECTOR:(JOURNAL_HDR_LBA + 1) * SECTOR]
+    j_magic = jh[0:8].decode("ascii", errors="replace").rstrip("\x00")
+    j_seq = struct.unpack_from("<Q", jh, 8)[0]
+    j_entries = struct.unpack_from("<I", jh, 16)[0]
+    j_data_crc = struct.unpack_from("<I", jh, 20)[0]
+    j_targets = [struct.unpack_from("<I", jh, 24 + i * 4)[0] for i in range(min(j_entries, 16))]
+    j_hdr_crc = struct.unpack_from("<I", jh, 88)[0]
+    j_hdr_calc = zlib.crc32(jh[0:88]) & 0xFFFFFFFF
+    if j_magic != "QFSJRNL1":
+        j_status = "empty"
+        j_crc_valid = True
+    elif j_hdr_crc == j_hdr_calc and j_entries > 0:
+        payload = b"".join(
+            disk[(JOURNAL_DATA_LBA + i) * SECTOR:(JOURNAL_DATA_LBA + i + 1) * SECTOR]
+            for i in range(j_entries)
+        )
+        j_crc_valid = (zlib.crc32(payload) & 0xFFFFFFFF) == j_data_crc
+        j_status = "committed" if j_crc_valid else "corrupt-data"
+    else:
+        j_status = "torn-uncommitted"
+        j_crc_valid = False
+
+    # Sector classification + compact hex/ascii for non-zero sectors
+    sector_types = []
+    nonzero_sectors = {}
+    for lba in range(SECTORS):
+        sec = disk[lba * SECTOR:(lba + 1) * SECTOR]
+        non_zero = any(sec)
+        if lba == 0:
+            stype = "superblock"
+        elif 1 <= lba <= 4:
+            stype = "inode"
+        elif lba == BITMAP_LBA:
+            stype = "bitmap"
+        elif lba == JOURNAL_HDR_LBA:
+            stype = "journal-hdr" if non_zero else "journal-idle"
+        elif JOURNAL_DATA_LBA <= lba < JOURNAL_DATA_LBA + 16:
+            stype = "journal-data" if non_zero else "journal-idle"
+        elif lba in used_data_lbas:
+            stype = "data-used"
+        elif lba >= DATA_START_LBA:
+            stype = "data-free"
+        else:
+            stype = "reserved"
+        sector_types.append(stype)
+        if non_zero:
+            head = sec[:64]
+            ascii_head = "".join(chr(b) if 32 <= b < 127 else "." for b in head)
+            nonzero_sectors[str(lba)] = {
+                "owner": used_data_lbas.get(lba, stype),
+                "hex": head.hex(" "),
+                "ascii": ascii_head,
+            }
+
+    log_lines = []
+    if log_path and log_path.is_file():
+        log_lines = log_path.read_text(encoding="utf-8").splitlines()
+
+    return {
+        "id": stage_id,
+        "title": title,
+        "description": description,
+        "superblock": {
+            "magic": sb_magic,
+            "version": sb_version,
+            "total_sectors": sb_sectors,
+            "journal_seq": sb_jseq,
+            "crc_ok": sb_magic == "QIANFS01" and sb_crc_stored == sb_crc_calc,
+        },
+        "journal": {
+            "magic": j_magic,
+            "seq": j_seq,
+            "entries": j_entries,
+            "targets": j_targets,
+            "status": j_status,
+            "crc_valid": j_crc_valid,
+        },
+        "inodes": inodes,
+        "sector_types": sector_types,
+        "nonzero_sectors": nonzero_sectors,
+        "log": log_lines,
+    }
+
+
+def build_virtio_trace():
+    write_log = OS_TARGET / "virtio-blk" / "release" / "write.log"
+    cold_log = OS_TARGET / "virtio-blk" / "release" / "cold-read.log"
+    w_lines = write_log.read_text(encoding="utf-8").splitlines() if write_log.is_file() else []
+    r_lines = cold_log.read_text(encoding="utf-8").splitlines() if cold_log.is_file() else []
+    pci_line = next((l for l in w_lines if l.startswith("virtio-blk: pci ")), "")
+    pci = kv_pairs(pci_line)
+    return {
+        "pci": {
+            "vendor_device": "0x1af4:0x1001",
+            "slot": int(pci.get("slot", 4)),
+            "fn": int(pci.get("fn", 0)),
+            "io_base": pci.get("io", "0xc000"),
+            "queue_size": int(pci.get("qsz", 256)),
+            "sectors": int(pci.get("sectors", 256)),
+            "flush": pci.get("flush", "1") == "1",
+        },
+        "logs": {"write": w_lines, "cold_read": r_lines},
+        "steps": [
+            {
+                "step": 1,
+                "phase": "PCI 枚举与设备协商",
+                "avail_idx": 0,
+                "used_idx": 0,
+                "active_descs": [],
+                "ring_action": "probe",
+                "desc": "扫描 PCI 发现 0x1af4:0x1001 (slot 4)，启用 Bus Master DMA，读取 BAR0=0xc000，写 QUEUE_PFN 指向 2 MiB 以下恒等映射的 4 KiB 对齐 Split Virtqueue。",
+            },
+            {
+                "step": 2,
+                "phase": "用户态发起 SYS_VBLK_WRITE (4 KiB → LBA 8..15)",
+                "avail_idx": 0,
+                "used_idx": 0,
+                "active_descs": [0, 1, 2],
+                "ring_action": "build-chain",
+                "desc": "在独立 VBLK_DEVICE 锁下（不持全局 RUNTIME 锁）拷贝用户态 4 KiB 缓冲至恒等映射 DMA Bounce，串联 3 个描述符：Desc[0]=REQ_T_OUT(16B, NEXT) → Desc[1]=DATA(4096B, NEXT) → Desc[2]=STATUS(1B, WRITE)。",
+            },
+            {
+                "step": 3,
+                "phase": "写入 Available Ring 并敲响 QUEUE_NOTIFY 门铃",
+                "avail_idx": 1,
+                "used_idx": 0,
+                "active_descs": [0, 1, 2],
+                "ring_action": "notify",
+                "desc": "将链头索引 0 填入 avail.ring[0]，执行内存屏障后将 avail.idx 递增为 1，向 I/O 端口 0xc010 (QUEUE_NOTIFY) 写入队列号 0 唤醒 QEMU 后端设备。",
+            },
+            {
+                "step": 4,
+                "phase": "QEMU DMA 写入磁盘并回填 Used Ring",
+                "avail_idx": 1,
+                "used_idx": 1,
+                "active_descs": [2],
+                "ring_action": "used",
+                "desc": "设备沿描述符链直接 DMA 读取 4 KiB 写入虚拟磁盘 LBA 8..15，将状态字节 0x00 (VIRTIO_BLK_S_OK) 写回 Desc[2]，并推进 used.idx=1。",
+            },
+            {
+                "step": 5,
+                "phase": "SYS_VBLK_FLUSH 持久刷盘 + 越界拒绝",
+                "avail_idx": 2,
+                "used_idx": 2,
+                "active_descs": [0, 2],
+                "ring_action": "flush",
+                "desc": "发送 2 描述符链（REQ_T_FLUSH → STATUS）确保宿主机落盘；随后越界读写 LBA 256 被驱动直接拦截返回 -22 (EINVAL)。",
+            },
+            {
+                "step": 6,
+                "phase": "冷重启后 SYS_VBLK_READ (REQ_T_IN) 逐字节验真",
+                "avail_idx": 1,
+                "used_idx": 1,
+                "active_descs": [0, 1, 2],
+                "ring_action": "readback",
+                "desc": "全新 QEMU 实例冷启动后，Desc[1] 带 WRITE 标志接收设备 DMA 读回的 4 KiB 数据，4096 字节与首次写入逐字节吻合，物理页基线 7645→7645 零泄漏。",
+            },
+        ],
+    }
+
+
+def main():
+    smp_scenarios = []
+    for path, sid, title, subtitle in (
+        (
+            OS_TARGET / "smp-qfs" / "release" / "smp-run.log",
+            "smp-qfs",
+            "R15 双核锁外存储 + COW 并发",
+            "CPU 0 连续执行 QianFS 写/读事务，CPU 1 并发执行计算与 QianFS 列目录/读，53–62 号存储调用全部释放 RUNTIME 锁",
+        ),
+        (
+            OS_TARGET / "smp-concurrency" / "release" / "concurrent-vmem-unmap-epoch-2cpu.log",
+            "smp-shootdown",
+            "R11/R12 双核实时 munmap 与 TLB Shootdown",
+            "CPU 0 撤销跨 2 MiB 边界映射，向仍在运行同页表根的 CPU 1 发送 IPI，等待 invlpg ACK 后才安全回收 4 张物理帧",
+        ),
+        (
+            OS_TARGET / "smp-concurrency" / "release" / "concurrent-cow-epoch-2cpu.log",
+            "smp-cow",
+            "R12 双核同页表根 COW 竞态与版本复核",
+            "两核同时写入共享只读页，锁外复制后通过页表根版本号防重发布，保证全过程只复制 1 帧",
+        ),
+    ):
+        if path.is_file():
+            smp_scenarios.append(parse_smp_log(path, sid, title, subtitle))
+
+    qfs_dir = OS_TARGET / "qfs" / "release"
+    qfs_stages = []
+    for snap, stage_id, title, desc, log_name in (
+        (
+            "snap-1-create.img",
+            "create",
+            "阶段 1 · 首次格式化与写入",
+            "空 VirtIO 磁盘挂载格式化（QIANFS01），建立 /saves 目录、写入 /saves/hero.dat (QIAN-HERO-V1) 与 1500B 跨三扇区文件 /notes.txt。",
+            "create.log",
+        ),
+        (
+            "snap-2-persist.img",
+            "persist",
+            "阶段 2 · 冷重启校验、覆写与删除",
+            "冷重启无损挂载，核对两个文件全部字节；将 /saves/hero.dat 覆写为 QIAN-HERO-V2，拒绝删除非空目录 (-39)，删除 /notes.txt 并回收其 3 个数据块。",
+            "persist.log",
+        ),
+        (
+            "snap-3-crash-committed.img",
+            "crash-committed",
+            "阶段 3A · 模拟断电（已提交 Redo 日志 seq=99）",
+            "模拟“日志已提交落盘、主数据区尚未写回前断电”：LBA 16 存在合法 CRC32 的 QFSJRNL1 日志头，LBA 17 含新内容 QIAN-REPLAY!，但 hero.dat 原扇区仍是旧值 QIAN-HERO-V2。",
+            None,
+        ),
+        (
+            "snap-4-replayed.img",
+            "replayed",
+            "阶段 3B · 冷重启自动回放恢复",
+            "冷重启挂载校验日志头与数据区双 CRC32 均通过，内核自动将 LBA 17 回放到 hero.dat 数据扇区并清零日志头，返回状态 1（replayed），读出 QIAN-REPLAY!。",
+            "replay.log",
+        ),
+        (
+            "snap-5-crash-torn.img",
+            "crash-torn",
+            "阶段 4A · 模拟撕裂写入（未提交残缺日志 seq=100）",
+            "模拟写日志途中突然断电：LBA 16 写入残缺 QFSJRNL1 头（header_crc=0 校验不匹配），事务未提交。",
+            None,
+        ),
+        (
+            "snap-6-discarded.img",
+            "discarded",
+            "阶段 4B · 冷重启安全丢弃脏日志",
+            "冷重启挂载检测到日志 CRC32 校验失败，内核直接丢弃残缺日志并返回状态 2（discarded），/saves/hero.dat 安全保持 QIAN-REPLAY! 完好无损。",
+            "torn.log",
+        ),
+    ):
+        snap_path = qfs_dir / snap
+        if snap_path.is_file():
+            qfs_stages.append(
+                parse_qfs_snapshot(
+                    snap_path,
+                    stage_id,
+                    title,
+                    desc,
+                    (qfs_dir / log_name) if log_name else None,
+                )
+            )
+
+    reclaim_summary = json.loads(
+        (OS_TARGET / "page-reclaim-policy" / "release" / "summary.json").read_text(encoding="utf-8")
+    )
+
+    payload = {
+        "format": "qian-kernel-lab-traces",
+        "version": 1,
+        "smp": smp_scenarios,
+        "vm": {
+            "pressure": parse_vm_pressure_log(OS_TARGET / "pressure-scheduling" / "release" / "serial.log"),
+            "fork_cow": parse_fork_cow_log(OS_TARGET / "fork" / "release" / "serial.log"),
+            "reclaim_policies": reclaim_summary,
+        },
+        "qfs": qfs_stages,
+        "virtio": build_virtio_trace(),
+    }
+
+    OUTPUT.parent.mkdir(parents=True, exist_ok=True)
+    OUTPUT.write_text(json.dumps(payload, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
+    print(
+        f"Exported kernel traces -> {OUTPUT} "
+        f"(smp={len(smp_scenarios)}, qfs_stages={len(qfs_stages)}, "
+        f"size={OUTPUT.stat().st_size // 1024} KiB)"
+    )
+
+
+if __name__ == "__main__":
+    main()

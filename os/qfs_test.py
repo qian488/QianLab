@@ -368,18 +368,24 @@ def verify(image, release, target_dir, qemu_monitor, wait_for, *, linker):
     lines1 = run_phase(image, linker, folder, src, vdisk, "create", "PHASE_CREATE=1", 100, qemu_monitor, wait_for)
     if "qfs: formatted sectors=256" not in lines1:
         raise RuntimeError("QianFS create phase did not format disk")
+    (folder / "snap-1-create.img").write_bytes(vdisk.read_bytes())
 
     run_phase(image, linker, folder, src, vdisk, "persist", "PHASE_PERSIST=1", 200, qemu_monitor, wait_for)
+    (folder / "snap-2-persist.img").write_bytes(vdisk.read_bytes())
 
     hero_lba = find_hero_data_lba(vdisk.read_bytes())
     inject_committed_journal(vdisk, hero_lba, b"QIAN-REPLAY!")
+    (folder / "snap-3-crash-committed.img").write_bytes(vdisk.read_bytes())
     lines3 = run_phase(image, linker, folder, src, vdisk, "replay", "PHASE_REPLAY=1", 300, qemu_monitor, wait_for)
     if "qfs: journal replayed seq=99 entries=1" not in lines3:
         raise RuntimeError("QianFS replay phase did not replay committed redo journal")
+    (folder / "snap-4-replayed.img").write_bytes(vdisk.read_bytes())
 
     inject_torn_journal(vdisk)
+    (folder / "snap-5-crash-torn.img").write_bytes(vdisk.read_bytes())
     lines4 = run_phase(image, linker, folder, src, vdisk, "torn", "PHASE_TORN=1", 400, qemu_monitor, wait_for)
     if "qfs: journal discarded reason=uncommitted" not in lines4:
         raise RuntimeError("QianFS torn phase did not discard uncommitted journal")
+    (folder / "snap-6-discarded.img").write_bytes(vdisk.read_bytes())
 
     print("QEMU QianFS: 4-boot format, nested dirs, multi-block persist, unlink, redo replay and torn-write discard verified")

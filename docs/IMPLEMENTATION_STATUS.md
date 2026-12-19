@@ -231,3 +231,10 @@ R12 在提交 `be0f9ba` 完成阶段复验。本地 Debug 和 Release 短矩阵�
 - **现代 Qian 前端（[qian-frontend](../crates/qian-frontend/src/lib.rs)）**：新增十六进制整数字面量（`0x..`）、取模 `%`（降糖至既有指令）、短路逻辑 `&&`/`||`、`else if` 链、复合赋值（`+=`/`-=`/`*=`/`/=`/`%=`）、数组/对象原地索引与属性赋值（`arr[i] = v`、`obj.k = v`，降糖至 `set_at`/`set`）、`for i in a..b` / `a..=b` / `for v in arr` 循环与嵌套 `break`/`continue`。完全兼容既有 ISA 1/2 VM、Wasm 与 QianOS 裸机 VM（16/16 前端单元测试通过）。
 - **第三款示例与两套起步模板**：新增现代 Qian 街机示例 [《彗阵 · Comet Dash》](../examples/comet.qian) 与两套中文注释起步模板 [街机模板](../examples/templates/arcade-starter.qian)、[网格解谜模板](../examples/templates/puzzle-starter.qian)；`tests/console-parity.py` 扩展验证《灯径》《星匣》与《彗阵》三端（CLI / Wasm / QEMU VGA）逐帧与存档槽完全一致。
 - **M4 作品目录、Playground 导出与创作手册**：`tools/build_player.py` 生成离线预缓存的 `catalog.json` 及全部 5 套 `.qbc`/`.qcart`；独立播放器新增带分类筛选的作品目录；Playground 集成全部模板、现代 Qian 速查与一键「导出 .qcart」；发布完整 [M4 卡带创作手册](15-cartridge-guide.md)，全部 Playwright 浏览器与独立播放器端到端测试通过。
+
+## 交互式内核可视化实验台（QianOS Kernel Lab · Phase 1）
+
+新增零后端依赖的交互式内核原理实验台 [web/kernel-lab/](../web/kernel-lab/index.html) 及真实 QEMU 轨迹导出器 [os/export_kernel_traces.py](../os/export_kernel_traces.py)，将 R1–R16 真实内核串口日志与 6 份 QianFS 磁盘快照转化为可单步/播放/反查的交互演示：
+
+- **4 个交互视图**：多核 SMP 泳道（R15 锁外存储 / R11-R12 TLB Shootdown / 同根 COW 竞态，支持上传本地 `.log` 实时解析）、虚拟内存与换页台（3 MiB 内存压力回收+Swap / `fork` COW / FIFO vs Clock 硬件 `A` 位对照）、QianFS 256 扇区热力图与 6 阶段崩溃恢复（点击任意扇区检视前 64B 十六进制/ASCII 与双 CRC32 校验）、VirtIO-Blk Split-Virtqueue DMA 环路解剖器。
+- **验证**：`npm run build --prefix web`（新增 3 项解析与 FIFO/Clock 算法对标单测）与 Playwright Chromium E2E（[kernel-lab.spec.mjs](../web/test/browser/kernel-lab.spec.mjs)）全部通过，并由 `tools/build_player.py` 同步打包至 `web/dist/kernel-lab/`。

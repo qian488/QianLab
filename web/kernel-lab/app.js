@@ -1,0 +1,635 @@
+import { parseUploadedSmpLog, simulateReclaimPolicy } from "./parser.js";
+
+const $ = (id) => document.getElementById(id);
+
+let data;
+let activeView = "smp";
+
+// SMP state
+let smpScenarioIndex = 0;
+let smpStep = 1;
+let smpTimer = null;
+
+// VM state
+let vmMode = "pressure";
+let vmStep = 1;
+let vmTimer = null;
+let reclaimBudget = 4;
+
+// QFS state
+let qfsStageIndex = 0;
+let qfsSelectedLba = 0;
+
+// VirtIO state
+let virtioStep = 0;
+
+function showError(msg = "") {
+  const el = $("loadError");
+  el.hidden = !msg;
+  el.textContent = msg;
+}
+
+function switchView(view) {
+  activeView = view;
+  for (const btn of $("viewTabs").querySelectorAll("button[data-view]")) {
+    const on = btn.dataset.view === view;
+    btn.classList.toggle("active", on);
+    btn.setAttribute("aria-selected", String(on));
+  }
+  for (const id of ["smp", "vm", "qfs", "virtio"]) {
+    $(`view-${id}`).hidden = id !== view;
+  }
+  if (view !== "smp") stopSmpPlay();
+  if (view !== "vm") stopVmPlay();
+}
+
+/* ==================== VIEW 1: SMP ==================== */
+
+function currentSmp() {
+  return data.smp[smpScenarioIndex];
+}
+
+function stopSmpPlay() {
+  if (smpTimer) {
+    clearInterval(smpTimer);
+    smpTimer = null;
+    $("smpPlayBtn").textContent = "播放";
+  }
+}
+
+function lockPillMeta(lock) {
+  switch (lock) {
+    case "user": return ["RING-3 USER", "pill-user"];
+    case "off-lock-storage": return ["OFF-LOCK QFS/VBLK", "pill-storage"];
+    case "off-lock-cow": return ["OFF-LOCK COW", "pill-cow"];
+    case "off-lock-anon": return ["OFF-LOCK ANON", "pill-cow"];
+    case "shootdown": return ["TLB SHOOTDOWN", "pill-shootdown"];
+    default: return ["RUNTIME LOCK", "pill-runtime"];
+  }
+}
+
+function populateSmpSelect() {
+  const sel = $("smpScenarioSelect");
+  sel.replaceChildren();
+  data.smp.forEach((sc, idx) => {
+    const opt = document.createElement("option");
+    opt.value = String(idx);
+    opt.textContent = `${sc.title} (${sc.summary.events} 步)`;
+    sel.append(opt);
+  });
+  sel.value = String(smpScenarioIndex);
+}
+
+function renderSmpScenario() {
+  stopSmpPlay();
+  const sc = currentSmp();
+  smpStep = 1;
+  $("smpTitle").textContent = sc.title;
+  $("smpSubtitle").textContent = `${sc.subtitle} · 来源：${sc.source_log}`;
+  $("smpSlider").max = String(sc.events.length);
+  $("smpSlider").value = "1";
+
+  const kpis = [
+    ["内核事件总数", sc.summary.events, ""],
+    ["Ring-3 派发次数", sc.summary.dispatches, ""],
+    ["R15 锁外存储 I/O", sc.summary.off_lock_storage, sc.summary.off_lock_storage > 0 ? "ok" : ""],
+    ["锁外 COW 复制", sc.summary.cow_copies, ""],
+    ["跨核 TLB Shootdown", sc.summary.shootdowns, sc.summary.shootdowns > 0 ? "accent" : ""],
+    [
+      "物理页基线守恒",
+      sc.pages_before != null ? `${sc.pages_before} → ${sc.pages_after}` : "N/A",
+      sc.pages_before != null && sc.pages_before === sc.pages_after ? "ok" : "",
+    ],
+  ];
+  $("smpKpis").replaceChildren(...kpis.map(([label, val, cls]) => {
+    const box = document.createElement("div");
+    box.className = "kpi";
+    box.innerHTML = `<div class="kpi-label"></div><div class="kpi-val ${cls}"></div>`;
+    box.children[0].textContent = label;
+    box.children[1].textContent = String(val);
+    return box;
+  }));
+
+  const lane = $("smpSwimlane");
+  lane.replaceChildren();
+  sc.events.forEach((ev) => {
+    const row = document.createElement("div");
+    row.className = "swimlane-row";
+    row.dataset.step = String(ev.step);
+    row.setAttribute("role", "listitem");
+
+    const colStep = document.createElement("div");
+    colStep.className = "mono muted";
+    colStep.textContent = `#${ev.step}`;
+
+    const col0 = document.createElement("div");
+    const col1 = document.createElement("div");
+    const colRoot = document.createElement("div");
+
+    const chip = document.createElement("span");
+    chip.className = `lane-chip chip-${ev.lock}`;
+    chip.textContent = ev.label;
+
+    if (ev.lane === "root") colRoot.append(chip);
+    else if (ev.cpu === 1) col1.append(chip);
+    else col0.append(chip);
+
+    row.append(colStep, col0, col1, colRoot);
+    row.addEventListener("click", () => {
+      stopSmpPlay();
+      smpStep = ev.step;
+      updateSmpStep();
+    });
+    lane.append(row);
+  });
+
+  updateSmpStep();
+}
+
+function updateSmpStep() {
+  const sc = currentSmp();
+  smpStep = Math.max(1, Math.min(smpStep, sc.events.length));
+  $("smpSlider").value = String(smpStep);
+  $("smpStepCounter").textContent = `${smpStep} / ${sc.events.length}`;
+
+  const cpuState = [
+    { pid: "—", root: "—", lock: "IDLE", pill: "", event: "空闲" },
+    { pid: "—", root: "—", lock: "IDLE", pill: "", event: "空闲" },
+  ];
+  const roots = new Map();
+
+  for (let i = 0; i < smpStep; i += 1) {
+    const ev = sc.events[i];
+    if (ev.kind === "root-register") {
+      roots.set(ev.root, { version: 0, active: true });
+    } else if (ev.kind === "root-retire") {
+      roots.set(ev.root, { version: roots.get(ev.root)?.version ?? 0, active: false });
+    } else if (ev.root && ev.version !== undefined) {
+      const cur = roots.get(ev.root) ?? { version: 0, active: true };
+      cur.version = ev.version;
+      roots.set(ev.root, cur);
+    }
+    if (ev.lane === "cpu" && (ev.cpu === 0 || ev.cpu === 1)) {
+      const [lockText, pillCls] = lockPillMeta(ev.lock);
+      cpuState[ev.cpu] = {
+        pid: ev.pid ?? cpuState[ev.cpu].pid,
+        root: ev.root ?? cpuState[ev.cpu].root,
+        lock: lockText,
+        pill: pillCls,
+        event: ev.label,
+      };
+    }
+  }
+
+  const cur = sc.events[smpStep - 1];
+  [0, 1].forEach((cpu) => {
+    const st = cpuState[cpu];
+    $(`cpuCard${cpu}`).classList.toggle("active-step", cur.lane === "cpu" && cur.cpu === cpu);
+    const pill = $(`cpu${cpu}Lock`);
+    pill.textContent = st.lock;
+    pill.className = `lock-pill ${st.pill}`;
+    $(`cpu${cpu}Task`).textContent = `PID ${st.pid} · CR3 ${st.root}`;
+    $(`cpu${cpu}Event`).textContent = st.event;
+  });
+
+  const rootList = $("smpRootList");
+  rootList.replaceChildren();
+  for (const [addr, info] of roots.entries()) {
+    const div = document.createElement("div");
+    div.className = "root-item";
+    div.innerHTML = `<span>${addr}</span><span>v${info.version} · ${info.active ? "活跃" : "已退役"}</span>`;
+    rootList.append(div);
+  }
+  if (!roots.size) {
+    rootList.textContent = "等待注册页表根…";
+  }
+
+  const rows = $("smpSwimlane").children;
+  for (let i = 0; i < rows.length; i += 1) {
+    const isCur = i + 1 === smpStep;
+    rows[i].classList.toggle("current", isCur);
+    if (isCur) rows[i].scrollIntoView({ block: "nearest" });
+  }
+
+  $("smpInspectorDetail").textContent = `第 ${cur.step} 步（串口第 ${cur.line} 行）：${cur.label} — ${cur.detail}`;
+  $("smpInspectorRaw").textContent = cur.raw;
+}
+
+/* ==================== VIEW 2: VM / COW / RECLAIM ==================== */
+
+function stopVmPlay() {
+  if (vmTimer) {
+    clearInterval(vmTimer);
+    vmTimer = null;
+    $("vmPlayBtn").textContent = "播放";
+  }
+}
+
+function renderVmMode() {
+  stopVmPlay();
+  for (const btn of $("vmModeButtons").querySelectorAll("button[data-vm-mode]")) {
+    btn.classList.toggle("active", btn.dataset.vmMode === vmMode);
+  }
+  const isReclaim = vmMode === "reclaim";
+  $("vmTracePane").hidden = isReclaim;
+  $("vmReclaimPane").hidden = !isReclaim;
+
+  if (isReclaim) {
+    renderReclaimCompare();
+    return;
+  }
+
+  vmStep = 1;
+  const events = vmMode === "pressure" ? data.vm.pressure.events : data.vm.fork_cow.events;
+  $("vmSlider").max = String(events.length);
+  $("vmSlider").value = "1";
+  updateVmStep();
+}
+
+function updateVmStep() {
+  const events = vmMode === "pressure" ? data.vm.pressure.events : data.vm.fork_cow.events;
+  vmStep = Math.max(1, Math.min(vmStep, events.length));
+  $("vmSlider").value = String(vmStep);
+  $("vmStepCounter").textContent = `${vmStep} / ${events.length}`;
+  const ev = events[vmStep - 1];
+  const stage = $("vmStage");
+  stage.replaceChildren();
+
+  if (vmMode === "pressure") {
+    const memCard = document.createElement("div");
+    memCard.className = "subcard";
+    memCard.innerHTML = `<div class="subcard-head"><strong>3 MiB 物理帧池</strong><span class="lock-pill ${ev.free_pages === 0 ? "pill-runtime" : "pill-storage"}">${ev.free_pages} 页空闲</span></div>`;
+    const list = document.createElement("div");
+    list.className = "pte-list";
+    const entries = Object.entries(ev.mappings);
+    if (!entries.length) {
+      list.innerHTML = `<div class="muted">当前无活动压测映射（物理页已全部归还）。</div>`;
+    } else {
+      for (const [addr, info] of entries) {
+        const cls = info.state.startsWith("swapped") ? "swapped" : info.state;
+        const row = document.createElement("div");
+        row.className = `pte-row ${cls}`;
+        row.innerHTML = `<span class="mono">${addr} (${info.type})</span><span class="mono">${info.frame ?? "—"} · ${info.state}</span>`;
+        list.append(row);
+      }
+    }
+    memCard.append(list);
+
+    const swapCard = document.createElement("div");
+    swapCard.className = "subcard";
+    swapCard.innerHTML = `<div class="subcard-head"><strong>ATA Swap 换页槽（每槽 8 扇区 = 4 KiB）</strong></div>`;
+    const sList = document.createElement("div");
+    sList.className = "pte-list";
+    for (const [slotId, slot] of Object.entries(ev.swap_slots)) {
+      const row = document.createElement("div");
+      row.className = `pte-row ${slot ? "swapped" : ""}`;
+      row.innerHTML = `<span class="mono">Swap Slot ${slotId}</span><span class="mono">${slot ? `已存 ${slot.address} (原帧 ${slot.frame})` : "空闲"}</span>`;
+      sList.append(row);
+    }
+    swapCard.append(sList);
+    stage.append(memCard, swapCard);
+  } else {
+    const makeProcCard = (title, map) => {
+      const card = document.createElement("div");
+      card.className = "subcard";
+      card.innerHTML = `<div class="subcard-head"><strong>${title}</strong><span class="mono muted">空闲页 ${ev.free_pages}</span></div>`;
+      const list = document.createElement("div");
+      list.className = "pte-list";
+      if (!map) {
+        list.innerHTML = `<div class="muted">进程未创建或已退出回收。</div>`;
+      } else {
+        for (const [addr, st] of Object.entries(map)) {
+          const row = document.createElement("div");
+          row.className = `pte-row ${st.startsWith("COW") ? "cow" : st.startsWith("private") ? "dirty" : ""}`;
+          row.innerHTML = `<span class="mono">${addr}</span><span class="mono">${st}</span>`;
+          list.append(row);
+        }
+      }
+      card.append(list);
+      return card;
+    };
+    stage.append(makeProcCard("PID 1 (Parent)", ev.p1), makeProcCard("PID 2 (Child)", ev.p2));
+  }
+
+  $("vmInspectorLabel").textContent = `第 ${ev.step} 步（串口第 ${ev.line} 行）：${ev.label}`;
+  $("vmInspectorRaw").textContent = ev.raw ?? ev.detail;
+}
+
+function renderReclaimCompare() {
+  for (const btn of $("reclaimBudgetButtons").querySelectorAll("button[data-budget]")) {
+    btn.classList.toggle("active", Number(btn.dataset.budget) === reclaimBudget);
+  }
+  const summary = data.vm.reclaim_policies;
+  const seq = summary.access_order;
+  const box = $("reclaimCompare");
+  box.replaceChildren();
+
+  for (const policy of ["fifo", "clock"]) {
+    const qemu = summary.results.find((r) => r.policy === policy && r.budget === reclaimBudget);
+    const sim = simulateReclaimPolicy(policy, reclaimBudget, seq);
+    const card = document.createElement("div");
+    card.className = "subcard";
+    card.innerHTML = `
+      <div class="subcard-head">
+        <strong>${policy.toUpperCase()} 淘汰策略 · 预算 ${reclaimBudget} 页</strong>
+        <span class="lock-pill ${policy === "clock" && qemu.faults < 7 ? "pill-storage" : "pill-shootdown"}">
+          QEMU 实测缺页 ${qemu.faults} · 重装 ${qemu.reloads}
+        </span>
+      </div>
+      <div class="mono muted">淘汰顺序：QEMU=${qemu.evictions} / 模型=${sim.evictions} · 退出后空闲页=${qemu.free_pages_after_exit}</div>
+    `;
+    const table = document.createElement("table");
+    table.className = "reclaim-table mono";
+    table.innerHTML = `<thead><tr><th>#</th><th>访问页</th><th>结果</th><th>淘汰</th><th>常驻帧 (A位)</th></tr></thead><tbody></tbody>`;
+    const tbody = table.querySelector("tbody");
+    for (const row of sim.rows) {
+      const tr = document.createElement("tr");
+      const framesText = row.resident.map((s) => `${s.page}(${s.accessed ? "A=1" : "A=0"})`).join(" ");
+      tr.innerHTML = `
+        <td>${row.step}</td>
+        <td><strong>${row.page}</strong></td>
+        <td class="${row.outcome === "hit" ? "badge-hit" : "badge-fault"}">${row.outcome.toUpperCase()}</td>
+        <td>${row.evicted ?? "—"}</td>
+        <td>${framesText}</td>
+      `;
+      tbody.append(tr);
+    }
+    card.append(table);
+    box.append(card);
+  }
+}
+
+/* ==================== VIEW 3: QIANFS ==================== */
+
+function renderQfs() {
+  const pills = $("qfsStagePills");
+  pills.replaceChildren();
+  data.qfs.forEach((st, idx) => {
+    const btn = document.createElement("button");
+    btn.textContent = st.title;
+    btn.classList.toggle("active", idx === qfsStageIndex);
+    btn.addEventListener("click", () => {
+      qfsStageIndex = idx;
+      renderQfs();
+    });
+    pills.append(btn);
+  });
+
+  const stage = data.qfs[qfsStageIndex];
+  $("qfsPrevBtn").disabled = qfsStageIndex === 0;
+  $("qfsNextBtn").disabled = qfsStageIndex === data.qfs.length - 1;
+  $("qfsStageDesc").textContent = stage.description;
+
+  const jBadge = $("qfsJournalBadge");
+  const jMap = {
+    empty: ["日志空闲 (CLEAN)", "pill-storage"],
+    committed: ["已提交待回放 (CRC32 OK)", "pill-shootdown"],
+    "torn-uncommitted": ["残缺未提交 (CRC32 FAIL)", "pill-runtime"],
+    "corrupt-data": ["数据区校验失败", "pill-runtime"],
+  };
+  const [jText, jCls] = jMap[stage.journal.status] ?? [stage.journal.status, ""];
+  jBadge.textContent = jText;
+  jBadge.className = `lock-pill ${jCls}`;
+
+  $("qfsMetaList").innerHTML = `
+    <dt>Superblock Magic</dt><dd>${stage.superblock.magic} (CRC32 ${stage.superblock.crc_ok ? "OK" : "ERR"})</dd>
+    <dt>总扇区 / 日志序号</dt><dd>${stage.superblock.total_sectors} / seq=${stage.superblock.journal_seq}</dd>
+    <dt>Journal Header</dt><dd>${stage.journal.magic || "(empty)"} seq=${stage.journal.seq}</dd>
+    <dt>日志条目 / 目标 LBA</dt><dd>${stage.journal.entries} / [${stage.journal.targets.join(", ") || "—"}]</dd>
+  `;
+
+  $("qfsInodeCount").textContent = `${stage.inodes.length} 项`;
+  const inodeList = $("qfsInodeList");
+  inodeList.replaceChildren();
+  for (const node of stage.inodes) {
+    const div = document.createElement("div");
+    div.className = "inode-item";
+    const blocks = node.blocks.length ? `LBA [${node.blocks.join(", ")}]` : "—";
+    div.innerHTML = `<div class="mono"><strong>${node.kind === "dir" ? "DIR" : "FILE"}</strong> #${node.ino} ${node.name} (parent=#${node.parent}, ${node.size} B, ${blocks})</div>`;
+    if (node.preview) {
+      const p = document.createElement("div");
+      p.className = "inode-preview mono";
+      p.textContent = node.preview;
+      div.append(p);
+    }
+    inodeList.append(div);
+  }
+
+  $("qfsBootLog").textContent = stage.log.length
+    ? stage.log.join("\n")
+    : "（故障注入瞬间：模拟断电状态，尚未冷重启内核）";
+
+  const map = $("qfsHeatmap");
+  map.replaceChildren();
+  stage.sector_types.forEach((stype, lba) => {
+    const cell = document.createElement("button");
+    cell.type = "button";
+    cell.className = `sector-cell sec-${stype}` + (lba === qfsSelectedLba ? " selected" : "");
+    cell.title = `LBA ${lba} (${stype})`;
+    cell.textContent = String(lba);
+    cell.addEventListener("click", () => {
+      qfsSelectedLba = lba;
+      renderQfsSectorDetail();
+      for (const c of map.children) c.classList.toggle("selected", Number(c.textContent) === lba);
+    });
+    map.append(cell);
+  });
+  renderQfsSectorDetail();
+}
+
+function renderQfsSectorDetail() {
+  const stage = data.qfs[qfsStageIndex];
+  const info = stage.nonzero_sectors[String(qfsSelectedLba)];
+  $("qfsSelectedLba").textContent = `当前选中 LBA ${qfsSelectedLba}`;
+  if (!info) {
+    $("qfsSectorOwner").textContent = stage.sector_types[qfsSelectedLba];
+    $("qfsSectorHex").textContent = "(该扇区 512 字节全为 0x00)";
+  } else {
+    $("qfsSectorOwner").textContent = `归属：${info.owner}`;
+    $("qfsSectorHex").textContent = `HEX:   ${info.hex}\nASCII: ${info.ascii}`;
+  }
+}
+
+/* ==================== VIEW 4: VIRTIO-BLK ==================== */
+
+function renderVirtio() {
+  const v = data.virtio;
+  const st = v.steps[virtioStep];
+
+  const kpis = [
+    ["PCI 设备 ID", v.pci.vendor_device, "accent"],
+    ["PCI Slot / BAR0 I/O", `slot ${v.pci.slot} / ${v.pci.io_base}`, ""],
+    ["Virtqueue 大小", `${v.pci.queue_size} slots`, ""],
+    ["磁盘容量", `${v.pci.sectors} sectors (${(v.pci.sectors * 512) / 1024} KiB)`, "ok"],
+    ["avail.idx / used.idx", `${st.avail_idx} / ${st.used_idx}`, "accent"],
+  ];
+  $("virtioKpis").replaceChildren(...kpis.map(([label, val, cls]) => {
+    const box = document.createElement("div");
+    box.className = "kpi";
+    box.innerHTML = `<div class="kpi-label"></div><div class="kpi-val ${cls}"></div>`;
+    box.children[0].textContent = label;
+    box.children[1].textContent = String(val);
+    return box;
+  }));
+
+  const pills = $("virtioStepPills");
+  pills.replaceChildren();
+  v.steps.forEach((s, idx) => {
+    const btn = document.createElement("button");
+    btn.textContent = `${s.step}. ${s.phase.slice(0, 14)}`;
+    btn.classList.toggle("active", idx === virtioStep);
+    btn.addEventListener("click", () => {
+      virtioStep = idx;
+      renderVirtio();
+    });
+    pills.append(btn);
+  });
+
+  $("virtioPrevBtn").disabled = virtioStep === 0;
+  $("virtioNextBtn").disabled = virtioStep === v.steps.length - 1;
+
+  const isActive = (idx) => st.active_descs.includes(idx);
+  const availSlots = [0, 1, 2, 3].map((i) => `<div class="ring-slot mono ${i < st.avail_idx ? "filled" : ""}">[${i}] ${i < st.avail_idx ? `head=${i === 0 ? 0 : 0}` : "—"}</div>`).join("");
+  const usedSlots = [0, 1, 2, 3].map((i) => `<div class="ring-slot mono ${i < st.used_idx ? "filled" : ""}">[${i}] ${i < st.used_idx ? "OK" : "—"}</div>`).join("");
+
+  $("virtioDiagram").innerHTML = `
+    <div class="subcard">
+      <div class="subcard-head"><strong>Descriptor Table（描述符链）</strong></div>
+      <div class="desc-node mono ${isActive(0) ? "active" : ""}"><strong>Desc[0]</strong> Request Header (16 B)<br/>flags=NEXT → next=1</div>
+      <div class="desc-node mono ${isActive(1) ? "active" : ""}"><strong>Desc[1]</strong> DMA Bounce (4096 B)<br/>flags=${st.ring_action === "readback" ? "NEXT|WRITE" : "NEXT"} → next=2</div>
+      <div class="desc-node mono ${isActive(2) ? "active" : ""}"><strong>Desc[2]</strong> Status Byte (1 B)<br/>flags=WRITE → ${st.used_idx > 0 ? "0x00 (OK)" : "pending"}</div>
+    </div>
+    <div class="subcard">
+      <div class="subcard-head"><strong>Available Ring（驱动提交）</strong><span class="mono">idx=${st.avail_idx}</span></div>
+      <div class="muted">Driver 写入链头并敲响 I/O 端口 <code>0xc010 (QUEUE_NOTIFY)</code></div>
+      <div class="ring-slots">${availSlots}</div>
+    </div>
+    <div class="subcard">
+      <div class="subcard-head"><strong>Used Ring（设备 DMA 完成）</strong><span class="mono">idx=${st.used_idx}</span></div>
+      <div class="muted">QEMU VirtIO 后端完成 DMA 后回写 <code>used.idx</code></div>
+      <div class="ring-slots">${usedSlots}</div>
+    </div>
+  `;
+
+  $("virtioPhaseTitle").textContent = `步骤 ${st.step} / ${v.steps.length} · ${st.phase}`;
+  $("virtioPhaseDesc").textContent = st.desc;
+  const logLines = st.ring_action === "readback" ? v.logs.cold_read : v.logs.write;
+  $("virtioLogBox").textContent = logLines.join("\n");
+}
+
+/* ==================== WIRING & INIT ==================== */
+
+$("viewTabs").addEventListener("click", (event) => {
+  const btn = event.target.closest("button[data-view]");
+  if (btn) switchView(btn.dataset.view);
+});
+
+$("smpScenarioSelect").addEventListener("change", (event) => {
+  smpScenarioIndex = Number(event.target.value);
+  renderSmpScenario();
+});
+$("smpSlider").addEventListener("input", (event) => {
+  stopSmpPlay();
+  smpStep = Number(event.target.value);
+  updateSmpStep();
+});
+$("smpPrevBtn").addEventListener("click", () => { stopSmpPlay(); smpStep -= 1; updateSmpStep(); });
+$("smpNextBtn").addEventListener("click", () => { stopSmpPlay(); smpStep += 1; updateSmpStep(); });
+$("smpResetBtn").addEventListener("click", () => { stopSmpPlay(); smpStep = 1; updateSmpStep(); });
+$("smpPlayBtn").addEventListener("click", () => {
+  if (smpTimer) {
+    stopSmpPlay();
+    return;
+  }
+  const sc = currentSmp();
+  if (smpStep >= sc.events.length) smpStep = 1;
+  $("smpPlayBtn").textContent = "暂停";
+  smpTimer = setInterval(() => {
+    if (smpStep >= sc.events.length) {
+      stopSmpPlay();
+      return;
+    }
+    smpStep += 1;
+    updateSmpStep();
+  }, 320);
+});
+
+$("vmModeButtons").addEventListener("click", (event) => {
+  const btn = event.target.closest("button[data-vm-mode]");
+  if (!btn) return;
+  vmMode = btn.dataset.vmMode;
+  renderVmMode();
+});
+$("vmSlider").addEventListener("input", (event) => {
+  stopVmPlay();
+  vmStep = Number(event.target.value);
+  updateVmStep();
+});
+$("vmPrevBtn").addEventListener("click", () => { stopVmPlay(); vmStep -= 1; updateVmStep(); });
+$("vmNextBtn").addEventListener("click", () => { stopVmPlay(); vmStep += 1; updateVmStep(); });
+$("vmResetBtn").addEventListener("click", () => { stopVmPlay(); vmStep = 1; updateVmStep(); });
+$("vmPlayBtn").addEventListener("click", () => {
+  if (vmTimer) {
+    stopVmPlay();
+    return;
+  }
+  const events = vmMode === "pressure" ? data.vm.pressure.events : data.vm.fork_cow.events;
+  if (vmStep >= events.length) vmStep = 1;
+  $("vmPlayBtn").textContent = "暂停";
+  vmTimer = setInterval(() => {
+    if (vmStep >= events.length) {
+      stopVmPlay();
+      return;
+    }
+    vmStep += 1;
+    updateVmStep();
+  }, 450);
+});
+
+$("reclaimBudgetButtons").addEventListener("click", (event) => {
+  const btn = event.target.closest("button[data-budget]");
+  if (!btn) return;
+  reclaimBudget = Number(btn.dataset.budget);
+  renderReclaimCompare();
+});
+
+$("qfsPrevBtn").addEventListener("click", () => { if (qfsStageIndex > 0) { qfsStageIndex -= 1; renderQfs(); } });
+$("qfsNextBtn").addEventListener("click", () => { if (qfsStageIndex < data.qfs.length - 1) { qfsStageIndex += 1; renderQfs(); } });
+
+$("virtioPrevBtn").addEventListener("click", () => { if (virtioStep > 0) { virtioStep -= 1; renderVirtio(); } });
+$("virtioNextBtn").addEventListener("click", () => { if (virtioStep < data.virtio.steps.length - 1) { virtioStep += 1; renderVirtio(); } });
+$("virtioResetBtn").addEventListener("click", () => { virtioStep = 0; renderVirtio(); });
+
+$("logFileInput").addEventListener("change", async (event) => {
+  const file = event.target.files?.[0];
+  event.target.value = "";
+  if (!file) return;
+  showError();
+  try {
+    const parsed = parseUploadedSmpLog(await file.text(), file.name);
+    data.smp.unshift(parsed);
+    smpScenarioIndex = 0;
+    populateSmpSelect();
+    switchView("smp");
+    renderSmpScenario();
+  } catch (error) {
+    showError(error.message);
+  }
+});
+
+async function init() {
+  try {
+    const resp = await fetch("./data/traces.json");
+    if (!resp.ok) throw new Error(`无法加载内核轨迹数据（HTTP ${resp.status}）。`);
+    data = await resp.json();
+    populateSmpSelect();
+    renderSmpScenario();
+    renderVmMode();
+    renderQfs();
+    renderVirtio();
+  } catch (error) {
+    showError(error.message);
+  }
+}
+
+void init();

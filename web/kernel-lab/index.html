@@ -1,0 +1,269 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>QianOS Kernel Lab · 交互式内核可视化实验台</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="topbar">
+        <div>
+          <div class="eyebrow">QIANOS R1–R16 · REAL QEMU TELEMETRY</div>
+          <h1>QianOS Kernel Lab</h1>
+          <p class="lede">全部轨迹与磁盘快照直接采自真实 QEMU 内核运行，支持单步回放、状态反查与导入本地串口日志。</p>
+        </div>
+        <div class="header-actions">
+          <label class="file-button" title="导入本地 os/target/*/*.log 实时解析 SMP 轨迹">
+            导入 QEMU 日志
+            <input id="logFileInput" type="file" accept=".log,.txt" />
+          </label>
+          <a class="nav-link" href="../playground/">Web Playground</a>
+        </div>
+      </header>
+
+      <nav class="tabs" id="viewTabs" role="tablist" aria-label="内核可视化模块">
+        <button role="tab" aria-selected="true" data-view="smp" class="active">1 · 多核 SMP 与锁拆分</button>
+        <button role="tab" aria-selected="false" data-view="vm">2 · 虚拟内存 · COW · 换页</button>
+        <button role="tab" aria-selected="false" data-view="qfs">3 · QianFS 磁盘与崩溃恢复</button>
+        <button role="tab" aria-selected="false" data-view="virtio">4 · VirtIO-Blk DMA 环路</button>
+      </nav>
+
+      <div id="loadError" class="error-banner" role="alert" hidden></div>
+
+      <!-- View 1: SMP Concurrency, Off-Lock Storage & TLB Shootdown -->
+      <section id="view-smp" class="panel view-section" aria-label="多核 SMP 与锁拆分">
+        <div class="section-head">
+          <div>
+            <h2 id="smpTitle">R15 双核锁外存储 + COW 并发</h2>
+            <p id="smpSubtitle" class="muted"></p>
+          </div>
+          <div class="controls-inline">
+            <label for="smpScenarioSelect" class="sr-only">选择 SMP 场景</label>
+            <select id="smpScenarioSelect" aria-label="选择 SMP 场景"></select>
+          </div>
+        </div>
+
+        <div class="playback-bar">
+          <div class="playback-buttons">
+            <button id="smpPlayBtn" class="primary">播放</button>
+            <button id="smpPrevBtn">上一步</button>
+            <button id="smpNextBtn">下一步</button>
+            <button id="smpResetBtn">重置</button>
+          </div>
+          <div class="scrubber">
+            <input id="smpSlider" type="range" min="1" max="1" value="1" aria-label="SMP 事件时间轴" />
+            <span class="mono" id="smpStepCounter">1 / 1</span>
+          </div>
+        </div>
+
+        <div class="kpi-strip" id="smpKpis"></div>
+
+        <div class="cpu-board">
+          <article class="cpu-card" id="cpuCard0">
+            <div class="cpu-card-head">
+              <strong>CPU 0 (BSP)</strong>
+              <span class="lock-pill" id="cpu0Lock">IDLE</span>
+            </div>
+            <div class="cpu-card-body">
+              <div class="mono" id="cpu0Task">PID — · CR3 —</div>
+              <div class="cpu-event" id="cpu0Event">等待派发</div>
+            </div>
+          </article>
+          <article class="cpu-card" id="cpuCard1">
+            <div class="cpu-card-head">
+              <strong>CPU 1 (AP)</strong>
+              <span class="lock-pill" id="cpu1Lock">IDLE</span>
+            </div>
+            <div class="cpu-card-body">
+              <div class="mono" id="cpu1Task">PID — · CR3 —</div>
+              <div class="cpu-event" id="cpu1Event">等待派发</div>
+            </div>
+          </article>
+          <article class="cpu-card root-card">
+            <div class="cpu-card-head">
+              <strong>页表根事务目录 (R11)</strong>
+              <span class="lock-pill pill-root" id="smpPagesBadge">物理页守恒</span>
+            </div>
+            <div class="root-list mono" id="smpRootList"></div>
+          </article>
+        </div>
+
+        <div class="legend">
+          <span><i class="dot dot-user"></i>Ring-3 用户态</span>
+          <span><i class="dot dot-runtime"></i>RUNTIME 全局锁</span>
+          <span><i class="dot dot-storage"></i>R15 锁外存储 (QFS/VBLK)</span>
+          <span><i class="dot dot-cow"></i>R12 锁外 COW / 清零</span>
+          <span><i class="dot dot-shootdown"></i>TLB Shootdown IPI / ACK</span>
+        </div>
+
+        <div class="swimlane-wrap">
+          <div class="swimlane-header">
+            <span>步骤</span>
+            <span>CPU 0 (BSP)</span>
+            <span>CPU 1 (AP)</span>
+            <span>页表根 / 事务</span>
+          </div>
+          <div id="smpSwimlane" class="swimlane-body" role="list" aria-label="SMP 多核事件泳道"></div>
+        </div>
+
+        <div class="inspector-box">
+          <div class="inspector-title">当前步骤内核详情与原始 QEMU 串口日志</div>
+          <p id="smpInspectorDetail" class="inspector-desc"></p>
+          <pre id="smpInspectorRaw" class="raw-log"></pre>
+        </div>
+      </section>
+
+      <!-- View 2: Virtual Memory, COW, Page Reclaim & Swap -->
+      <section id="view-vm" class="panel view-section" aria-label="虚拟内存与换页" hidden>
+        <div class="section-head">
+          <div>
+            <h2>虚拟内存、写时复制与页面淘汰实验台</h2>
+            <p class="muted">基于 3 MiB 内存压力综合实验、fork COW 实验与 FIFO/Clock 策略对照的真实 QEMU 数据。</p>
+          </div>
+          <div class="subtabs" id="vmModeButtons" role="group" aria-label="虚拟内存模式">
+            <button data-vm-mode="pressure" class="active">3 MiB 压力回收与换页</button>
+            <button data-vm-mode="fork">fork() 与写时复制 COW</button>
+            <button data-vm-mode="reclaim">FIFO vs Clock 淘汰对照</button>
+          </div>
+        </div>
+
+        <div id="vmTracePane">
+          <div class="playback-bar">
+            <div class="playback-buttons">
+              <button id="vmPlayBtn" class="primary">播放</button>
+              <button id="vmPrevBtn">上一步</button>
+              <button id="vmNextBtn">下一步</button>
+              <button id="vmResetBtn">重置</button>
+            </div>
+            <div class="scrubber">
+              <input id="vmSlider" type="range" min="1" max="1" value="1" aria-label="虚拟内存时间轴" />
+              <span class="mono" id="vmStepCounter">1 / 1</span>
+            </div>
+          </div>
+
+          <div class="vm-stage" id="vmStage"></div>
+
+          <div class="inspector-box">
+            <div class="inspector-title">当前缺页 / 回收 / 换页事件</div>
+            <p id="vmInspectorLabel" class="inspector-desc"></p>
+            <pre id="vmInspectorRaw" class="raw-log"></pre>
+          </div>
+        </div>
+
+        <div id="vmReclaimPane" hidden>
+          <div class="reclaim-controls">
+            <span>物理页帧预算（序列 <code class="mono">A B C D E B F B</code>）：</span>
+            <div class="subtabs" id="reclaimBudgetButtons">
+              <button data-budget="1">1 页</button>
+              <button data-budget="2">2 页</button>
+              <button data-budget="4" class="active">4 页（FIFO vs Clock 差异点）</button>
+            </div>
+          </div>
+          <div class="reclaim-compare" id="reclaimCompare"></div>
+        </div>
+      </section>
+
+      <!-- View 3: QianFS Disk Heatmap & Crash Recovery -->
+      <section id="view-qfs" class="panel view-section" aria-label="QianFS 磁盘与崩溃恢复" hidden>
+        <div class="section-head">
+          <div>
+            <h2>QianFS 磁盘布局与 Redo 日志崩溃恢复（R16）</h2>
+            <p class="muted">直接解码 6 份真实 QEMU 磁盘快照（256 扇区 × 512 B），点击任意扇区查看十六进制内容。</p>
+          </div>
+          <div class="playback-buttons">
+            <button id="qfsPrevBtn">上一阶段</button>
+            <button id="qfsNextBtn" class="primary">下一阶段</button>
+          </div>
+        </div>
+
+        <div class="stage-pills" id="qfsStagePills" role="group" aria-label="QianFS 崩溃恢复阶段"></div>
+        <p id="qfsStageDesc" class="stage-desc"></p>
+
+        <div class="qfs-grid">
+          <div class="qfs-left">
+            <div class="subcard">
+              <div class="subcard-head">
+                <strong>256 扇区磁盘热力图 (LBA 0–255)</strong>
+                <span class="mono muted" id="qfsSelectedLba">点击扇区检视</span>
+              </div>
+              <div class="legend legend-compact">
+                <span><i class="dot dot-sb"></i>LBA 0 超级块</span>
+                <span><i class="dot dot-inode"></i>LBA 1–4 Inode</span>
+                <span><i class="dot dot-bm"></i>LBA 5 位图</span>
+                <span><i class="dot dot-jhdr"></i>LBA 16 日志头</span>
+                <span><i class="dot dot-jdata"></i>LBA 17–32 日志数据</span>
+                <span><i class="dot dot-used"></i>LBA 48+ 已用数据</span>
+              </div>
+              <div id="qfsHeatmap" class="sector-heatmap" role="grid" aria-label="QianFS 扇区热力图"></div>
+            </div>
+
+            <div class="subcard">
+              <div class="subcard-head">
+                <strong>扇区内容检视器（前 64 字节）</strong>
+                <span class="mono muted" id="qfsSectorOwner">—</span>
+              </div>
+              <pre id="qfsSectorHex" class="raw-log"></pre>
+            </div>
+          </div>
+
+          <div class="qfs-right">
+            <div class="subcard">
+              <div class="subcard-head">
+                <strong>超级块 &amp; Redo 日志状态</strong>
+                <span class="lock-pill" id="qfsJournalBadge">EMPTY</span>
+              </div>
+              <dl class="kv-grid mono" id="qfsMetaList"></dl>
+            </div>
+
+            <div class="subcard">
+              <div class="subcard-head">
+                <strong>实时目录树与文件内容</strong>
+                <span class="mono muted" id="qfsInodeCount">0 项</span>
+              </div>
+              <div id="qfsInodeList" class="inode-list"></div>
+            </div>
+
+            <div class="subcard">
+              <div class="subcard-head"><strong>本阶段 QEMU 串口日志</strong></div>
+              <pre id="qfsBootLog" class="raw-log"></pre>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 4: VirtIO-Blk Split-Virtqueue DMA Ring -->
+      <section id="view-virtio" class="panel view-section" aria-label="VirtIO-Blk DMA 环路" hidden>
+        <div class="section-head">
+          <div>
+            <h2>Legacy PCI VirtIO-Blk Split-Virtqueue DMA 环路（R14）</h2>
+            <p class="muted">展示真实 QEMU 枚举参数、3 节点描述符链、Available/Used 环形索引推进与冷重启读回。</p>
+          </div>
+          <div class="playback-buttons">
+            <button id="virtioPrevBtn">上一步</button>
+            <button id="virtioNextBtn" class="primary">下一步</button>
+            <button id="virtioResetBtn">重置</button>
+          </div>
+        </div>
+
+        <div class="kpi-strip" id="virtioKpis"></div>
+        <div class="stage-pills" id="virtioStepPills"></div>
+
+        <div class="virtio-diagram" id="virtioDiagram"></div>
+
+        <div class="inspector-box">
+          <div class="inspector-title" id="virtioPhaseTitle"></div>
+          <p id="virtioPhaseDesc" class="inspector-desc"></p>
+          <pre id="virtioLogBox" class="raw-log"></pre>
+        </div>
+      </section>
+
+      <footer class="footer">
+        <span>数据来源：<code>python os/export_kernel_traces.py</code> · 真实 QEMU Release 构建</span>
+        <span>支持拖入本地 <code>os/target/*/*.log</code> 即时可视化</span>
+      </footer>
+    </main>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

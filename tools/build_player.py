@@ -5,7 +5,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
-from shutil import copy2
+from shutil import copy2, copytree
 import subprocess
 
 
@@ -126,6 +126,9 @@ def main():
     }
     build_id = hashlib.sha256(json.dumps(versions).encode("utf-8")).hexdigest()[:20]
     worker.write_text(template.replace(token, build_id), encoding="utf-8")
+    kernel_lab_src = WEB / "kernel-lab"
+    if kernel_lab_src.is_dir():
+        copytree(kernel_lab_src, WEB / "dist" / "kernel-lab", dirs_exist_ok=True)
     print(f"Static player: {PLAYER}")
 
 

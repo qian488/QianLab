@@ -29,6 +29,11 @@ const routes = new Map([
   ["/web/playground/arcade-starter.qian", ["../examples/templates/arcade-starter.qian", "text/plain"]],
   ["/web/playground/puzzle-starter.qian", ["../examples/templates/puzzle-starter.qian", "text/plain"]],
   ["/web/renderer/index.js", ["renderer/index.js", "text/javascript"]],
+  ["/web/kernel-lab/", ["kernel-lab/index.html", "text/html"]],
+  ["/web/kernel-lab/styles.css", ["kernel-lab/styles.css", "text/css"]],
+  ["/web/kernel-lab/app.js", ["kernel-lab/app.js", "text/javascript"]],
+  ["/web/kernel-lab/parser.js", ["kernel-lab/parser.js", "text/javascript"]],
+  ["/web/kernel-lab/data/traces.json", ["kernel-lab/data/traces.json", "application/json"]],
   ["/web/README.md", ["README.md", "text/plain"]],
 ]);
 
