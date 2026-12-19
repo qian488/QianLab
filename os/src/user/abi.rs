@@ -7,7 +7,7 @@ use crate::files::{FileRead, EBADF};
 use crate::memory::Memory;
 use crate::pipe::{self, End, Operation, Request};
 use crate::vmem;
-use crate::{interrupts, screen, speaker, Serial};
+use crate::{interrupts, qfs, screen, speaker, virtio_blk, Serial};
 
 use super::{
     Context, Outcome, RunState, MAX_PROGRAM_PATH, SAVED_R10, SAVED_R8, SAVED_R9, SAVED_RAX,
@@ -34,6 +34,24 @@ impl ProgramPath {
         let bytes = &mut path.bytes[..path.length];
         memory
             .copy_from_user(root, address, bytes)
+            .map_err(|()| -14)?;
+        core::str::from_utf8(bytes).map_err(|_| -22)?;
+        Ok(path)
+    }
+
+    fn read_pinned(kernel_root: u64, root: u64, address: u64, length: u64) -> Result<Self, i64> {
+        if length == 0 {
+            return Err(-22);
+        }
+        if length > MAX_PROGRAM_PATH as u64 {
+            return Err(-36);
+        }
+        let mut path = Self {
+            bytes: [0; MAX_PROGRAM_PATH],
+            length: length as usize,
+        };
+        let bytes = &mut path.bytes[..path.length];
+        unsafe { Memory::copy_from_pinned_root(kernel_root, root, address, bytes) }
             .map_err(|()| -14)?;
         core::str::from_utf8(bytes).map_err(|_| -22)?;
         Ok(path)
@@ -593,6 +611,20 @@ pub(super) fn dispatch_syscall(frame: &mut Context, state: &mut RunState) -> boo
             }
         }
         52 if state.process_calls => interrupts::key().map_or(-11, i64::from),
+        53..=62 if state.process_calls => {
+            let memory = unsafe { &*state.memory };
+            dispatch_storage_syscall(
+                number,
+                [
+                    argument,
+                    frame.registers[SAVED_RSI],
+                    frame.registers[SAVED_RDX],
+                    frame.registers[SAVED_R10],
+                ],
+                memory.root(),
+                state.root,
+            )
+        }
         #[cfg(smp_performance_lab)]
         63 if state.process_calls && crate::smp::performance::enabled() => {
             return state.stop_at_syscall(
@@ -608,4 +640,153 @@ pub(super) fn dispatch_syscall(frame: &mut Context, state: &mut RunState) -> boo
     };
     frame.registers[SAVED_RAX] = result as u64;
     false
+}
+
+/// Execute VirtIO-Blk (53..=56) and QianFS (57..=62) storage syscalls without needing
+/// `&Memory` or the global `RUNTIME` lock. Caller must keep `user_root` pinned and quiesced.
+pub(super) fn dispatch_storage_syscall(
+    number: u64,
+    args: [u64; 4],
+    kernel_root: u64,
+    user_root: u64,
+) -> i64 {
+    let [arg0, arg1, arg2, arg3] = args;
+    match number {
+        53 => virtio_blk::capacity_sectors()
+            .map(|sectors| sectors as i64)
+            .unwrap_or_else(|error| error),
+        54 => {
+            if !(1..=virtio_blk::MAX_SECTORS as u64).contains(&arg2) {
+                -22
+            } else {
+                let bytes = arg2 as usize * virtio_blk::SECTOR_SIZE;
+                let mut buf = alloc::vec![0u8; bytes];
+                match virtio_blk::read_sectors(arg0, &mut buf) {
+                    Ok(()) => match unsafe {
+                        Memory::copy_to_pinned_root_writable(kernel_root, user_root, arg1, &buf)
+                    } {
+                        Ok(()) => bytes as i64,
+                        Err(()) => -14,
+                    },
+                    Err(error) => error,
+                }
+            }
+        }
+        55 => {
+            if !(1..=virtio_blk::MAX_SECTORS as u64).contains(&arg2) {
+                -22
+            } else {
+                let bytes = arg2 as usize * virtio_blk::SECTOR_SIZE;
+                let mut buf = alloc::vec![0u8; bytes];
+                if unsafe { Memory::copy_from_pinned_root(kernel_root, user_root, arg1, &mut buf) }
+                    .is_err()
+                {
+                    -14
+                } else {
+                    match virtio_blk::write_sectors(arg0, &buf) {
+                        Ok(()) => bytes as i64,
+                        Err(error) => error,
+                    }
+                }
+            }
+        }
+        56 => virtio_blk::flush().map_or_else(|error| error, |()| 0),
+        57 => qfs::mount(arg0 != 0).unwrap_or_else(|error| error),
+        58 => match ProgramPath::read_pinned(kernel_root, user_root, arg0, arg1) {
+            Ok(path) => qfs::mkdir(path.as_str()).map_or_else(|error| error, |()| 0),
+            Err(error) => error,
+        },
+        59 => {
+            if arg3 > qfs::MAX_FILE_BYTES as u64 {
+                -28
+            } else {
+                match ProgramPath::read_pinned(kernel_root, user_root, arg0, arg1) {
+                    Ok(path) => {
+                        let mut data = alloc::vec![0u8; arg3 as usize];
+                        if !data.is_empty()
+                            && unsafe {
+                                Memory::copy_from_pinned_root(
+                                    kernel_root,
+                                    user_root,
+                                    arg2,
+                                    &mut data,
+                                )
+                            }
+                            .is_err()
+                        {
+                            -14
+                        } else {
+                            qfs::write_file(path.as_str(), &data)
+                                .map(|n| n as i64)
+                                .unwrap_or_else(|error| error)
+                        }
+                    }
+                    Err(error) => error,
+                }
+            }
+        }
+        60 => {
+            let buf_len = (arg3 as usize).min(qfs::MAX_FILE_BYTES);
+            match ProgramPath::read_pinned(kernel_root, user_root, arg0, arg1) {
+                Ok(path) => {
+                    let mut data = alloc::vec![0u8; buf_len];
+                    match qfs::read_file(path.as_str(), &mut data) {
+                        Ok(n) => {
+                            if n == 0
+                                || unsafe {
+                                    Memory::copy_to_pinned_root_writable(
+                                        kernel_root,
+                                        user_root,
+                                        arg2,
+                                        &data[..n],
+                                    )
+                                }
+                                .is_ok()
+                            {
+                                n as i64
+                            } else {
+                                -14
+                            }
+                        }
+                        Err(error) => error,
+                    }
+                }
+                Err(error) => error,
+            }
+        }
+        61 => match ProgramPath::read_pinned(kernel_root, user_root, arg0, arg1) {
+            Ok(path) => qfs::unlink(path.as_str()).map_or_else(|error| error, |()| 0),
+            Err(error) => error,
+        },
+        62 => {
+            let buf_len = (arg3 as usize).min(2048);
+            match ProgramPath::read_pinned(kernel_root, user_root, arg0, arg1) {
+                Ok(path) => {
+                    let mut data = alloc::vec![0u8; buf_len];
+                    match qfs::list_dir(path.as_str(), &mut data) {
+                        Ok(n) => {
+                            if n == 0
+                                || unsafe {
+                                    Memory::copy_to_pinned_root_writable(
+                                        kernel_root,
+                                        user_root,
+                                        arg2,
+                                        &data[..n],
+                                    )
+                                }
+                                .is_ok()
+                            {
+                                n as i64
+                            } else {
+                                -14
+                            }
+                        }
+                        Err(error) => error,
+                    }
+                }
+                Err(error) => error,
+            }
+        }
+        _ => -38,
+    }
 }

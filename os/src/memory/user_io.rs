@@ -8,11 +8,9 @@ use crate::Serial;
 use super::frames::{Frame, FrameAllocator};
 use super::regions::PAGE_SIZE;
 use super::{
-    direct_pointer, invalidate, read_cr3, Memory, UserRoot, ALIAS_A, COW, OUT_OF_FRAMES,
-    PAGE_ADDRESS, SHARED, USER_END, WRITABLE,
+    direct_pointer, invalidate, read_cr3, walk_user_leaf_slot, Memory, UserRoot, ALIAS_A, COW,
+    OUT_OF_FRAMES, PAGE_ADDRESS, PRESENT, SHARED, USER, USER_END, WRITABLE,
 };
-#[cfg(smp_scheduler_lab)]
-use super::{PRESENT, USER};
 
 #[cfg(smp_scheduler_lab)]
 #[must_use = "finish or cancel the pinned COW request"]
@@ -215,12 +213,28 @@ impl Memory {
     }
 
     fn copy_from_root(&self, root: u64, address: u64, destination: &mut [u8]) -> Result<(), ()> {
+        unsafe { Self::copy_from_pinned_root(self.root, root, address, destination) }
+    }
+
+    /// Copy bytes out of a pinned user address space without needing `&Memory` or `RUNTIME`.
+    ///
+    /// # Safety
+    /// Caller must ensure `root` stays quiesced and pinned (no concurrent page-table mutations
+    /// or frame reclamation on `root`) for the duration of the copy.
+    pub(crate) unsafe fn copy_from_pinned_root(
+        kernel_root: u64,
+        root: u64,
+        address: u64,
+        destination: &mut [u8],
+    ) -> Result<(), ()> {
         let mut copied = 0;
-        for (address, count) in self.user_chunks(root, address, destination.len())? {
-            let slot = self.user_leaf(root, address, false).ok_or(())?;
+        for (address, count) in
+            Self::user_chunks_for(kernel_root, root, address, destination.len())?
+        {
+            let slot = Self::user_leaf_for(kernel_root, root, address, false).ok_or(())?;
             // The walker checks each present user mapping and the in-page bounds.
+            let entry = unsafe { slot.read() };
             unsafe {
-                let entry = slot.read();
                 Self::copy_user_chunk(
                     direct_pointer((entry & PAGE_ADDRESS) + address % PAGE_SIZE),
                     destination.as_mut_ptr().add(copied),
@@ -293,6 +307,56 @@ impl Memory {
         }
     }
 
+    /// Copy bytes into already-present writable non-COW user pages of a pinned root without `&Memory`.
+    ///
+    /// # Safety
+    /// Caller must ensure `root` stays quiesced and pinned for the duration of the copy.
+    pub(crate) unsafe fn copy_to_pinned_root_writable(
+        kernel_root: u64,
+        root: u64,
+        address: u64,
+        source: &[u8],
+    ) -> Result<(), ()> {
+        let chunks = Self::user_chunks_for(kernel_root, root, address, source.len())?;
+        for (addr, _) in chunks.clone() {
+            let slot = Self::user_leaf_for(kernel_root, root, addr, true).ok_or(())?;
+            let entry = unsafe { slot.read() };
+            if entry & WRITABLE == 0 || entry & COW != 0 {
+                return Err(());
+            }
+        }
+        let mut copied = 0;
+        for (addr, count) in chunks {
+            let slot =
+                Self::user_leaf_for(kernel_root, root, addr, true).expect("validated user page");
+            let entry = unsafe { slot.read() };
+            unsafe {
+                Self::copy_user_chunk(
+                    source.as_ptr().add(copied),
+                    direct_pointer((entry & PAGE_ADDRESS) + addr % PAGE_SIZE),
+                    count,
+                    entry,
+                );
+            }
+            copied += count;
+        }
+        Ok(())
+    }
+
+    fn user_leaf_for(
+        kernel_root: u64,
+        root: u64,
+        address: u64,
+        writable: bool,
+    ) -> Option<*mut u64> {
+        if root == kernel_root {
+            return None;
+        }
+        let slot = unsafe { walk_user_leaf_slot(root, address, writable) }?;
+        let entry = unsafe { slot.read() };
+        (entry & (PRESENT | USER) == (PRESENT | USER)).then_some(slot)
+    }
+
     pub(crate) fn check_task_write(
         &self,
         root: &UserRoot,
@@ -328,8 +392,17 @@ impl Memory {
         address: u64,
         length: usize,
     ) -> Result<impl Iterator<Item = (u64, usize)> + Clone + use<>, ()> {
+        Self::user_chunks_for(self.root, root, address, length)
+    }
+
+    fn user_chunks_for(
+        kernel_root: u64,
+        root: u64,
+        address: u64,
+        length: usize,
+    ) -> Result<impl Iterator<Item = (u64, usize)> + Clone + use<>, ()> {
         let end = address.checked_add(length as u64).ok_or(())?;
-        if address < ALIAS_A || end > USER_END || root == self.root {
+        if address < ALIAS_A || end > USER_END || root == kernel_root {
             return Err(());
         }
         let mut address = address;

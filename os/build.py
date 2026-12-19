@@ -39,6 +39,7 @@ import pipe_test
 import poll_test
 import pressure_scheduling_test
 import process_test
+import qfs_test
 import runtime_disk_test
 import scheduler_test
 import shmem_test
@@ -46,6 +47,7 @@ import smp_concurrency_test
 import smp_performance_test
 import smp_locality_bench
 import smp_locality_test
+import smp_qfs_test
 import smp_scaling_bench
 import smp_scaling_test
 import smp_scheduler_test
@@ -55,6 +57,7 @@ import storage_test
 import swap_in_scheduling_test
 import sync_test
 import timed_futex_test
+import virtio_blk_test
 import vmem_test
 
 
@@ -203,18 +206,24 @@ def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, nativ
     subprocess.run([objcopy, "-O", "binary", artifacts / "qian-kernel-lab", kernel], check=True)
     data = kernel.read_bytes()
     sectors = (len(data) + 511) // 512
-    if not 1 <= sectors <= (0x80000 - 0x10000) // 512:
-        raise RuntimeError(f"Kernel size {len(data)} bytes exceeds the BIOS loader's memory window")
+    if not 1 <= sectors <= (0x1e0000 - 0x100000) // 512:
+        raise RuntimeError(f"Kernel size {len(data)} bytes exceeds the Stage-2 high-memory window")
     boot = artifacts / "boot.bin"
-    subprocess.run(["nasm", "-f", "bin", f"-DKERNEL_SECTORS={sectors}", "-o", boot,
-                    HERE / "boot.asm"], check=True)
+    stage2 = artifacts / "stage2.bin"
+    subprocess.run(["nasm", "-f", "bin", "-o", boot, HERE / "boot.asm"], check=True)
+    subprocess.run(["nasm", "-f", "bin", f"-DKERNEL_SECTORS={sectors}", "-o", stage2,
+                    HERE / "stage2.asm"], check=True)
     sector = boot.read_bytes()
+    stage2_bytes = stage2.read_bytes()
     if len(sector) != 512 or sector[-2:] != b"\x55\xaa":
         raise RuntimeError("Invalid BIOS boot sector")
+    if len(stage2_bytes) != 1024:
+        raise RuntimeError("Invalid Stage-2 boot loader size")
     disk = image.with_suffix(".img.tmp")
-    # The BIOS sees a regular IDE disk and only the boot and kernel sectors are read.
+    # LBA 0: Stage 1 MBR, LBA 1..2: Stage 2 high-memory loader, LBA 3..: kernel image.
     with disk.open("wb") as stream:
         stream.write(sector)
+        stream.write(stage2_bytes)
         stream.write(data)
         stream.truncate(2 * 1024 * 1024)
     disk.replace(image)
@@ -222,7 +231,7 @@ def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, nativ
     return image
 
 
-def qemu_args(image, memory_mib=32, *, data_drive=None, persistent_data=False, cpus=1,
+def qemu_args(image, memory_mib=32, *, data_drive=None, virtio_drive=None, persistent_data=False, cpus=1,
               threaded_tcg=False, explicit_topology=False):
     # QEMU treats a comma inside a -drive value as a separator unless doubled.
     image = str(image).replace(",", ",,")
@@ -242,6 +251,12 @@ def qemu_args(image, memory_mib=32, *, data_drive=None, persistent_data=False, c
     elif data_drive is not None:
         filename = str(data_drive).replace(",", ",,")
         command += ["-drive", f"if=ide,index=2,media=disk,format=raw,file={filename}"]
+    if virtio_drive is not None:
+        filename = str(virtio_drive).replace(",", ",,")
+        command += [
+            "-drive", f"if=none,id=qian-vblk,format=raw,file={filename}",
+            "-device", "virtio-blk-pci,drive=qian-vblk,disable-modern=on",
+        ]
     return command
 
 
@@ -292,13 +307,13 @@ def image_pixels(file):
 
 @contextmanager
 def qemu_monitor(image, serial, errors, memory_mib=32, *, deterministic=False,
-                 data_drive=None, persistent_data=False, cpus=1, record_profile=None,
+                 data_drive=None, virtio_drive=None, persistent_data=False, cpus=1, record_profile=None,
                  threaded_tcg=False, explicit_topology=False):
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
         port = reserved.getsockname()[1]
     serial.write_text("", encoding="utf-8")
-    command = qemu_args(image, memory_mib, data_drive=data_drive,
+    command = qemu_args(image, memory_mib, data_drive=data_drive, virtio_drive=virtio_drive,
                         persistent_data=persistent_data, cpus=cpus, threaded_tcg=threaded_tcg,
                         explicit_topology=explicit_topology) + [
         "-display", "none", "-serial", "file:" + str(serial), "-monitor", "none",
@@ -699,6 +714,9 @@ def main():
         "smp-locality-bench": smp_locality_bench,
         "smp-r12-test": smp_r12_test,
         "computer-test": computer_test,
+        "virtio-blk-test": virtio_blk_test,
+        "qfs-test": qfs_test,
+        "smp-qfs-test": smp_qfs_test,
     }
     smoke_tests = {"smp-performance-test", "smp-scaling-bench", "smp-locality-bench", "smp-r12-test"}
     tests_without_input = {"fs-test", "vmem-test", "file-mapping-test", "runtime-disk-test",
@@ -707,7 +725,8 @@ def main():
                            "mixed-pressure-test", "page-reclaim-policy-test", "io-scheduling-test",
                            "pressure-scheduling-test", "swap-in-scheduling-test", "smp-concurrency-test",
                            "smp-performance-test", "smp-scaling-test", "smp-scaling-bench",
-                           "smp-locality-test", "smp-locality-bench", "smp-r12-test"}
+                           "smp-locality-test", "smp-locality-bench", "smp-r12-test",
+                           "virtio-blk-test", "qfs-test", "smp-qfs-test"}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["check", "build", "run", "computer", "smoke", "replay", "memory-test",
                                            "native-test", "scheduler-test", "advanced-test", "keyboard-test", "elf-test", "smp-test",
@@ -828,7 +847,8 @@ def main():
                              smp_scheduler_lab=args.action in {"smp-scheduler-test", "smp-concurrency-test",
                                                                "smp-performance-test", "smp-scaling-test",
                                                                "smp-scaling-bench", "smp-locality-test",
-                                                               "smp-locality-bench", "smp-r12-test"},
+                                                               "smp-locality-bench", "smp-r12-test",
+                                                               "smp-qfs-test"},
                              smp_performance_lab=args.action in {"smp-performance-test", "smp-scaling-bench",
                                                                  "smp-locality-bench"})
 

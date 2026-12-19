@@ -128,6 +128,12 @@ pub(crate) fn leave(root: u64, cpu: usize) {
     }
 }
 
+/// Lock-free snapshot of CPUs currently running user code in `root`.
+/// Allows waiting CPUs to spin for root quiescence without contending on `RUNTIME`.
+pub(crate) fn active_mask(root: u64) -> u32 {
+    find(root).map_or(0, |record| record.active.load(Ordering::Acquire))
+}
+
 pub(crate) fn begin(
     root: u64,
     cpu: usize,

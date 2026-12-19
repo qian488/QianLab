@@ -22,6 +22,7 @@ mod journal;
 mod memory;
 mod pipe;
 mod process;
+mod qfs;
 mod scheduler;
 mod screen;
 #[cfg(smp_lab)]
@@ -29,6 +30,7 @@ mod smp;
 mod speaker;
 mod spin;
 mod user;
+mod virtio_blk;
 mod vmem;
 
 const NATIVE_PROGRAMS: &[u8] = include_bytes!(concat!(env!("OUT_DIR"), "/native-programs.bin"));

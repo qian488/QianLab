@@ -258,9 +258,12 @@ pub(crate) fn run_concurrent(
     } else {
         QUANTUM
     };
-    let epoch_wait = archive
-        .find("/etc/smp-stop-wait")
-        .is_ok_and(|file| file.data == b"epoch");
+    let epoch_wait = match archive.find("/etc/smp-stop-wait") {
+        Ok(file) if file.data == b"poll" => false,
+        Ok(file) if file.data == b"epoch" => true,
+        Err("initramfs file not found") => true,
+        _ => false,
+    };
     let mut cpus = ProcessCpus::new(count, quantum, epoch_wait, policy);
     if let Some(ReadyPolicy::Affinity {
         per_cpu,
@@ -540,17 +543,25 @@ fn run_cpu(cpu: usize) {
         let result =
             smp::run_slice(context, kernel_root, quantum).unwrap_or_else(|error| fatal(error));
         let mut result = Some(result);
-        MeasuredGuard::lock(true)
-            .guard
-            .as_mut()
-            .expect("active process scheduler")
-            .record_stop(cpu, index, pid, sequence, result.as_ref().unwrap());
+        // R15-A: merge `record_stop` with the initial quiescence check under a single
+        // `RUNTIME` acquisition, cutting lock round-trips in half on the uncontended path.
+        let mut first_guard = {
+            let mut guard = MeasuredGuard::lock(true);
+            guard
+                .guard
+                .as_mut()
+                .expect("active process scheduler")
+                .record_stop(cpu, index, pid, sequence, result.as_ref().unwrap());
+            Some(guard)
+        };
         let deadline = interrupts::ticks() + 100;
         let mut rechecks = 0;
         #[cfg(smp_performance_lab)]
         let mut waiting_since = None;
         let peer = loop {
-            let mut guard = MeasuredGuard::lock(rechecks == 0);
+            let mut guard = first_guard
+                .take()
+                .unwrap_or_else(|| MeasuredGuard::lock(rechecks == 0));
             let runtime = guard.guard.as_mut().expect("active process scheduler");
             // A pending trap prevents fresh dispatches for this root. Both
             // CPUs publish their CR3 switch before either waits for its peer.
@@ -577,6 +588,16 @@ fn run_cpu(cpu: usize) {
                         disk,
                         write_result,
                     );
+                } else if result.is_off_lock_storage_syscall() {
+                    // R15-C: Pin the quiesced root, drop `RUNTIME`, execute VirtIO-Blk
+                    // or QianFS I/O under independent `VBLK_DEVICE`/`QFS_STATE` locks,
+                    // then re-acquire `RUNTIME` only to publish the reply.
+                    runtime.pin_off_lock_syscall(cpu, index, pid, sequence, root);
+                    drop(guard);
+                    let reply = result.execute_off_lock_storage(kernel_root, root);
+                    guard = MeasuredGuard::lock(true);
+                    let runtime = guard.guard.as_mut().expect("active process scheduler");
+                    runtime.complete_off_lock_syscall(cpu, index, pid, sequence, result, reply);
                 } else {
                     #[cfg(smp_performance_lab)]
                     let fault_start = result
@@ -662,12 +683,22 @@ fn run_cpu(cpu: usize) {
                 waiting_since = performance::trace_timestamp();
             }
             rechecks += 1;
-            let epoch = runtime
-                .cpus()
-                .epoch_wait
-                .then(|| STOP_EPOCH.load(Ordering::Relaxed));
+            let has_range_change = result
+                .as_ref()
+                .and_then(RemoteSlice::range_change)
+                .is_some();
+            let epoch_wait = runtime.cpus().epoch_wait;
+            let waits_active =
+                epoch_wait && !has_range_change && smp::address_space::active_mask(root) != 0;
+            let epoch = epoch_wait.then(|| STOP_EPOCH.load(Ordering::Relaxed));
             drop(guard);
-            if let Some(epoch) = epoch {
+            if waits_active {
+                // R15-B: spin lock-free on this root's atomic active CPU bitmap so
+                // unrelated stops on other roots do not trigger spurious RUNTIME locks.
+                while smp::address_space::active_mask(root) != 0 && interrupts::ticks() < deadline {
+                    core::hint::spin_loop();
+                }
+            } else if let Some(epoch) = epoch {
                 while STOP_EPOCH.load(Ordering::Acquire) == epoch && interrupts::ticks() < deadline
                 {
                     core::hint::spin_loop();
@@ -1104,6 +1135,57 @@ impl Runtime {
     }
 
     #[inline(never)]
+    fn pin_off_lock_syscall(
+        &mut self,
+        cpu: usize,
+        index: usize,
+        pid: u64,
+        sequence: u64,
+        root: u64,
+    ) {
+        let process = self.processes.slots[index]
+            .as_mut()
+            .expect("off-lock storage process");
+        assert!(process.pid == pid && process.state == (State::TrapPending { cpu, sequence }));
+        process.state = State::PreparingFault { cpu, sequence };
+        assert!(self.cpus().roots[cpu].is_none());
+        self.cpus_mut().roots[cpu] = Some(root);
+    }
+
+    fn complete_off_lock_syscall(
+        &mut self,
+        cpu: usize,
+        index: usize,
+        pid: u64,
+        sequence: u64,
+        result: RemoteSlice,
+        reply: i64,
+    ) {
+        let process = self.processes.slots[index]
+            .as_mut()
+            .expect("completed off-lock storage process");
+        assert!(process.pid == pid && process.state == (State::PreparingFault { cpu, sequence }));
+        let ticks = u64::from(result.ticks());
+        self.processes.charge_slice(index, ticks);
+        self.processes.slots[index]
+            .as_mut()
+            .expect("completed off-lock storage process")
+            .task
+            .as_mut()
+            .expect("off-lock storage task")
+            .complete_off_lock_syscall(result, reply);
+        writeln!(
+            Serial,
+            "smp-concurrent: off-lock storage cpu={cpu} pid={pid} seq={sequence} reply={reply}"
+        )
+        .ok();
+        self.processes.slots[index]
+            .as_mut()
+            .expect("completed off-lock storage process")
+            .state = State::Ready;
+        self.cpus_mut().release_root(cpu);
+    }
+
     fn prepare_swap_out(
         &mut self,
         cpu: usize,

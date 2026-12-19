@@ -243,6 +243,30 @@ impl RemoteSlice {
             .map(|(_, address)| address)
     }
 
+    pub(crate) fn is_off_lock_storage_syscall(&self) -> bool {
+        self.syscall()
+            .is_some_and(|(number, _)| matches!(number, 53..=62))
+    }
+
+    /// Execute a VirtIO-Blk or QianFS syscall completely outside the global `RUNTIME` lock.
+    /// Caller must pin and quiesce `user_root` before dropping `RUNTIME`.
+    pub(crate) fn execute_off_lock_storage(&self, kernel_root: u64, user_root: u64) -> i64 {
+        let (number, arg0) = self
+            .syscall()
+            .expect("off-lock storage slice must be a syscall");
+        abi::dispatch_storage_syscall(
+            number,
+            [
+                arg0,
+                self.frame.registers[SAVED_RSI],
+                self.frame.registers[SAVED_RDX],
+                self.frame.registers[SAVED_R10],
+            ],
+            kernel_root,
+            user_root,
+        )
+    }
+
     pub(crate) fn syscall(&self) -> Option<(u64, u64)> {
         matches!(self.event, RemoteEvent::Syscall).then(|| {
             (
@@ -680,6 +704,14 @@ impl Task {
             runtime_before_slice: Some(self.cpu_ticks),
             ..self.remote_context()
         }
+    }
+
+    #[cfg(smp_scheduler_lab)]
+    pub(crate) fn complete_off_lock_syscall(&mut self, mut slice: RemoteSlice, reply: i64) {
+        self.cpu_ticks += u64::from(slice.ticks());
+        self.syscalls += slice.local_runtime_queries() + 1;
+        slice.frame.registers[SAVED_RAX] = reply as u64;
+        self.image.context = slice.frame;
     }
 
     #[cfg(smp_scheduler_lab)]

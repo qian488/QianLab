@@ -3,13 +3,20 @@ use core::alloc::{GlobalAlloc, Layout};
 use core::mem::{align_of, size_of};
 use core::ptr::null_mut;
 
-// The boot loader identity-maps the first 2 MiB. Reserve the first 128 KiB
-// above 1 MiB for the BSP stack and use the remaining space for the heap.
-pub(crate) const BSP_STACK_BASE: usize = 0x100000;
+// Stage-2 loads the kernel at 0x100000..__bss_end (up to 896 KiB).
+// Reserve 128 KiB below 0x9e000 for the BSP stack, and chain both
+// low RAM (0x10000..0x7e000, 440 KiB) and extended RAM (__bss_end..0x200000)
+// into the kernel heap (> 1 MiB total, all identity-mapped below 2 MiB).
+pub(crate) const BSP_STACK_BASE: usize = 0x7e000;
 pub(crate) const BSP_STACK_TOP: usize = BSP_STACK_BASE + 128 * 1024;
 pub(crate) const STACK_SENTINEL: u64 = 0x5149_414e_5354_414b;
-const HEAP_START: usize = BSP_STACK_TOP;
-const HEAP_SIZE: usize = 0x200000 - HEAP_START;
+const LOW_HEAP_START: usize = 0x10000;
+const LOW_HEAP_SIZE: usize = BSP_STACK_BASE - LOW_HEAP_START;
+const HIGH_HEAP_END: usize = 0x200000;
+
+extern "C" {
+    static __bss_end: u8;
+}
 
 #[repr(C, align(16))]
 struct FreeBlock {
@@ -28,12 +35,23 @@ static ALLOCATOR: KernelAllocator = KernelAllocator(SpinLock::new(FreeList(null_
 
 pub fn init() {
     unsafe {
-        let block = HEAP_START as *mut FreeBlock;
-        block.write(FreeBlock {
-            size: HEAP_SIZE,
-            next: null_mut(),
+        let high_start = ((&raw const __bss_end as usize) + 4095) & !4095;
+        let high_block = if high_start + size_of::<FreeBlock>() <= HIGH_HEAP_END {
+            let block = high_start as *mut FreeBlock;
+            block.write(FreeBlock {
+                size: HIGH_HEAP_END - high_start,
+                next: null_mut(),
+            });
+            block
+        } else {
+            null_mut()
+        };
+        let low_block = LOW_HEAP_START as *mut FreeBlock;
+        low_block.write(FreeBlock {
+            size: LOW_HEAP_SIZE,
+            next: high_block,
         });
-        ALLOCATOR.0.lock().0 = block;
+        ALLOCATOR.0.lock().0 = low_block;
     }
 }
 
