@@ -19,6 +19,7 @@ import time
 import async_disk_test
 import atomic_lock_test
 import advanced_test
+import computer_test
 import descriptor_test
 import elf_test
 import exec_test
@@ -697,6 +698,7 @@ def main():
         "smp-locality-test": smp_locality_test,
         "smp-locality-bench": smp_locality_bench,
         "smp-r12-test": smp_r12_test,
+        "computer-test": computer_test,
     }
     smoke_tests = {"smp-performance-test", "smp-scaling-bench", "smp-locality-bench", "smp-r12-test"}
     tests_without_input = {"fs-test", "vmem-test", "file-mapping-test", "runtime-disk-test",
@@ -707,7 +709,7 @@ def main():
                            "smp-performance-test", "smp-scaling-test", "smp-scaling-bench",
                            "smp-locality-test", "smp-locality-bench", "smp-r12-test"}
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["check", "build", "run", "smoke", "replay", "memory-test",
+    parser.add_argument("action", choices=["check", "build", "run", "computer", "smoke", "replay", "memory-test",
                                            "native-test", "scheduler-test", "advanced-test", "keyboard-test", "elf-test", "smp-test",
                                            *archive_tests, "clean"],
                         nargs="?", default="check")
@@ -770,12 +772,22 @@ def main():
                 shutil.rmtree(TARGET_DIR)
             return 0
         objcopy = check(args.action in archive_tests or args.action in (
-            "run", "smoke", "replay", "memory-test", "native-test", "scheduler-test", "advanced-test", "keyboard-test", "elf-test",
+            "run", "computer", "smoke", "replay", "memory-test", "native-test", "scheduler-test", "advanced-test", "keyboard-test", "elf-test",
             "smp-test",
         ))
         if args.action == "check":
             print(f"Build tools ready for {TARGET}")
             return 0
+        if args.action == "computer":
+            linker = objcopy.with_name("rust-lld.exe" if os.name == "nt" else "rust-lld")
+            if not linker.is_file():
+                raise RuntimeError(f"Rust ELF linker not found: {linker}")
+            image_builder = lambda archive: build(args.release, objcopy, initramfs=archive)
+            boot_img, save_disk = computer_test.prepare_interactive(image_builder, args.release, TARGET_DIR, linker)
+            return subprocess.call(
+                qemu_args(boot_img, data_drive=save_disk, persistent_data=True)
+                + ["-serial", "stdio", "-monitor", "none"]
+            )
         if args.action == "native-test":
             source = args.source.resolve(strict=True) if args.source is not None else None
             if source is not None and (source.suffix != ".qian" or not source.is_file()):
@@ -828,6 +840,8 @@ def main():
                 options["smoke"] = args.smoke
             if args.action not in tests_without_input:
                 options["qmp_command"] = qmp_command
+            if args.action == "computer-test":
+                options["console_pixels"] = console_pixels
             monitor = qemu_monitor
             if args.action in {"memory-pressure-test", "mixed-pressure-test", "page-reclaim-policy-test",
                                "io-scheduling-test", "pressure-scheduling-test", "swap-in-scheduling-test",

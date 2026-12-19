@@ -11,6 +11,21 @@ rustup target add x86_64-unknown-none
 rustup component add llvm-tools
 ```
 
+## 千言微型计算机（QianOS 1.0 全栈体验）
+
+```sh
+python os/build.py computer --release
+python os/build.py computer-test
+python os/build.py computer-test --release
+```
+
+`computer` 启动完整的 QianOS 1.0 用户态微型计算机：内核装载 initramfs 中的 ring 3 启动器 `/bin/init` 与 ring 3 Qian VM 播放器 `/bin/vm`（基于 `os/userland/`），挂载持久化 ATA 数据盘 `os/target/computer/saves.img`（复用内核 CRC32 redo 日志事务），将语言前端、虚拟游戏机卡带（《灯径》《星匣》）、`qian-raster` 16 色 3D 帧与 `qian native --target qian-os-elf` 编译出的原生 ELF64 统一在独立用户态进程中运行。交互模式下可用 `1`–`4` 或方向键+空格启动各应用，`ESC` 返回主菜单，`Q` 安全关机。
+
+`computer-test` 执行三轮冷启动全栈验收：
+1. **首启**：验证 ring 3 `qian native` 递归 ELF、ring 3 `/bin/vm` 运行《星匣》前半程并将进度经 ATA redo 日志原子落盘、以及 16 帧 32×20 与 1 帧 64×64 `qian-raster` 画面哈希与宿主完全一致；
+2. **冷重启持久化**：复用同一块 ATA 数据盘重启，确认 `/bin/init` 与 `/bin/vm` 恢复《星匣》存档并续跑后半程（逐帧与最终存档和 CLI 一致），再运行 40 帧《灯径》并复核末帧 VGA 截图哈希；
+3. **交互菜单验收**：以 PS/2 QMP 按键验证主菜单已显示 `[SAVED]` 标记、按 `4` 拉起原生 ELF 返回菜单、按 `Q` 干净关机，三轮均精确恢复全部物理页基线。
+
 ## 构建与运行
 
 从仓库根目录执行。

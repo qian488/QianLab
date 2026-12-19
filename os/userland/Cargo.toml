@@ -1,0 +1,15 @@
+[package]
+name = "qian-os-userland"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[dependencies]
+qian-vm = { path = "../../crates/qian-vm", default-features = false }
+
+[profile.release]
+opt-level = "z"
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+strip = true

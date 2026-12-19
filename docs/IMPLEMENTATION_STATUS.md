@@ -206,3 +206,11 @@ R12 在提交 `be0f9ba` 完成阶段复验。本地 Debug 和 Release 短矩阵�
   - **全窗口 `RUNTIME` 每页持锁（p50）**：`split-command` 下降 **96.8%**，`split-command-frame` 下降 **97.0%**（`3.30e8 → 9.996e6` TSC）；全窗口 `RUNTIME` 锁等待下降 **44.6%～60.2%**。
   - **32 页持续换入（无逐事件跟踪）**：合计持锁下降 **70.5%**（ATA 下降 **79.8%**）；其中第 2～32 页合计下降 **86.5%**（ATA **-91.2%**，缺页完成 **-4.4%**）。四页诊断口径仍受首页冷翻译与 0 空闲帧供体回收主导（`split-command` 关闭跟踪降 **41.3%**；`split-command-frame` 将首次 `completion-dispatch-to-publish` 压低至 **3.09M TSC**，但回收前移导致合并降幅为 **31.2%/32.2%**），两者均保持显式实验开关。
   - **四核混合负载（强制阻塞 futex，九轮对照 R7 `66de4ed`）**：改进 `busy-home` 为瞬态借核（不改写 `placements` 永久亲和）后，计算吞吐由 `be0f9ba` 的 73.8% 升至 R7 `steal` 的 **108.1%**，futex 恢复 p95 为 R7 `static` 的 **0.217×**；常规 `affinity` 为 **109.6%** 与 **0.958×**，两种配置均双项通过验收门槛。 [混合负载报告](../os/target/smp-r12-mixed-blocking/release/wave3-mixed/report.md) · [32 页基线报告](../os/target/smp-r12-baseline/release/wave3-32-page/report.md) · [R13 直写帧报告](../os/target/smp-r12-baseline/release/r13-frame-diag-full/report.md)
+
+## QianOS 1.0 全栈合龙（千言微型计算机）
+
+完成路线 A 全栈集成，将语言前端、虚拟游戏机 M3、`qian-raster` 软件光栅化、`qian native` 原生编译器与 QianOS 用户态多进程/持久化存储打通为单一可交互系统：
+
+- **内核媒体与交互 ABI（48–52 号系统调用）**：在 `os/src/user/abi.rs` 增设 `SYS_VGA_BLIT`（支持 32×20 10× 缩放与 64×64 3× 居中缩放）、`SYS_BUTTONS`、`SYS_SPEAKER`（共享 PIT 通道 2 定时自动静音 [speaker.rs](../os/src/speaker.rs)）、`SYS_SERIAL_WRITE` 与 `SYS_POLL_KEY`。
+- **Ring-3 用户态系统（`os/userland/`）**：新增零外部依赖的 `no_std` ELF64 用户态启动器 `/bin/init`（16 KiB）与独立地址空间 Qian VM 卡带运行时 `/bin/vm`（68 KiB，带 512 KiB 堆与 64 KiB 栈），通过 `fork`+`exec(argv)`+`wait` 隔离运行各卡带与 `qian native --target qian-os-elf` 编译出的原生 ELF64，并通过内核 ATA CRC32 redo 日志（`SYS_COMMIT_DISK` / `SYS_RECOVER_DISK`）在 LBA 16–17 原子持久化 4 组卡带存档。
+- **三轮冷启动全栈验收（`python os/build.py computer-test` / `--release`）**：Debug（576 扇区）与 Release（507 扇区）均通过三轮冷启动验证——包含 ring-3 `qian native` 递归 ELF、16+1 帧 `qian-raster` 3D 画面哈希、ring-3 VM 跨冷启动 ATA 存档恢复（《星匣》前后段与 CLI 逐帧及存档槽一致）、40 帧《灯径》末帧 VGA 截图哈希、以及 PS/2 交互启动器菜单与安全关机，三轮结束后均恢复全部 7,648 个物理页。 [启动与测试命令](../os/README.md#千言微型计算机qianos-10-全栈体验)
