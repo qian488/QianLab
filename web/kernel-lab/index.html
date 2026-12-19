@@ -29,6 +29,7 @@
         <button role="tab" aria-selected="false" data-view="qfs">3 · QianFS 磁盘与崩溃恢复</button>
         <button role="tab" aria-selected="false" data-view="virtio">4 · VirtIO-Blk DMA 环路</button>
         <button role="tab" aria-selected="false" data-view="net">5 · VirtIO-Net 与网络协议栈</button>
+        <button role="tab" aria-selected="false" data-view="pipeline">6 · 全栈端到端流水线</button>
       </nav>
 
       <div id="loadError" class="error-banner" role="alert" hidden></div>
@@ -291,6 +292,32 @@
             <div class="subcard-head"><strong>真实 QEMU VirtIO-Net 串口轨迹</strong></div>
             <pre id="netLogBox" class="raw-log"></pre>
           </div>
+        </div>
+      </section>
+
+      <!-- View 6: QianOS 2.0 End-to-End Pipeline (Net -> VFS -> QianFS v2 -> Cold Reboot Exec & VM) -->
+      <section id="view-pipeline" class="panel view-section" aria-label="全栈端到端流水线" hidden>
+        <div class="section-head">
+          <div>
+            <h2>QianOS 2.0 全栈闭环：Net → VFS → QianFS v2 → 离线 Exec / VM（R19）</h2>
+            <p class="muted">两轮真实 QEMU 冷启动：先经 VirtIO-Net UDP 下载原生 ELF64 与《彗阵》卡带落盘，再无网卡离线冷重启直接执行。</p>
+          </div>
+          <div class="playback-buttons">
+            <button id="pipePrevBtn">上一阶段</button>
+            <button id="pipeNextBtn" class="primary">下一阶段</button>
+            <button id="pipeResetBtn">重置</button>
+          </div>
+        </div>
+
+        <div class="kpi-strip" id="pipeKpis"></div>
+        <div class="stage-pills" id="pipeStagePills"></div>
+
+        <div class="pipe-nodes" id="pipeNodes"></div>
+
+        <div class="inspector-box">
+          <div class="inspector-title" id="pipeStageTitle"></div>
+          <p id="pipeStageSummary" class="inspector-desc"></p>
+          <pre id="pipeLogBox" class="raw-log"></pre>
         </div>
       </section>
 

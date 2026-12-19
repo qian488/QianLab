@@ -26,6 +26,9 @@ let virtioStep = 0;
 // VirtIO-Net state
 let netStep = 0;
 
+// End-to-End Pipeline state
+let pipeStep = 0;
+
 function showError(msg = "") {
   const el = $("loadError");
   el.hidden = !msg;
@@ -39,7 +42,7 @@ function switchView(view) {
     btn.classList.toggle("active", on);
     btn.setAttribute("aria-selected", String(on));
   }
-  for (const id of ["smp", "vm", "qfs", "virtio", "net"]) {
+  for (const id of ["smp", "vm", "qfs", "virtio", "net", "pipeline"]) {
     $(`view-${id}`).hidden = id !== view;
   }
   if (view !== "smp") stopSmpPlay();
@@ -582,6 +585,60 @@ function renderNet() {
   $("netLogBox").textContent = n.log.map((l, i) => (i + 1 === pkt.line ? `>> ${l}` : `   ${l}`)).join("\n");
 }
 
+/* ==================== VIEW 6: END-TO-END PIPELINE ==================== */
+
+function renderPipeline() {
+  const p = data.pipeline;
+  if (!p || !p.stages.length) return;
+  const st = p.stages[pipeStep];
+
+  const kpis = [
+    ["网络拉取原生 ELF", `${p.metrics.native_bytes} B (间接块)`, "accent"],
+    ["网络拉取现代 Qian 卡带", `${p.metrics.comet_bytes} B (comet.qbc)`, ""],
+    ["离线 VM 终帧三端校验", `hash=${p.metrics.final_hash}`, "ok"],
+    ["两轮冷启动物理页守恒", p.metrics.pages, "ok"],
+  ];
+  $("pipeKpis").replaceChildren(...kpis.map(([label, val, cls]) => {
+    const box = document.createElement("div");
+    box.className = "kpi";
+    box.innerHTML = `<div class="kpi-label"></div><div class="kpi-val ${cls}"></div>`;
+    box.children[0].textContent = label;
+    box.children[1].textContent = String(val);
+    return box;
+  }));
+
+  const pills = $("pipeStagePills");
+  pills.replaceChildren();
+  p.stages.forEach((s, idx) => {
+    const btn = document.createElement("button");
+    btn.textContent = `${s.step}. ${s.boot}`;
+    btn.classList.toggle("active", idx === pipeStep);
+    btn.addEventListener("click", () => {
+      pipeStep = idx;
+      renderPipeline();
+    });
+    pills.append(btn);
+  });
+
+  $("pipePrevBtn").disabled = pipeStep === 0;
+  $("pipeNextBtn").disabled = pipeStep === p.stages.length - 1;
+
+  const nodes = $("pipeNodes");
+  nodes.replaceChildren();
+  for (const node of p.nodes) {
+    const div = document.createElement("div");
+    div.className = "pipe-node" + (st.active_nodes.includes(node.id) ? " active" : "");
+    div.innerHTML = `<strong class="mono"></strong><span></span>`;
+    div.children[0].textContent = node.label;
+    div.children[1].textContent = node.sub;
+    nodes.append(div);
+  }
+
+  $("pipeStageTitle").textContent = `[${st.boot}] 阶段 ${st.step} / ${p.stages.length} · ${st.title}`;
+  $("pipeStageSummary").textContent = st.summary;
+  $("pipeLogBox").textContent = st.log.join("\n");
+}
+
 /* ==================== WIRING & INIT ==================== */
 
 $("viewTabs").addEventListener("click", (event) => {
@@ -669,6 +726,10 @@ $("netPrevBtn").addEventListener("click", () => { if (netStep > 0) { netStep -= 
 $("netNextBtn").addEventListener("click", () => { if (netStep < data.net.packets.length - 1) { netStep += 1; renderNet(); } });
 $("netResetBtn").addEventListener("click", () => { netStep = 0; renderNet(); });
 
+$("pipePrevBtn").addEventListener("click", () => { if (pipeStep > 0) { pipeStep -= 1; renderPipeline(); } });
+$("pipeNextBtn").addEventListener("click", () => { if (pipeStep < data.pipeline.stages.length - 1) { pipeStep += 1; renderPipeline(); } });
+$("pipeResetBtn").addEventListener("click", () => { pipeStep = 0; renderPipeline(); });
+
 $("logFileInput").addEventListener("change", async (event) => {
   const file = event.target.files?.[0];
   event.target.value = "";
@@ -697,6 +758,7 @@ async function init() {
     renderQfs();
     renderVirtio();
     renderNet();
+    renderPipeline();
   } catch (error) {
     showError(error.message);
   }

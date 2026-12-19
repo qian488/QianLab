@@ -153,6 +153,8 @@ jobs:
       - run: python os/build.py virtio-blk-test --release
       - run: python os/build.py virtio-net-test
       - run: python os/build.py virtio-net-test --release
+      - run: python os/build.py net-boot-test
+      - run: python os/build.py net-boot-test --release
       - run: python os/build.py qfs-test
       - run: python os/build.py qfs-test --release
       - run: python os/build.py smp-qfs-test
@@ -221,6 +223,7 @@ jobs:
             os/target/computer/
             os/target/virtio-blk/
             os/target/virtio-net/
+            os/target/net-boot/
             os/target/qfs/
             os/target/smp-qfs/
             os/target/replay/

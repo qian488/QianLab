@@ -877,6 +877,95 @@ def build_net_trace():
     }
 
 
+def build_pipeline_trace():
+    nb_dir = OS_TARGET / "net-boot" / "release"
+    b1_path = nb_dir / "boot1-provision.log"
+    b2_path = nb_dir / "boot2-offline-exec.log"
+    b1 = b1_path.read_text(encoding="utf-8").splitlines() if b1_path.is_file() else []
+    b2 = b2_path.read_text(encoding="utf-8").splitlines() if b2_path.is_file() else []
+
+    def grep(lines, prefix):
+        return [l for l in lines if l.startswith(prefix)]
+
+    fetch_native = next((l for l in b1 if "remote=native.elf" in l), "")
+    fetch_comet = next((l for l in b1 if "remote=comet.qbc" in l), "")
+    exec_native = next((l for l in b2 if "path=/disk/bin/native.elf" in l and l.startswith("process: exec")), "")
+    exec_vm = next((l for l in b2 if "path=/bin/vm" in l and l.startswith("process: exec")), "")
+    comet_frames = grep(b2, "console: frame=")
+    comet_save = next((l for l in b2 if l.startswith("console: save=")), "")
+
+    stages = [
+        {
+            "step": 1,
+            "boot": "Boot 1 · 在线拉取",
+            "title": "VirtIO-Blk 挂载 + VirtIO-Net ARP/ICMP 连通",
+            "active_nodes": ["sh", "vnet", "vblk", "qfs"],
+            "summary": "Ring-3 /bin/sh 格式化 256 KiB QianFS v2 磁盘，并通过 VirtIO-Net 完成真实 ARP 网关解析与 ICMP Ping 10.0.2.2。",
+            "log": [l for l in b1[:13]],
+        },
+        {
+            "step": 2,
+            "boot": "Boot 1 · 在线拉取",
+            "title": "UDP 拉取原生 x86-64 ELF (6,632 B) 写入 QianFS 间接块",
+            "active_nodes": ["host", "vnet", "sh", "vfs", "qfs", "vblk"],
+            "summary": "经 13 个 512 B UDP 分片从宿主机拉取 fib.qian 编译出的 ELF64，通过统一 VFS write/close 原子提交至 QianFS v2（11 直接块 + 1 一级间接块 + 2 间接数据块）。",
+            "log": [l for l in b1 if l.startswith("net: udp")][:4] + ([fetch_native] if fetch_native else []),
+        },
+        {
+            "step": 3,
+            "boot": "Boot 1 · 在线拉取",
+            "title": "UDP 拉取现代 Qian 卡带 comet.qbc (5,012 B) 并持久化",
+            "active_nodes": ["host", "vnet", "sh", "vfs", "qfs", "vblk"],
+            "summary": "经 10 个 UDP 分片拉取《彗阵》字节码写入 /disk/games/comet.qbc，ls 确认两个目录项已落盘，Boot 1 以 7645/7645 物理页零泄漏关机。",
+            "log": ([fetch_comet] if fetch_comet else []) + grep(b1, "sh: ls ") + grep(b1, "fs: complete "),
+        },
+        {
+            "step": 4,
+            "boot": "Boot 2 · 离线冷重启",
+            "title": "无网卡离线冷重启 · QianFS v2 无损挂载",
+            "active_nodes": ["vblk", "qfs", "sh"],
+            "summary": "移除 VirtIO-Net 设备与宿主机服务器后冷重启；QianFS 校验超级块与日志零脏块干净挂载，此时 native.elf 与 comet.qbc 仅存在于持久化磁盘。",
+            "log": b2[:6],
+        },
+        {
+            "step": 5,
+            "boot": "Boot 2 · 离线冷重启",
+            "title": "fork() + COW + exec('/disk/bin/native.elf') 原生执行",
+            "active_nodes": ["sh", "vfs", "qfs", "exec"],
+            "summary": "/bin/sh fork 子进程 PID 2（触发真实 COW 复制与父进程独占复用），内核直接从 QianFS 一级间接块装载 6,632 B 原生 x86-64 ELF 进入独立 Ring-3 运行并以 status=0 退出。",
+            "log": [l for l in b2 if "pid=2" in l or "native.elf" in l],
+        },
+        {
+            "step": 6,
+            "boot": "Boot 2 · 离线冷重启",
+            "title": "Ring-3 /bin/vm 读取 /disk/games/comet.qbc 渲染 16 帧",
+            "active_nodes": ["sh", "vfs", "qfs", "vm"],
+            "summary": "/bin/sh 拉起独立 Ring-3 Qian VM（PID 3），经统一 VFS 读取网络下发的《彗阵》卡带，16 帧终帧哈希 d24ada7e 与 CLI/Wasm 三端逐字节一致，最终归还全部 7645 物理页。",
+            "log": ([exec_vm] if exec_vm else []) + comet_frames[:2] + comet_frames[-2:] + ([comet_save] if comet_save else []) + grep(b2, "fs: complete "),
+        },
+    ]
+
+    return {
+        "nodes": [
+            {"id": "host", "label": "宿主机 UDP 服务", "sub": "127.0.0.1 → SLIRP"},
+            {"id": "vnet", "label": "VirtIO-Net DMA", "sub": "ARP / IPv4 / UDP"},
+            {"id": "sh", "label": "Ring-3 /bin/sh", "sub": "10 KiB 交互 Shell"},
+            {"id": "vfs", "label": "统一内核 VFS", "sub": "open/read/write/close"},
+            {"id": "qfs", "label": "QianFS v2", "sub": "间接块 + Redo 日志"},
+            {"id": "vblk", "label": "VirtIO-Blk DMA", "sub": "256 KiB 持久磁盘"},
+            {"id": "exec", "label": "ELF64 Loader", "sub": "从 /disk exec 原生"},
+            {"id": "vm", "label": "Ring-3 /bin/vm", "sub": "Qian VM → VGA"},
+        ],
+        "metrics": {
+            "native_bytes": 6632,
+            "comet_bytes": 5012,
+            "final_hash": "d24ada7e",
+            "pages": "7645 → 7645",
+        },
+        "stages": stages,
+    }
+
+
 def main():
     smp_scenarios = []
     for path, sid, title, subtitle in (
@@ -976,6 +1065,7 @@ def main():
         "qfs": qfs_stages,
         "virtio": build_virtio_trace(),
         "net": build_net_trace(),
+        "pipeline": build_pipeline_trace(),
     }
 
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)

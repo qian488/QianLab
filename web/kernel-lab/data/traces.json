@@ -8059,5 +8059,186 @@
       "smp-cleanup: inventory task-slots-before=1 task-slots-after=0 wait-records-before=0 wait-records-after=0 swap-slots-before=0 swap-slots-after=0 swap-pins-before=0 swap-pins-after=0 resident-cache-before=0 resident-cache-after=0",
       "fs: complete status=0 output=180 pages=7648"
     ]
+  },
+  "pipeline": {
+    "nodes": [
+      {
+        "id": "host",
+        "label": "宿主机 UDP 服务",
+        "sub": "127.0.0.1 → SLIRP"
+      },
+      {
+        "id": "vnet",
+        "label": "VirtIO-Net DMA",
+        "sub": "ARP / IPv4 / UDP"
+      },
+      {
+        "id": "sh",
+        "label": "Ring-3 /bin/sh",
+        "sub": "10 KiB 交互 Shell"
+      },
+      {
+        "id": "vfs",
+        "label": "统一内核 VFS",
+        "sub": "open/read/write/close"
+      },
+      {
+        "id": "qfs",
+        "label": "QianFS v2",
+        "sub": "间接块 + Redo 日志"
+      },
+      {
+        "id": "vblk",
+        "label": "VirtIO-Blk DMA",
+        "sub": "256 KiB 持久磁盘"
+      },
+      {
+        "id": "exec",
+        "label": "ELF64 Loader",
+        "sub": "从 /disk exec 原生"
+      },
+      {
+        "id": "vm",
+        "label": "Ring-3 /bin/vm",
+        "sub": "Qian VM → VGA"
+      }
+    ],
+    "metrics": {
+      "native_bytes": 6632,
+      "comet_bytes": 5012,
+      "final_hash": "d24ada7e",
+      "pages": "7645 → 7645"
+    },
+    "stages": [
+      {
+        "step": 1,
+        "boot": "Boot 1 · 在线拉取",
+        "title": "VirtIO-Blk 挂载 + VirtIO-Net ARP/ICMP 连通",
+        "active_nodes": [
+          "sh",
+          "vnet",
+          "vblk",
+          "qfs"
+        ],
+        "summary": "Ring-3 /bin/sh 格式化 256 KiB QianFS v2 磁盘，并通过 VirtIO-Net 完成真实 ARP 网关解析与 ICMP Ping 10.0.2.2。",
+        "log": [
+          "Hello OS",
+          "qian-kernel-lab: booted",
+          "fs: boot path=/bin/init pages=7645",
+          "sh: QianOS 2.0 shell ready",
+          "virtio-blk: pci slot=3 fn=0 io=0xc000 qsz=256 sectors=512 flush=1",
+          "qfs: formatted sectors=512",
+          "sh: mount format=1 result=0",
+          "virtio-net: pci slot=4 fn=0 io=0xc080 rxq=256 txq=256 mac=52:54:00:12:34:56",
+          "net: arp tx who-has 10.0.2.2 tell 10.0.2.15",
+          "net: arp resolved ip=10.0.2.2 mac=52:55:0a:00:02:02",
+          "net: icmp tx type=echo-request dst=10.0.2.2 id=0x514e seq=1 len=23",
+          "net: icmp rx type=echo-reply src=10.0.2.2 id=0x514e seq=1 len=23",
+          "sh: ping ok ip=10.0.2.2 rtt_ticks=0"
+        ]
+      },
+      {
+        "step": 2,
+        "boot": "Boot 1 · 在线拉取",
+        "title": "UDP 拉取原生 x86-64 ELF (6,632 B) 写入 QianFS 间接块",
+        "active_nodes": [
+          "host",
+          "vnet",
+          "sh",
+          "vfs",
+          "qfs",
+          "vblk"
+        ],
+        "summary": "经 13 个 512 B UDP 分片从宿主机拉取 fib.qian 编译出的 ELF64，通过统一 VFS write/close 原子提交至 QianFS v2（11 直接块 + 1 一级间接块 + 2 间接数据块）。",
+        "log": [
+          "net: udp tx src=10.0.2.15:41000 dst=10.0.2.2:63516 len=16",
+          "net: udp rx src=10.0.2.2:63516 dst=10.0.2.15:41000 len=520",
+          "net: udp tx src=10.0.2.15:41000 dst=10.0.2.2:63516 len=18",
+          "net: udp rx src=10.0.2.2:63516 dst=10.0.2.15:41000 len=520",
+          "sh: fetch ok remote=native.elf dest=/disk/bin/native.elf bytes=6632 chunks=13"
+        ]
+      },
+      {
+        "step": 3,
+        "boot": "Boot 1 · 在线拉取",
+        "title": "UDP 拉取现代 Qian 卡带 comet.qbc (5,012 B) 并持久化",
+        "active_nodes": [
+          "host",
+          "vnet",
+          "sh",
+          "vfs",
+          "qfs",
+          "vblk"
+        ],
+        "summary": "经 10 个 UDP 分片拉取《彗阵》字节码写入 /disk/games/comet.qbc，ls 确认两个目录项已落盘，Boot 1 以 7645/7645 物理页零泄漏关机。",
+        "log": [
+          "sh: fetch ok remote=comet.qbc dest=/disk/games/comet.qbc bytes=5012 chunks=10",
+          "sh: ls /bin -> native.elf ",
+          "sh: ls /games -> comet.qbc ",
+          "fs: complete status=0 output=191 pages=7645"
+        ]
+      },
+      {
+        "step": 4,
+        "boot": "Boot 2 · 离线冷重启",
+        "title": "无网卡离线冷重启 · QianFS v2 无损挂载",
+        "active_nodes": [
+          "vblk",
+          "qfs",
+          "sh"
+        ],
+        "summary": "移除 VirtIO-Net 设备与宿主机服务器后冷重启；QianFS 校验超级块与日志零脏块干净挂载，此时 native.elf 与 comet.qbc 仅存在于持久化磁盘。",
+        "log": [
+          "Hello OS",
+          "qian-kernel-lab: booted",
+          "fs: boot path=/bin/init pages=7645",
+          "sh: QianOS 2.0 shell ready",
+          "virtio-blk: pci slot=4 fn=0 io=0xc000 qsz=256 sectors=512 flush=1",
+          "sh: mount format=0 result=0"
+        ]
+      },
+      {
+        "step": 5,
+        "boot": "Boot 2 · 离线冷重启",
+        "title": "fork() + COW + exec('/disk/bin/native.elf') 原生执行",
+        "active_nodes": [
+          "sh",
+          "vfs",
+          "qfs",
+          "exec"
+        ],
+        "summary": "/bin/sh fork 子进程 PID 2（触发真实 COW 复制与父进程独占复用），内核直接从 QianFS 一级间接块装载 6,632 B 原生 x86-64 ELF 进入独立 Ring-3 运行并以 status=0 退出。",
+        "log": [
+          "process: fork parent=1 pid=2 shared=14 pages-before=7626 pages-after=7621",
+          "cow: write pid=2 address=0x4000f000 mode=copy pages-before=7621 pages-after=7620",
+          "process: exec pid=2 path=/disk/bin/native.elf argc=0 old-root=0x213000 new-root=0x219000 pages-before=7620 pages-after=7619",
+          "process: wait parent=1 pid=2 blocked",
+          "process: exit pid=2 status=0",
+          "process: reap parent=1 pid=2 result=0",
+          "sh: exec path=/disk/bin/native.elf status=0"
+        ]
+      },
+      {
+        "step": 6,
+        "boot": "Boot 2 · 离线冷重启",
+        "title": "Ring-3 /bin/vm 读取 /disk/games/comet.qbc 渲染 16 帧",
+        "active_nodes": [
+          "sh",
+          "vfs",
+          "qfs",
+          "vm"
+        ],
+        "summary": "/bin/sh 拉起独立 Ring-3 Qian VM（PID 3），经统一 VFS 读取网络下发的《彗阵》卡带，16 帧终帧哈希 d24ada7e 与 CLI/Wasm 三端逐字节一致，最终归还全部 7645 物理页。",
+        "log": [
+          "process: exec pid=3 path=/bin/vm argc=3 old-root=0x219000 new-root=0x21b000 pages-before=7620 pages-after=7451",
+          "console: frame=1 buttons=0 hash=cfb04b50",
+          "console: frame=2 buttons=8 hash=9ae071e0",
+          "console: frame=15 buttons=4 hash=f64a038e",
+          "console: frame=16 buttons=0 hash=d24ada7e",
+          "console: save=3,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0",
+          "fs: complete status=0 output=192 pages=7645"
+        ]
+      }
+    ]
   }
 }

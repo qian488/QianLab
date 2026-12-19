@@ -1,3 +1,4 @@
+use alloc::borrow::Cow;
 use core::fmt::Write;
 
 use crate::exec_args::ExecArgs;
@@ -12,6 +13,20 @@ use super::{
 };
 
 impl Processes {
+    fn load_executable(&self, path: &str) -> Result<Cow<'static, [u8]>, i64> {
+        if let Some(sub) = path.strip_prefix("/disk") {
+            let sub = if sub.is_empty() { "/" } else { sub };
+            if !sub.starts_with('/') {
+                return Err(-2);
+            }
+            return crate::qfs::read_file_vec(sub).map(Cow::Owned);
+        }
+        self.archive
+            .find(path)
+            .map(|file| Cow::Borrowed(file.data))
+            .map_err(lookup_errno)
+    }
+
     pub(super) fn spawn(
         &mut self,
         memory: &mut Memory,
@@ -19,13 +34,13 @@ impl Processes {
         path: &str,
         inherited: Option<(usize, End)>,
     ) -> Result<u64, i64> {
-        let file = self.archive.find(path).map_err(lookup_errno)?;
+        let image = self.load_executable(path)?;
         let index = self.slots.iter().position(Option::is_none).ok_or(EAGAIN)?;
         let pid = self.next_pid;
         if pid > i64::MAX as u64 {
             return Err(EAGAIN);
         }
-        let mut task = Task::from_elf(memory, file.data).map_err(image_errno)?;
+        let mut task = Task::from_elf(memory, &image).map_err(image_errno)?;
         if let Some((fd, end)) = inherited {
             task.files_mut().put_pipe(fd, end);
             self.pipes.duplicate(end);
@@ -34,8 +49,7 @@ impl Processes {
         self.next_pid += 1;
         writeln!(
             Serial,
-            "process: spawn parent={parent} pid={pid} path={}",
-            file.path
+            "process: spawn parent={parent} pid={pid} path={path}"
         )
         .ok();
         Ok(pid)
@@ -105,19 +119,16 @@ impl Processes {
     }
 
     pub(super) fn exec(&mut self, memory: &mut Memory, index: usize, path: &str, args: &ExecArgs) {
+        let image = self.load_executable(path);
         let process = self.slots[index].as_mut().expect("exec process");
         let pid = process.pid;
         let task = process.task.as_mut().expect("exec task");
         let old_root = task.root();
         let before = memory.available_pages();
-        let result = self
-            .archive
-            .find(path)
-            .map_err(lookup_errno)
-            .and_then(|file| {
-                task.replace_elf(memory, pid, file.data, args)
-                    .map_err(image_errno)
-            });
+        let result = image.and_then(|bytes| {
+            task.replace_elf(memory, pid, &bytes, args)
+                .map_err(image_errno)
+        });
         let after = memory.available_pages();
         let path = path.escape_default();
         match result {

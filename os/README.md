@@ -375,6 +375,7 @@ rustc --edition=2021 --test os/src/qfs.rs -o /tmp/qian-qfs && /tmp/qian-qfs
 rustc --edition=2021 --test os/src/net.rs -o /tmp/qian-net && /tmp/qian-net
 python os/build.py virtio-blk-test --release
 python os/build.py virtio-net-test --release
+python os/build.py net-boot-test --release
 python os/build.py qfs-test --release
 python os/build.py smp-qfs-test --release
 python os/export_kernel_traces.py

@@ -82,4 +82,13 @@ test("renders real QEMU traces across all four Kernel Lab views and supports log
   await expect(page.locator("#netPacketPills button")).toHaveCount(6);
   await page.locator("#netPacketPills button").nth(5).click();
   await expect(page.locator("#netPayload")).toContainText("QIAN-UDP-PONG-R18");
+
+  // View 6: QianOS 2.0 End-to-End Pipeline (Net -> VFS -> QianFS v2 -> Offline Exec & VM)
+  await page.locator('#viewTabs button[data-view="pipeline"]').click();
+  await expect(page.locator("#pipeKpis")).toContainText("d24ada7e");
+  await expect(page.locator("#pipeStagePills button")).toHaveCount(6);
+  await page.locator("#pipeStagePills button").nth(4).click();
+  await expect(page.locator("#pipeLogBox")).toContainText("/disk/bin/native.elf");
+  await page.locator("#pipeStagePills button").nth(5).click();
+  await expect(page.locator("#pipeLogBox")).toContainText("hash=d24ada7e");
 });

@@ -100,12 +100,24 @@ pub fn set_output(value: i64) -> i64 {
     unsafe { syscall1(2, value as u64) }
 }
 
+pub const O_WRONLY: u64 = 1;
+pub const O_CREAT: u64 = 2;
+pub const O_TRUNC: u64 = 4;
+
 pub fn open(path: &str) -> i64 {
-    unsafe { syscall2(4, path.as_ptr() as u64, path.len() as u64) }
+    open_flags(path, 0)
+}
+
+pub fn open_flags(path: &str, flags: u64) -> i64 {
+    unsafe { syscall3(4, path.as_ptr() as u64, path.len() as u64, flags) }
 }
 
 pub fn read(fd: u64, buf: &mut [u8]) -> i64 {
     unsafe { syscall3(5, fd, buf.as_mut_ptr() as u64, buf.len() as u64) }
+}
+
+pub fn write(fd: u64, buf: &[u8]) -> i64 {
+    unsafe { syscall3(10, fd, buf.as_ptr() as u64, buf.len() as u64) }
 }
 
 pub fn close(fd: u64) -> i64 {
@@ -186,6 +198,63 @@ pub fn poll_key() -> Option<u8> {
         Some(code as u8)
     } else {
         None
+    }
+}
+
+pub fn qfs_mount(format_if_empty: bool) -> i64 {
+    unsafe { syscall1(57, u64::from(format_if_empty)) }
+}
+
+pub fn qfs_mkdir(path: &str) -> i64 {
+    unsafe { syscall2(58, path.as_ptr() as u64, path.len() as u64) }
+}
+
+pub fn qfs_unlink(path: &str) -> i64 {
+    unsafe { syscall2(61, path.as_ptr() as u64, path.len() as u64) }
+}
+
+pub fn qfs_list(path: &str, out: &mut [u8]) -> i64 {
+    unsafe {
+        syscall4(
+            62,
+            path.as_ptr() as u64,
+            path.len() as u64,
+            out.as_mut_ptr() as u64,
+            out.len() as u64,
+        )
+    }
+}
+
+pub fn net_info() -> i64 {
+    unsafe { syscall0(64) }
+}
+
+pub fn net_ping(dst_ip_be: u32, seq: u16) -> i64 {
+    unsafe { syscall2(65, u64::from(dst_ip_be), u64::from(seq)) }
+}
+
+pub fn net_udp_send(dst_ip_be: u32, src_port: u16, dst_port: u16, payload: &[u8]) -> i64 {
+    let ports = (u64::from(src_port) << 16) | u64::from(dst_port);
+    unsafe {
+        syscall4(
+            66,
+            u64::from(dst_ip_be),
+            ports,
+            payload.as_ptr() as u64,
+            payload.len() as u64,
+        )
+    }
+}
+
+pub fn net_udp_recv(local_port: u16, out: &mut [u8], timeout_ticks: u64) -> i64 {
+    unsafe {
+        syscall4(
+            67,
+            u64::from(local_port),
+            out.as_mut_ptr() as u64,
+            out.len() as u64,
+            timeout_ticks,
+        )
     }
 }
 

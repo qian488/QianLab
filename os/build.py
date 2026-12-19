@@ -33,6 +33,7 @@ import io_scheduling_test
 import keyboard_test
 import memory_pressure_test
 import mixed_pressure_test
+import net_boot_test
 import page_reclaim_policy_test
 import paging_test
 import pipe_test
@@ -722,6 +723,7 @@ def main():
         "computer-test": computer_test,
         "virtio-blk-test": virtio_blk_test,
         "virtio-net-test": virtio_net_test,
+        "net-boot-test": net_boot_test,
         "qfs-test": qfs_test,
         "smp-qfs-test": smp_qfs_test,
     }
@@ -733,7 +735,7 @@ def main():
                            "pressure-scheduling-test", "swap-in-scheduling-test", "smp-concurrency-test",
                            "smp-performance-test", "smp-scaling-test", "smp-scaling-bench",
                            "smp-locality-test", "smp-locality-bench", "smp-r12-test",
-                           "virtio-blk-test", "virtio-net-test", "qfs-test", "smp-qfs-test"}
+                           "virtio-blk-test", "virtio-net-test", "net-boot-test", "qfs-test", "smp-qfs-test"}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["check", "build", "run", "computer", "smoke", "replay", "memory-test",
                                            "native-test", "scheduler-test", "advanced-test", "keyboard-test", "elf-test", "smp-test",

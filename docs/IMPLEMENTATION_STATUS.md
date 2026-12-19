@@ -253,3 +253,12 @@ R12 在提交 `be0f9ba` 完成阶段复验。本地 Debug 和 Release 短矩阵�
 - **Legacy PCI VirtIO-Net 驱动（[virtio_net.rs](../os/src/virtio_net.rs)）**：PCI 枚举 `0x1af4:0x1000`，初始化 4 KiB 对齐双 split-virtqueue（RX 队列 0 预投 8 块 2 KiB DMA 缓冲、TX 队列 1 发送），由独立 `VNET_DEVICE` 锁保护并位于全局 `RUNTIME` 锁之外。
 - **Ethernet / ARP / IPv4 / ICMP / UDP 协议栈（[net.rs](../os/src/net.rs)）**：实现网际校验和、ARP 请求/应答缓存、ICMP Echo 收发与 UDP 校验和分用，开放 64–67 号锁外系统调用（`SYS_NET_INFO`、`SYS_NET_PING`、`SYS_NET_UDP_SEND`、`SYS_NET_UDP_RECV`）。独立单测（`rustc --test os/src/net.rs` 2/2）与 QEMU `virtio-net-test`（Debug / Release：真实 ARP 解析 `10.0.2.2`、真实 ICMP `ping`、宿主机 Python UDP ↔ QianOS ring-3 双向收发 `QIAN-UDP-PING` / `QIAN-UDP-PONG-R18`，物理页 `7648→7648` 零泄漏）全部通过。
 - **Kernel Lab 第 5 视图**：[web/kernel-lab/](../web/kernel-lab/index.html) 新增「VirtIO-Net 与网络协议栈」视图，逐层拆解真实 QEMU 捕获的 6 个 ARP / ICMP / UDP 封包（VirtIO-Net 10B 头 → L2 Ethernet → L3 IPv4/ARP → L4 ICMP/UDP → Payload），Playwright 12/12 E2E 全部通过。
+
+## R19 QianOS 2.0 端到端闭环（Net → VFS → QianFS v2 → 离线 Exec / VM · Phase 4）
+
+将网络栈、统一 VFS、QianFS v2 一级间接块、原生 ELF 装载器与 Ring-3 用户态虚拟机彻底合龙为现代操作系统全栈闭环，并在 Kernel Lab 新增第 6 视图：
+
+- **内核 VFS `spawn` / `exec`（[lifecycle.rs](../os/src/process/lifecycle.rs)）**：支持直接从 `/disk/...`（持久化 QianFS v2，含一级间接块大文件）装载静态 ELF64 执行。
+- **Ring-3 交互式 Shell `/bin/sh`（[sh.rs](../os/userland/src/bin/sh.rs)，10 KiB 零依赖 ELF64）**：支持 `/etc/rc.sh` 脚本化执行与实时 PS/2 交互输入，内置 `mount / mkdir / ls / cat / rm / ping / fetch / exec / play / exit`。
+- **双轮冷启动全栈验收（[net_boot_test.py](../os/net_boot_test.py)，`python os/build.py net-boot-test` Debug/Release）**：首启经 VirtIO-Net UDP 从宿主机拉取真实 `qian native` 编译的 `native.elf`（6,632 B，跨 11 直接块进入 QianFS v2 一级间接块）与现代 Qian 卡带 `comet.qbc`（5,012 B）并原子落盘；次启**拔除网卡离线冷重启**，直接 `exec /disk/bin/native.elf` 与 `play /disk/games/comet.qbc`（Ring-3 `/bin/vm` 16 帧终帧 `d24ada7e` 与 CLI/Wasm 逐字节一致），两轮空闲页均为 `7645/7645` 零泄漏。
+- **Kernel Lab 第 6 视图**：[web/kernel-lab/](../web/kernel-lab/index.html) 展示全栈 8 节点架构图与两轮冷启动真实日志轨迹，Playwright 全 6 视图 E2E 通过。
