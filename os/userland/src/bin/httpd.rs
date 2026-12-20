@@ -6,14 +6,15 @@ use core::cell::UnsafeCell;
 use core::panic::PanicInfo;
 
 use qian_os_userland::{
-    exit, fnv1a, net_info, net_tcp_accept, net_tcp_respond, read_all, read_exec_args, serial_write,
-    serial_write_hex32, serial_write_i64, serial_write_u64,
+    exit, fnv1a, net_info, net_tcp_accept, net_tcp_respond, qfs_list, qfs_read, read_exec_args,
+    serial_write, serial_write_i64, ticks,
 };
 
 const STACK_SIZE: usize = 32 * 1024;
 const REQ_BUF_LEN: usize = 2048;
 const BODY_BUF_LEN: usize = 16 * 1024;
 const RESP_BUF_LEN: usize = 20 * 1024;
+const LIST_BUF_LEN: usize = 1024;
 
 #[repr(align(16))]
 #[allow(dead_code)]
@@ -28,6 +29,7 @@ unsafe impl<const N: usize> Sync for StaticBuf<N> {}
 static REQ_BUF: StaticBuf<REQ_BUF_LEN> = StaticBuf(UnsafeCell::new([0; REQ_BUF_LEN]));
 static BODY_BUF: StaticBuf<BODY_BUF_LEN> = StaticBuf(UnsafeCell::new([0; BODY_BUF_LEN]));
 static RESP_BUF: StaticBuf<RESP_BUF_LEN> = StaticBuf(UnsafeCell::new([0; RESP_BUF_LEN]));
+static LIST_BUF: StaticBuf<LIST_BUF_LEN> = StaticBuf(UnsafeCell::new([0; LIST_BUF_LEN]));
 
 global_asm!(
     ".section .text.entry,\"ax\",@progbits",
@@ -69,7 +71,7 @@ fn append_bytes(buf: &mut [u8], pos: &mut usize, src: &[u8]) -> bool {
     true
 }
 
-fn append_usize(buf: &mut [u8], pos: &mut usize, mut value: usize) -> bool {
+fn append_u64(buf: &mut [u8], pos: &mut usize, mut value: u64) -> bool {
     let mut num = [0u8; 20];
     let mut len = 0usize;
     if value == 0 {
@@ -84,6 +86,30 @@ fn append_usize(buf: &mut [u8], pos: &mut usize, mut value: usize) -> bool {
         num[..len].reverse();
     }
     append_bytes(buf, pos, &num[..len])
+}
+
+fn append_hex32(buf: &mut [u8], pos: &mut usize, value: u32) -> bool {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = [0u8; 8];
+    for (i, slot) in out.iter_mut().enumerate() {
+        let shift = (7 - i) * 4;
+        *slot = HEX[((value >> shift) & 0xf) as usize];
+    }
+    append_bytes(buf, pos, &out)
+}
+
+fn append_i64(buf: &mut [u8], pos: &mut usize, value: i64) -> bool {
+    if value < 0 {
+        append_bytes(buf, pos, b"-") && append_u64(buf, pos, value.unsigned_abs())
+    } else {
+        append_u64(buf, pos, value as u64)
+    }
+}
+
+fn log_line(buf: &[u8], len: usize) {
+    if let Ok(text) = core::str::from_utf8(&buf[..len]) {
+        serial_write(text);
+    }
 }
 
 fn content_type_for(path: &str) -> &'static str {
@@ -107,11 +133,11 @@ fn parse_request_target(req: &str) -> Option<(&str, &str)> {
     Some((method, path))
 }
 
-fn build_vfs_path<'a>(path: &str, out: &'a mut [u8; 160]) -> Option<&'a str> {
+fn build_qfs_path<'a>(path: &str, out: &'a mut [u8; 160]) -> Option<&'a str> {
     if !path.starts_with('/') || path.contains("..") {
         return None;
     }
-    let prefix = b"/disk/www";
+    let prefix = b"/www";
     let mut pos = 0usize;
     if !append_bytes(out, &mut pos, prefix) {
         return None;
@@ -121,6 +147,47 @@ fn build_vfs_path<'a>(path: &str, out: &'a mut [u8; 160]) -> Option<&'a str> {
         return None;
     }
     core::str::from_utf8(&out[..pos]).ok()
+}
+
+fn build_status_json(buf: &mut [u8], served: u64, port: u16) -> usize {
+    let mut pos = 0usize;
+    let _ = append_bytes(
+        buf,
+        &mut pos,
+        b"{\"os\":\"QianOS 2.0\",\"arch\":\"x86_64\",\"ip\":\"10.0.2.15\",\"port\":",
+    );
+    let _ = append_u64(buf, &mut pos, u64::from(port));
+    let _ = append_bytes(buf, &mut pos, b",\"ticks\":");
+    let _ = append_u64(buf, &mut pos, ticks());
+    let _ = append_bytes(buf, &mut pos, b",\"served\":");
+    let _ = append_u64(buf, &mut pos, served);
+    let _ = append_bytes(buf, &mut pos, b",\"root\":\"/disk/www\"}\n");
+    pos
+}
+
+fn build_files_json(buf: &mut [u8], list_buf: &mut [u8]) -> usize {
+    let mut pos = 0usize;
+    let _ = append_bytes(buf, &mut pos, b"{\"dir\":\"/www\",\"files\":[");
+    let n = qfs_list("/www", list_buf);
+    if n > 0 {
+        if let Ok(listing) = core::str::from_utf8(&list_buf[..n as usize]) {
+            let mut first = true;
+            for entry in listing.split('\n') {
+                if entry.is_empty() {
+                    continue;
+                }
+                if !first {
+                    let _ = append_bytes(buf, &mut pos, b",");
+                }
+                first = false;
+                let _ = append_bytes(buf, &mut pos, b"\"");
+                let _ = append_bytes(buf, &mut pos, entry.as_bytes());
+                let _ = append_bytes(buf, &mut pos, b"\"");
+            }
+        }
+    }
+    let _ = append_bytes(buf, &mut pos, b"]}\n");
+    pos
 }
 
 fn build_http_response(
@@ -139,7 +206,7 @@ fn build_http_response(
         )
         || !append_bytes(resp, &mut pos, content_type.as_bytes())
         || !append_bytes(resp, &mut pos, b"\r\nContent-Length: ")
-        || !append_usize(resp, &mut pos, body.len())
+        || !append_u64(resp, &mut pos, body.len() as u64)
         || !append_bytes(resp, &mut pos, b"\r\nConnection: close\r\n\r\n")
         || !append_bytes(resp, &mut pos, body)
     {
@@ -163,20 +230,30 @@ extern "C" fn httpd_main(initial_rsp: usize) -> ! {
         0
     };
 
+    let req_buf = unsafe { &mut *REQ_BUF.0.get() };
+    let body_buf = unsafe { &mut *BODY_BUF.0.get() };
+    let resp_buf = unsafe { &mut *RESP_BUF.0.get() };
+    let list_buf = unsafe { &mut *LIST_BUF.0.get() };
+    // Ensure all static buffers are private-writable before off-RUNTIME syscalls.
+    req_buf[0] = 0;
+    body_buf[0] = 0;
+    list_buf[0] = 0;
+
     if net_info() < 0 {
         serial_write("httpd: virtio-net unavailable\n");
         exit(2);
     }
 
-    serial_write("httpd: listening port=");
-    serial_write_u64(u64::from(port));
-    serial_write(" root=/disk/www max=");
-    serial_write_u64(max_requests);
-    serial_write("\n");
-
-    let req_buf = unsafe { &mut *REQ_BUF.0.get() };
-    let body_buf = unsafe { &mut *BODY_BUF.0.get() };
-    let resp_buf = unsafe { &mut *RESP_BUF.0.get() };
+    {
+        let mut line = [0u8; 128];
+        let mut pos = 0usize;
+        let _ = append_bytes(&mut line, &mut pos, b"httpd: listening port=");
+        let _ = append_u64(&mut line, &mut pos, u64::from(port));
+        let _ = append_bytes(&mut line, &mut pos, b" root=/disk/www max=");
+        let _ = append_u64(&mut line, &mut pos, max_requests);
+        let _ = append_bytes(&mut line, &mut pos, b"\n");
+        log_line(&line, pos);
+    }
 
     let mut served = 0u64;
     loop {
@@ -185,9 +262,12 @@ extern "C" fn httpd_main(initial_rsp: usize) -> ! {
         }
         let n = net_tcp_accept(port, req_buf, 1200);
         if n < 0 {
-            serial_write("httpd: accept error=");
-            serial_write_i64(n);
-            serial_write("\n");
+            let mut line = [0u8; 64];
+            let mut pos = 0usize;
+            let _ = append_bytes(&mut line, &mut pos, b"httpd: accept error=");
+            let _ = append_i64(&mut line, &mut pos, n);
+            let _ = append_bytes(&mut line, &mut pos, b"\n");
+            log_line(&line, pos);
             exit(3);
         }
         let req_text = core::str::from_utf8(&req_buf[..n as usize]).unwrap_or("");
@@ -202,9 +282,21 @@ extern "C" fn httpd_main(initial_rsp: usize) -> ! {
                     "text/plain; charset=utf-8",
                     b"Method Not Allowed\n",
                 )
-            } else if let Some(vfs_path) = build_vfs_path(target, &mut path_buf) {
-                if let Some(len) = read_all(vfs_path, body_buf) {
-                    (200, "200 OK", content_type_for(vfs_path), &body_buf[..len])
+            } else if target == "/api/status" {
+                let len = build_status_json(body_buf, served, port);
+                (200, "200 OK", "application/json", &body_buf[..len])
+            } else if target == "/api/files" {
+                let len = build_files_json(body_buf, list_buf);
+                (200, "200 OK", "application/json", &body_buf[..len])
+            } else if let Some(qfs_path) = build_qfs_path(target, &mut path_buf) {
+                let len = qfs_read(qfs_path, body_buf);
+                if len >= 0 {
+                    (
+                        200,
+                        "200 OK",
+                        content_type_for(qfs_path),
+                        &body_buf[..len as usize],
+                    )
                 } else {
                     (
                         404,
@@ -236,23 +328,33 @@ extern "C" fn httpd_main(initial_rsp: usize) -> ! {
 
         served += 1;
         let hash = fnv1a(body_slice);
-        serial_write("httpd: served req=");
-        serial_write_u64(served);
-        serial_write(" method=");
-        serial_write(method);
-        serial_write(" path=");
-        serial_write(target);
-        serial_write(" status=");
-        serial_write_u64(u64::from(status_code));
-        serial_write(" body=");
-        serial_write_u64(body_slice.len() as u64);
-        serial_write(" hash=");
-        serial_write_hex32(hash);
-        serial_write("\n");
+        {
+            let mut line = [0u8; 192];
+            let mut pos = 0usize;
+            let _ = append_bytes(&mut line, &mut pos, b"httpd: served req=");
+            let _ = append_u64(&mut line, &mut pos, served);
+            let _ = append_bytes(&mut line, &mut pos, b" method=");
+            let _ = append_bytes(&mut line, &mut pos, method.as_bytes());
+            let _ = append_bytes(&mut line, &mut pos, b" path=");
+            let _ = append_bytes(&mut line, &mut pos, target.as_bytes());
+            let _ = append_bytes(&mut line, &mut pos, b" status=");
+            let _ = append_u64(&mut line, &mut pos, u64::from(status_code));
+            let _ = append_bytes(&mut line, &mut pos, b" body=");
+            let _ = append_u64(&mut line, &mut pos, body_slice.len() as u64);
+            let _ = append_bytes(&mut line, &mut pos, b" hash=");
+            let _ = append_hex32(&mut line, &mut pos, hash);
+            let _ = append_bytes(&mut line, &mut pos, b"\n");
+            log_line(&line, pos);
+        }
     }
 
-    serial_write("httpd: shutdown served=");
-    serial_write_u64(served);
-    serial_write("\n");
+    {
+        let mut line = [0u8; 64];
+        let mut pos = 0usize;
+        let _ = append_bytes(&mut line, &mut pos, b"httpd: shutdown served=");
+        let _ = append_u64(&mut line, &mut pos, served);
+        let _ = append_bytes(&mut line, &mut pos, b"\n");
+        log_line(&line, pos);
+    }
     exit(0)
 }

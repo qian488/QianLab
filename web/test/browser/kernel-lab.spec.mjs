@@ -10,8 +10,11 @@ test("renders real QEMU traces across all four Kernel Lab views and supports log
   await page.locator("#smpNextBtn").click();
   await expect(page.locator("#smpStepCounter")).toContainText(/^2 \//);
 
-  // Switch scenario to TLB Shootdown
+  // Switch scenario to R22 2-CPU SMP-HTTPD + QianFS and then TLB Shootdown
   await page.locator("#smpScenarioSelect").selectOption("1");
+  await expect(page.locator("#smpTitle")).toContainText("R22 双核锁外 HTTP 服务端");
+  await expect(page.locator("#smpKpis")).toContainText("7643 → 7643");
+  await page.locator("#smpScenarioSelect").selectOption("2");
   await expect(page.locator("#smpTitle")).toContainText("TLB Shootdown");
   await expect(page.locator("#smpKpis")).toContainText("7646 → 7646");
 
@@ -118,4 +121,13 @@ test("renders real QEMU traces across all four Kernel Lab views and supports log
   await expect(page.locator("#httpdKpis")).toContainText("status=404");
   await page.locator("#httpdLadder .tcp-row").last().click();
   await expect(page.locator("#httpdStateBadge")).toContainText("CLOSED");
+
+  // Switch View 8 to R22 2-CPU SMP + Dynamic JSON API mode
+  await page.locator('#httpdModeButtons button[data-httpd-mode="smp"]').click();
+  await expect(page.locator("#httpdConnSelect")).toContainText("/api/status");
+  await expect(page.locator("#httpdConnSelect")).toContainText("/api/files");
+  await expect(page.locator("#httpdConnSelect")).toContainText("/live.txt");
+  await page.locator("#httpdConnSelect").selectOption("3");
+  await expect(page.locator("#httpdKpis")).toContainText("body=5012 B");
+  await expect(page.locator("#httpdKpis")).toContainText("7643 → 7643");
 });

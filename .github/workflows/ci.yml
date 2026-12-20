@@ -154,9 +154,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends nasm qemu-system-x86 gcc binutils
-      - name: Run QianOS 1.0/2.0 & R14-R21 modern subsystem suites
+      - name: Run QianOS 1.0/2.0 & R14-R22 modern subsystem suites
         run: |
-          for lab in computer virtio-blk virtio-net net-boot tcp-http httpd qfs smp-qfs; do
+          for lab in computer virtio-blk virtio-net net-boot tcp-http httpd smp-httpd qfs smp-qfs; do
             python os/build.py "${lab}-test"
             python os/build.py "${lab}-test" --release
           done
@@ -182,6 +182,7 @@ jobs:
             os/target/net-boot/
             os/target/tcp-http/
             os/target/httpd/
+            os/target/smp-httpd/
             os/target/qfs/
             os/target/smp-qfs/
             os/target/replay/

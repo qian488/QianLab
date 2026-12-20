@@ -42,7 +42,7 @@ npm start --prefix web
 5. **VirtIO-Net 与网络协议栈**：逐层解剖真实 QEMU 抓包的 Ethernet / ARP / IPv4 / ICMP / UDP 封包；
 6. **QianOS 2.0 全栈端到端流水线**：追踪两轮冷启动（在线拉取 ELF/卡带落盘 → 拔除网卡离线原生执行与 VM 渲染）；
 7. **TCP 状态机与 HTTP/1.0 客户端**：单步演示 RFC 793 三次握手（`CLOSED → SYN_SENT → ESTABLISHED → CLOSED`）、多 MSS `PSH|ACK` 按序重组与 HTTP 200 下载运行闭环；
-8. **QianOS HTTP 服务端**：展示真实宿主机 TCP 客户端经 QEMU SLIRP `hostfwd` 访问 Ring-3 `/bin/httpd` 的完整服务端状态机（`LISTEN → SYN_RCVD → ESTABLISHED → FIN_WAIT_1 → FIN_WAIT_2 → CLOSED`）与 1,440 B 多 MSS 发送进度条。
+8. **QianOS HTTP 服务端**：支持切换 R21 单核静态服务与 R22 双核 SMP 并发 `/api/status`、`/api/files` JSON API 模式，展示完整服务端状态机（`LISTEN → SYN_RCVD → ESTABLISHED → FIN_WAIT_1 → FIN_WAIT_2 → CLOSED`）与 1,440 B 多 MSS 发送进度条。
 
 ## 动手修改像素轨道
 

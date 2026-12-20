@@ -34,6 +34,7 @@ let tcpConnIndex = 0;
 let tcpStep = 0;
 
 // QianOS /bin/httpd Server state
+let httpdMode = "single";
 let httpdConnIndex = 0;
 let httpdStep = 0;
 
@@ -748,9 +749,17 @@ const HTTPD_STATES = [
   ["CLOSED", "挥手完毕 · 归还连接"],
 ];
 
+function currentHttpd() {
+  if (!data.httpd) return null;
+  return data.httpd[httpdMode] || data.httpd.single;
+}
+
 function populateHttpdSelect() {
-  const hd = data.httpd;
+  const hd = currentHttpd();
   if (!hd || !hd.connections.length) return;
+  for (const btn of $("httpdModeButtons").querySelectorAll("button[data-httpd-mode]")) {
+    btn.classList.toggle("active", btn.dataset.httpdMode === httpdMode);
+  }
   const sel = $("httpdConnSelect");
   sel.replaceChildren();
   hd.connections.forEach((c, idx) => {
@@ -763,7 +772,7 @@ function populateHttpdSelect() {
 }
 
 function renderHttpd() {
-  const hd = data.httpd;
+  const hd = currentHttpd();
   if (!hd || !hd.connections.length) return;
   const conn = hd.connections[httpdConnIndex];
   if (httpdStep >= conn.segments.length) httpdStep = 0;
@@ -935,6 +944,15 @@ $("tcpNextBtn").addEventListener("click", () => {
 });
 $("tcpResetBtn").addEventListener("click", () => { tcpStep = 0; renderTcp(); });
 
+$("httpdModeButtons").addEventListener("click", (event) => {
+  const btn = event.target.closest("button[data-httpd-mode]");
+  if (!btn) return;
+  httpdMode = btn.dataset.httpdMode;
+  httpdConnIndex = 0;
+  httpdStep = 0;
+  populateHttpdSelect();
+  renderHttpd();
+});
 $("httpdConnSelect").addEventListener("change", (event) => {
   httpdConnIndex = Number(event.target.value);
   httpdStep = 0;
@@ -942,7 +960,7 @@ $("httpdConnSelect").addEventListener("change", (event) => {
 });
 $("httpdPrevBtn").addEventListener("click", () => { if (httpdStep > 0) { httpdStep -= 1; renderHttpd(); } });
 $("httpdNextBtn").addEventListener("click", () => {
-  const conn = data.httpd.connections[httpdConnIndex];
+  const conn = currentHttpd().connections[httpdConnIndex];
   if (httpdStep < conn.segments.length - 1) { httpdStep += 1; renderHttpd(); }
 });
 $("httpdResetBtn").addEventListener("click", () => { httpdStep = 0; renderHttpd(); });

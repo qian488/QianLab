@@ -46,6 +46,7 @@ import runtime_disk_test
 import scheduler_test
 import shmem_test
 import smp_concurrency_test
+import smp_httpd_test
 import smp_performance_test
 import smp_locality_bench
 import smp_locality_test
@@ -734,6 +735,7 @@ def main():
         "net-boot-test": net_boot_test,
         "tcp-http-test": tcp_http_test,
         "httpd-test": httpd_test,
+        "smp-httpd-test": smp_httpd_test,
         "qfs-test": qfs_test,
         "smp-qfs-test": smp_qfs_test,
     }
@@ -745,7 +747,8 @@ def main():
                            "pressure-scheduling-test", "swap-in-scheduling-test", "smp-concurrency-test",
                            "smp-performance-test", "smp-scaling-test", "smp-scaling-bench",
                            "smp-locality-test", "smp-locality-bench", "smp-r12-test",
-                           "virtio-blk-test", "virtio-net-test", "net-boot-test", "tcp-http-test", "httpd-test", "qfs-test", "smp-qfs-test"}
+                           "virtio-blk-test", "virtio-net-test", "net-boot-test", "tcp-http-test",
+                           "httpd-test", "smp-httpd-test", "qfs-test", "smp-qfs-test"}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["check", "build", "run", "computer", "smoke", "replay", "memory-test",
                                            "native-test", "scheduler-test", "advanced-test", "keyboard-test", "elf-test", "smp-test",
@@ -867,7 +870,7 @@ def main():
                                                                "smp-performance-test", "smp-scaling-test",
                                                                "smp-scaling-bench", "smp-locality-test",
                                                                "smp-locality-bench", "smp-r12-test",
-                                                               "smp-qfs-test"},
+                                                               "smp-qfs-test", "smp-httpd-test"},
                              smp_performance_lab=args.action in {"smp-performance-test", "smp-scaling-bench",
                                                                  "smp-locality-bench"})
 

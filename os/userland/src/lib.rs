@@ -227,6 +227,30 @@ pub fn qfs_mkdir(path: &str) -> i64 {
     unsafe { syscall2(58, path.as_ptr() as u64, path.len() as u64) }
 }
 
+pub fn qfs_write(path: &str, data: &[u8]) -> i64 {
+    unsafe {
+        syscall4(
+            59,
+            path.as_ptr() as u64,
+            path.len() as u64,
+            data.as_ptr() as u64,
+            data.len() as u64,
+        )
+    }
+}
+
+pub fn qfs_read(path: &str, out: &mut [u8]) -> i64 {
+    unsafe {
+        syscall4(
+            60,
+            path.as_ptr() as u64,
+            path.len() as u64,
+            out.as_mut_ptr() as u64,
+            out.len() as u64,
+        )
+    }
+}
+
 pub fn qfs_unlink(path: &str) -> i64 {
     unsafe { syscall2(61, path.as_ptr() as u64, path.len() as u64) }
 }

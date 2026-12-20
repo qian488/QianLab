@@ -30,6 +30,8 @@ static RC_BUF: StaticBuf<4096> = StaticBuf(UnsafeCell::new([0; 4096]));
 static IO_BUF: StaticBuf<4096> = StaticBuf(UnsafeCell::new([0; 4096]));
 static PKT_BUF: StaticBuf<1024> = StaticBuf(UnsafeCell::new([0; 1024]));
 static HTTP_BUF: StaticBuf<{ 16 * 1024 }> = StaticBuf(UnsafeCell::new([0; 16 * 1024]));
+static BG_PIDS: StaticBuf<32> = StaticBuf(UnsafeCell::new([0; 32]));
+static BG_COUNT: StaticBuf<8> = StaticBuf(UnsafeCell::new([0; 8]));
 
 global_asm!(
     ".section .text.entry,\"ax\",@progbits",
@@ -238,6 +240,56 @@ fn cmd_http(port: u16, path: &str, dest: &str) -> i64 {
     0
 }
 
+fn cmd_spawn_bg(path: &str, args: &[&str]) -> i64 {
+    let pid = fork();
+    if pid < 0 {
+        return pid;
+    }
+    if pid == 0 {
+        let rc = exec(path, args);
+        serial_write("sh: bg exec failed=");
+        serial_write_i64(rc);
+        serial_write("\n");
+        exit(127);
+    }
+    let count_bytes = unsafe { &mut *BG_COUNT.0.get() };
+    let count = usize::from(count_bytes[0]);
+    if count < 4 {
+        let pid_bytes = unsafe { &mut *BG_PIDS.0.get() };
+        pid_bytes[count * 8..(count + 1) * 8].copy_from_slice(&(pid as u64).to_le_bytes());
+        count_bytes[0] = (count + 1) as u8;
+    }
+    serial_write("sh: bg pid=");
+    serial_write_i64(pid);
+    serial_write(" path=");
+    serial_write(path);
+    serial_write("\n");
+    0
+}
+
+fn cmd_waitall() -> i64 {
+    let count_bytes = unsafe { &mut *BG_COUNT.0.get() };
+    let count = usize::from(count_bytes[0]);
+    let pid_bytes = unsafe { &mut *BG_PIDS.0.get() };
+    let mut first_err = 0i64;
+    for i in 0..count {
+        let mut raw = [0u8; 8];
+        raw.copy_from_slice(&pid_bytes[i * 8..(i + 1) * 8]);
+        let pid = u64::from_le_bytes(raw);
+        let status = wait(pid);
+        serial_write("sh: wait pid=");
+        serial_write_u64(pid);
+        serial_write(" status=");
+        serial_write_i64(status);
+        serial_write("\n");
+        if status != 0 && first_err == 0 {
+            first_err = if status < 0 { status } else { -status };
+        }
+    }
+    count_bytes[0] = 0;
+    first_err
+}
+
 fn cmd_exec(path: &str, args: &[&str]) -> i64 {
     let pid = fork();
     if pid < 0 {
@@ -398,6 +450,18 @@ fn run_line(line: &str) -> Result<bool, i64> {
             serial_write("\n");
             if status != 0 {
                 return Err(if status < 0 { status } else { -status });
+            }
+        }
+        "bg" if count >= 2 => {
+            let res = cmd_spawn_bg(parts[1], &parts[2..count]);
+            if res < 0 {
+                return Err(res);
+            }
+        }
+        "waitall" => {
+            let res = cmd_waitall();
+            if res < 0 {
+                return Err(res);
             }
         }
         "play" if count >= 3 => {

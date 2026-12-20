@@ -278,3 +278,11 @@ R12 在提交 `be0f9ba` 完成阶段复验。本地 Debug 和 Release 短矩阵�
 - **RFC 793 服务端状态机与多 MSS 发送（[net.rs](../os/src/net.rs) / [abi.rs](../os/src/user/abi.rs)）**：扩展 `TcpState` 支持 `Listen`、`SynRcvd`、`FinWait1`、`FinWait2`，记录帧源 MAC 与发送未确认窗口 `snd_una`，支持 ≤1,440 B MSS 分片发送、对端 `ACK` 确认等待/重传与完整主动关闭；开放 69–70 号锁外系统调用（`SYS_NET_TCP_ACCEPT` / `SYS_NET_TCP_RESPOND`），独立单测 `rustc --test os/src/net.rs` 4/4 通过。
 - **Ring-3 `/bin/httpd` 静态 Web 服务器（[httpd.rs](../os/userland/src/bin/httpd.rs)）**：零依赖 `no_std` ELF64，解析 HTTP/1.0 `GET`、防路径穿越、直接通过统一 VFS 从 QianFS v2 `/disk/www/...` 读取静态文件（含一级间接块大文件）并返回 `200 OK` / `404 Not Found` / `405`。
 - **宿主机实测与 Kernel Lab 第 8 视图（[httpd_test.py](../os/httpd_test.py)）**：`python os/build.py httpd-test`（Debug/Release）由宿主机 Python `urllib.request` 经真实 host TCP 连接 `127.0.0.1:<port> → QianOS:8080`，验证 `GET /`（200, 243 B）、`GET /comet.qbc`（200, 5,012 B 跨 4 片 MSS 从 QianFS v2 一级间接块逐字节无损下载）与 `GET /missing.txt`（404，真实触发 `FIN_WAIT_1 → FIN_WAIT_2 → CLOSED`），物理页 `7645/7645` 精确守恒；[web/kernel-lab/](../web/kernel-lab/index.html) 新增「8 · QianOS HTTP 服务端」交互视图并纳入 Playwright 全 8 视图 E2E 验收。
+
+## R22 双核 SMP 锁外网络 + 存储并发与动态 JSON API（Phase 7）
+
+在双核 SMP 调度器下验证 VirtIO-Net TCP 服务端与 QianFS v2 事务写入的真正无锁并发协同：
+
+- **动态 API 与后台并发原语（[httpd.rs](../os/userland/src/bin/httpd.rs) / [worker.rs](../os/userland/src/bin/worker.rs) / [sh.rs](../os/userland/src/bin/sh.rs)）**：`/bin/httpd` 新增锁外动态 JSON 端点 `/api/status`（实时内核 tick 与已服务计数）与 `/api/files`（实时列举 QianFS `/www` 目录），静态文件改走锁外 `SYS_QFS_READ`（60）；新增 Ring-3 并发存储工作进程 `/bin/worker` 与 `/bin/sh` 后台并发原语 `bg` / `waitall`。
+- **双核 SMP 宿主机实测（[smp_httpd_test.py](../os/smp_httpd_test.py)，`python os/build.py smp-httpd-test` Debug/Release）**：2 vCPU `balanced-process` 下，**CPU 1 (AP)** 跑 `/bin/httpd` 执行 **12 次**锁外网络/存储调用，同时 **CPU 0 (BSP)** 跑 `/bin/worker` 执行 **34 次**锁外 QianFS 写/读调用持续更新 `/www/live.txt`。宿主机真实 TCP 客户端实时读取 `/api/status`、`/api/files`（3 项含 `live.txt`）、`/live.txt`（`SMP-CPU0-ROUND-16`）与 5,012 B `/comet.qbc`，双核独立子系统锁（`NET_STATE`/`VNET_DEVICE` vs `QFS_STATE`/`VBLK_DEVICE`）零死锁、零 `RUNTIME` 阻塞，物理页 `7643/7643` 精确守恒。
+- **Kernel Lab 同步升级**：View 1 新增第 4 组真实 SMP 泳道场景（R22 双核 HTTP + QianFS 并发），View 8 新增 R21/R22 双模式切换，Playwright 全部 E2E 通过。

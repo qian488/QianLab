@@ -26,7 +26,7 @@ def kv_pairs(text):
     return dict(re.findall(r"([a-zA-Z0-9_-]+)=([^\s]+)", text))
 
 
-def parse_smp_log(log_path, scenario_id, title, subtitle, cpus=2):
+def parse_smp_log(log_path, scenario_id, title, subtitle, cpus=2, compact=False):
     lines = log_path.read_text(encoding="utf-8").splitlines()
     events = []
     pages_before = None
@@ -70,31 +70,33 @@ def parse_smp_log(log_path, scenario_id, title, subtitle, cpus=2):
             }
         elif raw.startswith("smp-concurrent: process dispatch "):
             dispatches += 1
-            event = {
-                "kind": "dispatch",
-                "lane": "cpu",
-                "cpu": int(kv["cpu"]),
-                "pid": int(kv["pid"]),
-                "root": kv["root"],
-                "seq": int(kv["seq"]),
-                "lock": "user",
-                "label": f"派发 PID {kv['pid']} (seq={kv['seq']})",
-                "detail": f"CPU {kv['cpu']} 切换 CR3={kv['root']} 进入 Ring-3",
-            }
+            if not compact:
+                event = {
+                    "kind": "dispatch",
+                    "lane": "cpu",
+                    "cpu": int(kv["cpu"]),
+                    "pid": int(kv["pid"]),
+                    "root": kv["root"],
+                    "seq": int(kv["seq"]),
+                    "lock": "user",
+                    "label": f"派发 PID {kv['pid']} (seq={kv['seq']})",
+                    "detail": f"CPU {kv['cpu']} 切换 CR3={kv['root']} 进入 Ring-3",
+                }
         elif raw.startswith("smp-concurrent: process stop "):
-            vec = kv["vector"]
-            vec_name = {"0x80": "INT 0x80", "0x81": "SYSCALL", "0xe": "#PF 缺页", "0xef": "LAPIC 抢占"}.get(vec, vec)
-            event = {
-                "kind": "stop",
-                "lane": "cpu",
-                "cpu": int(kv["cpu"]),
-                "pid": int(kv["pid"]),
-                "root": None,
-                "seq": int(kv["seq"]),
-                "lock": "runtime",
-                "label": f"陷入 {vec_name}",
-                "detail": f"PID {kv['pid']} seq={kv['seq']} ticks={kv['ticks']} local_queries={kv.get('local-queries', '0')}",
-            }
+            if not compact:
+                vec = kv["vector"]
+                vec_name = {"0x80": "INT 0x80", "0x81": "SYSCALL", "0xe": "#PF 缺页", "0xef": "LAPIC 抢占"}.get(vec, vec)
+                event = {
+                    "kind": "stop",
+                    "lane": "cpu",
+                    "cpu": int(kv["cpu"]),
+                    "pid": int(kv["pid"]),
+                    "root": None,
+                    "seq": int(kv["seq"]),
+                    "lock": "runtime",
+                    "label": f"陷入 {vec_name}",
+                    "detail": f"PID {kv['pid']} seq={kv['seq']} ticks={kv['ticks']} local_queries={kv.get('local-queries', '0')}",
+                }
         elif raw.startswith("smp-concurrent: process page-fault "):
             event = {
                 "kind": "page-fault",
@@ -281,7 +283,31 @@ def parse_smp_log(log_path, scenario_id, title, subtitle, cpus=2):
                 "label": f"PID {kv['pid']} 触发预期保护缺页终止 (vec={kv['vector']})",
                 "detail": raw,
             }
-        elif raw.startswith("smp-concurrent: complete "):
+        elif raw.startswith("httpd: served "):
+            event = {
+                "kind": "off-lock-storage",
+                "lane": "cpu",
+                "cpu": 1,
+                "pid": 2,
+                "root": None,
+                "seq": None,
+                "lock": "off-lock-storage",
+                "label": f"HTTP {kv.get('status')} {kv.get('path')} ({kv.get('body')} B)",
+                "detail": f"CPU 1 Ring-3 /bin/httpd 锁外完成请求 #{kv.get('req')} hash={kv.get('hash')}",
+            }
+        elif raw.startswith("worker: "):
+            event = {
+                "kind": "off-lock-storage",
+                "lane": "cpu",
+                "cpu": 0,
+                "pid": 3,
+                "root": None,
+                "seq": None,
+                "lock": "off-lock-storage",
+                "label": f"CPU 0 Worker · {raw[8:]}",
+                "detail": "CPU 0 并发执行计算与锁外 QianFS 事务写入 /www/live.txt",
+            }
+        elif raw.startswith(("smp-concurrent: complete ", "smp-scale: complete ")):
             pages_before = int(kv["pages-before"])
             pages_after = int(kv["pages-after"])
 
@@ -1114,8 +1140,7 @@ def build_tcp_http_trace():
     }
 
 
-def build_httpd_trace():
-    log_path = OS_TARGET / "httpd" / "release" / "serial.log"
+def parse_httpd_log(log_path):
     lines = log_path.read_text(encoding="utf-8").splitlines() if log_path.is_file() else []
     connections = []
     cur = None
@@ -1266,39 +1291,71 @@ def build_httpd_trace():
         if raw.startswith("fs: complete "):
             p = kv_pairs(raw).get("pages", "7645")
             pages = f"{p} → {p}"
+        elif raw.startswith("smp-scale: complete "):
+            kv = kv_pairs(raw)
+            pages = f"{kv.get('pages-before', '7643')} → {kv.get('pages-after', '7643')}"
+
+    compact_log = [
+        (i + 1, l)
+        for i, l in enumerate(lines)
+        if not l.startswith(("smp-concurrent: process dispatch", "smp-concurrent: process stop", "smp-concurrent: process commit"))
+    ]
+    line_map = {orig: idx + 1 for idx, (orig, _) in enumerate(compact_log)}
+    for c in connections:
+        for s in c["segments"]:
+            s["line"] = line_map.get(s["line"], 1)
 
     return {
         "source_log": str(log_path.relative_to(ROOT)).replace("\\", "/") if log_path.is_file() else "",
         "connections": connections,
         "pages": pages,
-        "log": lines,
+        "log": [l for _, l in compact_log],
+    }
+
+
+def build_httpd_trace():
+    single = parse_httpd_log(OS_TARGET / "httpd" / "release" / "serial.log")
+    smp = parse_httpd_log(OS_TARGET / "smp-httpd" / "release" / "serial.log")
+    return {
+        "single": single,
+        "smp": smp,
     }
 
 
 def main():
     smp_scenarios = []
-    for path, sid, title, subtitle in (
+    for path, sid, title, subtitle, compact in (
         (
             OS_TARGET / "smp-qfs" / "release" / "smp-run.log",
             "smp-qfs",
             "R15 双核锁外存储 + COW 并发",
             "CPU 0 连续执行 QianFS 写/读事务，CPU 1 并发执行计算与 QianFS 列目录/读，53–62 号存储调用全部释放 RUNTIME 锁",
+            False,
+        ),
+        (
+            OS_TARGET / "smp-httpd" / "release" / "serial.log",
+            "smp-httpd",
+            "R22 双核锁外 HTTP 服务端 (CPU 1) + QianFS 写入 (CPU 0)",
+            "CPU 1 跑 Ring-3 /bin/httpd 锁外响应宿主机 /api/status、/api/files、/live.txt 与 5 KiB /comet.qbc；CPU 0 并发执行 16 轮锁外 QianFS 写入",
+            True,
         ),
         (
             OS_TARGET / "smp-concurrency" / "release" / "concurrent-vmem-unmap-epoch-2cpu.log",
             "smp-shootdown",
             "R11/R12 双核实时 munmap 与 TLB Shootdown",
             "CPU 0 撤销跨 2 MiB 边界映射，向仍在运行同页表根的 CPU 1 发送 IPI，等待 invlpg ACK 后才安全回收 4 张物理帧",
+            False,
         ),
         (
             OS_TARGET / "smp-concurrency" / "release" / "concurrent-cow-epoch-2cpu.log",
             "smp-cow",
             "R12 双核同页表根 COW 竞态与版本复核",
             "两核同时写入共享只读页，锁外复制后通过页表根版本号防重发布，保证全过程只复制 1 帧",
+            False,
         ),
     ):
         if path.is_file():
-            smp_scenarios.append(parse_smp_log(path, sid, title, subtitle))
+            smp_scenarios.append(parse_smp_log(path, sid, title, subtitle, compact=compact))
 
     qfs_dir = OS_TARGET / "qfs" / "release"
     qfs_stages = []

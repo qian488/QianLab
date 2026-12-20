@@ -10,7 +10,7 @@
     <main class="shell">
       <header class="topbar">
         <div>
-          <div class="eyebrow">QIANOS R1–R21 · REAL QEMU TELEMETRY</div>
+          <div class="eyebrow">QIANOS R1–R22 · REAL QEMU TELEMETRY</div>
           <h1>QianOS Kernel Lab</h1>
           <p class="lede">全部轨迹与磁盘快照直接采自真实 QEMU 内核运行，支持单步回放、状态反查与导入本地串口日志。</p>
         </div>
@@ -361,10 +361,14 @@
       <section id="view-httpd" class="panel view-section" aria-label="QianOS HTTP 服务端" hidden>
         <div class="section-head">
           <div>
-            <h2>内核被动打开 TCP 服务端与 Ring-3 /bin/httpd（R21）</h2>
-            <p class="muted">宿主机真实 TCP 客户端经 QEMU SLIRP hostfwd 访问 QianOS：LISTEN → SYN_RCVD → ESTABLISHED → 多 MSS 分片发送 QianFS v2 文件 → FIN_WAIT_1/2 → CLOSED。</p>
+            <h2>内核被动打开 TCP 服务端与 Ring-3 /bin/httpd（R21–R22）</h2>
+            <p class="muted">宿主机真实 TCP 客户端经 QEMU SLIRP hostfwd 访问 QianOS：支持 R21 单核静态服务与 R22 双核 SMP 并发 /api/status、/api/files JSON 与实时 QianFS 读取。</p>
           </div>
           <div class="controls-inline">
+            <div class="subtabs" id="httpdModeButtons" role="group" aria-label="HTTP 服务端模式">
+              <button data-httpd-mode="single" class="active">R21 单核静态</button>
+              <button data-httpd-mode="smp">R22 双核 SMP + API</button>
+            </div>
             <select id="httpdConnSelect" aria-label="选择宿主机请求"></select>
             <button id="httpdPrevBtn">上一报文</button>
             <button id="httpdNextBtn" class="primary">下一报文</button>

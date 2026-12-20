@@ -368,7 +368,7 @@ python os/build.py smp-performance-test --release
 
 结果位于 `os/target/smp-performance/{debug,release}/`，快速验收写入其中的 `smoke/`。打开 `report.md` 查看吞吐 p50、延迟 p50/p95、锁等待和同根重查，并跟随配置链接打开每核事件时间线。用 `summary.json` 查看采样、校验和、时钟偏移和原始事件。同名 `.run.json` 保留启动命令与镜像校验和，可配合串口日志复核单次运行。
 
-## R14–R21 现代内核进阶（高内存引导、VirtIO-Blk/Net、锁外子系统、QianFS v2、VFS、Shell、TCP/HTTP 与 /bin/httpd）
+## R14–R22 现代内核进阶（高内存引导、VirtIO-Blk/Net、锁外子系统、QianFS v2、VFS、Shell、TCP/HTTP 与双核 /bin/httpd）
 
 ```sh
 rustc --edition=2021 --test os/src/qfs.rs -o /tmp/qian-qfs && /tmp/qian-qfs
@@ -378,6 +378,7 @@ python os/build.py virtio-net-test --release
 python os/build.py net-boot-test --release
 python os/build.py tcp-http-test --release
 python os/build.py httpd-test --release
+python os/build.py smp-httpd-test --release
 python os/build.py qfs-test --release
 python os/build.py smp-qfs-test --release
 python os/export_kernel_traces.py
@@ -390,5 +391,5 @@ python os/export_kernel_traces.py
 - **R18 Legacy PCI VirtIO-Net 与轻量协议栈**：`os/src/virtio_net.rs`（`0x1af4:0x1000` 双 RX/TX split-virtqueue DMA 驱动）+ `os/src/net.rs`（Ethernet / ARP / IPv4 / ICMP / UDP），开放 64–67 号锁外系统调用（`SYS_NET_INFO`/`PING`/`UDP_SEND`/`UDP_RECV`）。`virtio-net-test` 在 QEMU user-net 下完成真实 ARP 网关解析、ICMP `ping 10.0.2.2` 与宿主机↔Ring-3 双向 UDP 校验。
 - **R19 QianOS 2.0 端到端闭环与 `/bin/sh`**：`os/src/process/lifecycle.rs` 支持从 `/disk/...` 直接 `spawn`/`exec` 原生 ELF64；新增 10 KiB 零依赖 Ring-3 交互/脚本化 Shell `os/userland/src/bin/sh.rs`。`net-boot-test` 完成两轮冷启动：首启 UDP 拉取 `native.elf` 与 `comet.qbc` 落盘，次启拔除网卡离线直接 `exec` 原生 ELF 并由 Ring-3 `/bin/vm` 渲染 16 帧（`hash=d24ada7e`）。
 - **R20 内核 TCP 状态机与 HTTP/1.0 客户端**：`os/src/net.rs` 新增 RFC 793 客户端 TCP 状态机（`SYN_SENT → ESTABLISHED → CLOSED`、伪首部校验和、多 MSS `PSH|ACK` 按序重组与 `FIN|ACK` 挥手）及 HTTP/1.0 解析器，开放 68 号锁外系统调用 `SYS_NET_HTTP_GET` 与 `/bin/sh` `http` 命令。`tcp-http-test` 对接真实宿主机 Python `ThreadingHTTPServer`，经 HTTP/1.0 下载 2,048 B 文本与 5,012 B `comet.qbc` 落盘并运行验证。
-- **R21 内核被动打开 TCP 服务端与 Ring-3 `/bin/httpd`**：`os/src/net.rs` 实现 RFC 793 服务端被动打开（`LISTEN → SYN_RCVD → ESTABLISHED`）、≤1,440 B 多 MSS 分片发送与对端 `ACK` 确认、以及主动关闭（`FIN_WAIT_1 → FIN_WAIT_2 → CLOSED`），开放 69–70 号锁外系统调用（`SYS_NET_TCP_ACCEPT`/`SYS_NET_TCP_RESPOND`）；新增零依赖 Ring-3 静态文件 HTTP 服务器 `os/userland/src/bin/httpd.rs`。`httpd-test` 通过 QEMU SLIRP `hostfwd` 由真实宿主机 TCP 客户端并发请求 `/index.html`（200）、5,012 B QianFS v2 间接块文件 `/comet.qbc`（4 片 MSS，200）与 `/missing.txt`（404）并精确归还全部物理页。
-- **交互式内核可视化实验台（8 大视图）**：运行 `python os/export_kernel_traces.py` 将真实 QEMU 轨迹与磁盘快照导出至 `web/kernel-lab/data/traces.json`，打开 `/web/kernel-lab/` 即可交互式探索 SMP 泳道、虚拟内存/COW/换页、QianFS 256 扇区热力图、VirtIO-Blk DMA、VirtIO-Net 封包解剖、QianOS 2.0 全栈流水线、RFC 793 TCP 客户端与 `/bin/httpd` 服务端状态机。
+- **R21/R22 内核被动打开 TCP 服务端、动态 API 与双核 SMP 并发服务**：`os/src/net.rs` 实现 RFC 793 服务端被动打开（`LISTEN → SYN_RCVD → ESTABLISHED`）、≤1,440 B 多 MSS 分片发送与对端 `ACK` 确认、以及主动关闭（`FIN_WAIT_1 → FIN_WAIT_2 → CLOSED`），开放 69–70 号锁外系统调用；Ring-3 `/bin/httpd`（`os/userland/src/bin/httpd.rs`）同时提供动态 JSON 接口 `/api/status`、`/api/files` 与锁外 QianFS v2 静态文件读取。`httpd-test` 验证单核静态服务与 404；`smp-httpd-test` 在 2-CPU SMP 模式下由 CPU 1 跑 `/bin/httpd`（12 次锁外网络/存储调用）并发响应宿主机 4 个实时 HTTP 请求，同时 CPU 0 跑 `/bin/worker`（34 次锁外 QianFS 写/读调用）持续更新 `/www/live.txt`，精确恢复全部 7,643 个物理页。
+- **交互式内核可视化实验台（8 大视图）**：运行 `python os/export_kernel_traces.py` 将真实 QEMU 轨迹与磁盘快照导出至 `web/kernel-lab/data/traces.json`，打开 `/web/kernel-lab/` 即可交互式探索 SMP 泳道（含 R22 双核 HTTP+QianFS 场景）、虚拟内存/COW/换页、QianFS 256 扇区热力图、VirtIO-Blk DMA、VirtIO-Net 封包解剖、QianOS 2.0 全栈流水线、RFC 793 TCP 客户端与 `/bin/httpd` 单核/双核服务端状态机。
