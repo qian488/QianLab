@@ -7,6 +7,7 @@ use core::arch::{asm, global_asm};
 use core::fmt::{self, Write};
 use core::panic::PanicInfo;
 
+mod acpi;
 mod advanced_lab;
 mod allocator;
 mod ata;

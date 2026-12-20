@@ -333,9 +333,12 @@ def verify(image, release, target_dir, qemu_monitor, wait_for, *, linker, qmp_co
     if len({p_bg, p_w1, p_w2}) != 3:
         raise RuntimeError(f"Expected 3 distinct compositor window colors, got {p_bg!r} {p_w1!r} {p_w2!r}")
 
+    acpi_line = next((l for l in lines if l.startswith("acpi: madt ")), "")
     ioapic_init = next((l for l in lines if l.startswith("ioapic: init ")), "")
     ioapic_routed = next((l for l in lines if l.startswith("ioapic: routed ")), "")
     lfb_line = next((l for l in lines if l.startswith("lfb: bga ")), "")
+    if "ioapic=0xfec00000" not in acpi_line or "pit_gsi=2" not in acpi_line:
+        raise RuntimeError("Missing ACPI MADT discovery:\n" + "\n".join(lines[-25:]))
     if "max_redir=" not in ioapic_init or "lapic_eoi=1" not in ioapic_routed or "mode=800x600x32" not in lfb_line:
         raise RuntimeError("Missing IOAPIC or BGA LFB telemetry:\n" + "\n".join(lines[-25:]))
 

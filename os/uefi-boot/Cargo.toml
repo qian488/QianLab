@@ -1,0 +1,10 @@
+[package]
+name = "qian-uefi-boot"
+version = "0.1.0"
+edition = "2021"
+publish = false
+
+[profile.release]
+opt-level = "z"
+lto = true
+panic = "abort"

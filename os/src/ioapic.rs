@@ -62,10 +62,15 @@ pub(crate) fn on_irq() {
     }
 }
 
-/// Program real QEMU IOAPIC + LAPIC, verify hardware interrupt delivery via GSI 2 -> vector 0x50,
-/// and return `(max_redir << 16) | (version << 8) | hits.min(255)`.
+/// Program real QEMU IOAPIC + LAPIC using addresses and PIT GSI discovered from ACPI MADT,
+/// verify hardware interrupt delivery via GSI -> vector 0x50, and return
+/// `(max_redir << 16) | (version << 8) | hits.min(255)`.
 pub(crate) fn run_lab(memory: &mut Memory) -> i64 {
-    memory.map_hw_mmio(None);
+    let (ioapic_phys, lapic_phys, pit_gsi) = match crate::acpi::discover_madt(memory) {
+        Some(madt) => (madt.ioapic_addr, madt.lapic_addr, madt.pit_gsi),
+        None => (0xfec0_0000, 0xfee0_0000, 2),
+    };
+    memory.map_hw_mmio_addrs(ioapic_phys, lapic_phys, None);
     IOAPIC_MAPPED.store(true, Ordering::Release);
 
     let (id, version, max_redir) = unsafe {
@@ -95,10 +100,12 @@ pub(crate) fn run_lab(memory: &mut Memory) -> i64 {
         lapic_write(LAPIC_SVR, svr | 0x1ff);
         lapic_write(LAPIC_TPR, 0);
 
-        // Route GSI 2 (QEMU PIT timer override) to vector 0x50 on APIC ID 0 (fixed, edge, unmasked).
-        let gsi: u32 = 2;
-        ioapic_write(IOAPIC_REDTBL_BASE + gsi * 2 + 1, 0);
-        ioapic_write(IOAPIC_REDTBL_BASE + gsi * 2, u32::from(IOAPIC_TIMER_VECTOR));
+        // Route ACPI-discovered PIT GSI (GSI 2 on QEMU PIIX3) to vector 0x50 on APIC ID 0.
+        ioapic_write(IOAPIC_REDTBL_BASE + pit_gsi * 2 + 1, 0);
+        ioapic_write(
+            IOAPIC_REDTBL_BASE + pit_gsi * 2,
+            u32::from(IOAPIC_TIMER_VECTOR),
+        );
     }
 
     // Re-enable interrupts briefly in kernel context to receive real IOAPIC-routed PIT IRQs.
@@ -110,11 +117,10 @@ pub(crate) fn run_lab(memory: &mut Memory) -> i64 {
     }
     unsafe { asm!("cli", options(nostack)) };
 
-    // Mask GSI 2 again and restore legacy 8259 PIC masks so the rest of QianOS runs undisturbed.
+    // Mask PIT GSI again and restore legacy 8259 PIC masks so the rest of QianOS runs undisturbed.
     unsafe {
-        let gsi: u32 = 2;
         ioapic_write(
-            IOAPIC_REDTBL_BASE + gsi * 2,
+            IOAPIC_REDTBL_BASE + pit_gsi * 2,
             (1 << 16) | u32::from(IOAPIC_TIMER_VECTOR),
         );
     }
@@ -124,7 +130,7 @@ pub(crate) fn run_lab(memory: &mut Memory) -> i64 {
     let hits = IOAPIC_IRQ_HITS.load(Ordering::Acquire);
     writeln!(
         Serial,
-        "ioapic: routed gsi=2 vec={:#x} hits={hits} lapic_eoi=1",
+        "ioapic: routed gsi={pit_gsi} vec={:#x} hits={hits} lapic_eoi=1",
         IOAPIC_TIMER_VECTOR
     )
     .ok();

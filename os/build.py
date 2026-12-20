@@ -61,6 +61,7 @@ import smp_locality_test
 import smp_qfs_test
 import smp_scaling_bench
 import smp_scaling_test
+import uefi_test
 import smp_scheduler_test
 import smp_r12_test
 import smp_test
@@ -768,7 +769,7 @@ def main():
                            "selfhost-test", "native-opt-test", "distro-test", "bootstrap-test", "qfs-test", "smp-qfs-test"}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["check", "build", "run", "computer", "distro", "smoke", "replay", "memory-test",
-                                           "native-test", "scheduler-test", "advanced-test", "keyboard-test", "elf-test", "smp-test",
+                                           "native-test", "scheduler-test", "advanced-test", "keyboard-test", "elf-test", "smp-test", "uefi-test",
                                            *archive_tests, "clean"],
                         nargs="?", default="check")
     parser.add_argument("--release", action="store_true")
@@ -831,10 +832,13 @@ def main():
             return 0
         objcopy = check(args.action in archive_tests or args.action in (
             "run", "computer", "distro", "smoke", "replay", "memory-test", "native-test", "scheduler-test", "advanced-test", "keyboard-test", "elf-test",
-            "smp-test",
+            "smp-test", "uefi-test",
         ))
         if args.action == "check":
             print(f"Build tools ready for {TARGET}")
+            return 0
+        if args.action == "uefi-test":
+            uefi_test.verify(args.release, TARGET_DIR)
             return 0
         if args.action == "distro":
             linker = objcopy.with_name("rust-lld.exe" if os.name == "nt" else "rust-lld")

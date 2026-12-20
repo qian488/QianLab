@@ -40,6 +40,7 @@ const BOOT_ROOT: u64 = 0x1000;
 const DIRECT_BASE: u64 = 0xffff_8000_0000_0000;
 pub(crate) const HW_IOAPIC_VADDR: u64 = 0xffff_8080_0000_0000;
 pub(crate) const HW_LAPIC_VADDR: u64 = 0xffff_8080_0000_1000;
+const HW_ACPI_VADDR: u64 = 0xffff_8080_0000_2000;
 pub(crate) const HW_LFB_VADDR: u64 = 0xffff_8080_0020_0000;
 const DIRECT_LIMIT: u64 = 1 << 47;
 const LARGE_SIZE: u64 = 0x20_0000;
@@ -433,19 +434,28 @@ impl Memory {
         self.root
     }
 
-    /// Map IOAPIC (0xFEC0_0000), LAPIC (0xFEE0_0000), and optional 2 MiB linear framebuffer BAR0
-    /// into PML4 slot 257 (`0xffff_8080_0000_0000`) using static `.bss` page tables so zero
-    /// physical frames are consumed from `FrameAllocator`.
+    /// Map IOAPIC, LAPIC, and optional 2 MiB linear framebuffer BAR0 into PML4 slot 257
+    /// (`0xffff_8080_0000_0000`) using static `.bss` page tables so zero physical frames
+    /// are consumed from `FrameAllocator`.
     pub(crate) fn map_hw_mmio(&mut self, lfb_phys: Option<u64>) {
+        self.map_hw_mmio_addrs(0xfec0_0000, 0xfee0_0000, lfb_phys);
+    }
+
+    pub(crate) fn map_hw_mmio_addrs(
+        &mut self,
+        ioapic_phys: u64,
+        lapic_phys: u64,
+        lfb_phys: Option<u64>,
+    ) {
         let pdpt_phys = (&raw const HW_MMIO_PDPT) as u64;
         let pd_phys = (&raw const HW_MMIO_PD) as u64;
         let pt_phys = (&raw const HW_MMIO_PT) as u64;
         unsafe {
             let pt = (&raw mut HW_MMIO_PT).cast::<u64>();
             pt.add(0)
-                .write_volatile(0xfec0_0000 | PRESENT | WRITABLE | UNCACHED);
+                .write_volatile((ioapic_phys & PAGE_ADDRESS) | PRESENT | WRITABLE | UNCACHED);
             pt.add(1)
-                .write_volatile(0xfee0_0000 | PRESENT | WRITABLE | UNCACHED);
+                .write_volatile((lapic_phys & PAGE_ADDRESS) | PRESENT | WRITABLE | UNCACHED);
 
             let pd = (&raw mut HW_MMIO_PD).cast::<u64>();
             pd.add(0).write_volatile(pt_phys | PRESENT | WRITABLE);
@@ -465,6 +475,28 @@ impl Memory {
                 self.table(cur).add(257).write_volatile(entry);
             }
             write_cr3(cur);
+        }
+    }
+
+    /// Safely copy up to 4096 bytes from any physical address (including ACPI Reclaimable RAM)
+    /// via static PT slots 2..=3 with zero frame allocations.
+    pub(crate) fn read_physical_window(&mut self, phys: u64, out: &mut [u8]) {
+        let page0 = phys & PAGE_ADDRESS;
+        let page1 = page0.saturating_add(PAGE_SIZE);
+        let offset = (phys & (PAGE_SIZE - 1)) as usize;
+        let len = out.len().min((PAGE_SIZE as usize) * 2 - offset);
+        self.map_hw_mmio(None);
+        unsafe {
+            let pt = (&raw mut HW_MMIO_PT).cast::<u64>();
+            pt.add(2).write_volatile(page0 | PRESENT | UNCACHED);
+            pt.add(3).write_volatile(page1 | PRESENT | UNCACHED);
+            invalidate(HW_ACPI_VADDR);
+            invalidate(HW_ACPI_VADDR + PAGE_SIZE);
+            core::ptr::copy_nonoverlapping(
+                (HW_ACPI_VADDR as *const u8).add(offset),
+                out.as_mut_ptr(),
+                len,
+            );
         }
     }
 
