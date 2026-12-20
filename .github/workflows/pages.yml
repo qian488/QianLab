@@ -1,17 +1,8 @@
 name: deploy-pages
 
 on:
-  push:
-    branches: [main]
-    paths:
-      - "web/**"
-      - "crates/qian-frontend/**"
-      - "crates/qian-vm/**"
-      - "crates/qian-wasm/**"
-      - "crates/qian-cli/**"
-      - "examples/**"
-      - "tools/build_player.py"
-      - ".github/workflows/pages.yml"
+  # Enable GitHub Pages (Settings -> Pages -> Source: GitHub Actions),
+  # then run via "Actions -> deploy-pages -> Run workflow" (or add a push trigger).
   workflow_dispatch:
 
 permissions:
