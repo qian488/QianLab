@@ -20,6 +20,7 @@ jobs:
       - run: cargo test --workspace
       - run: cargo test -p qian-vm --no-default-features --locked
       - run: cargo check -p qian-frontend --no-default-features --locked
+      - run: cargo check -p qian-codegen --no-default-features --locked
       - run: cargo build -p qian-cli --release --locked
       - uses: actions/upload-artifact@v4
         with:
@@ -184,9 +185,9 @@ jobs:
         run: |
           sudo apt-get update
           sudo apt-get install -y --no-install-recommends nasm qemu-system-x86 gcc binutils
-      - name: Run QianOS 1.0/2.0 & R14-R26 modern subsystem suites
+      - name: Run QianOS 1.0/2.0 & R14-R31 modern subsystem suites
         run: |
-          for lab in computer virtio-blk virtio-net net-boot tcp-http httpd smp-httpd qfs smp-qfs buddy-signal reactor dynlink selfhost native-opt; do
+          for lab in computer virtio-blk virtio-net net-boot tcp-http httpd smp-httpd qfs smp-qfs buddy-signal reactor dynlink selfhost native-opt distro hw-modern bootstrap; do
             python os/build.py "${lab}-test"
             python os/build.py "${lab}-test" --release
           done
@@ -220,6 +221,9 @@ jobs:
             os/target/dynlink/
             os/target/selfhost/
             os/target/native-opt/
+            os/target/distro/
+            os/target/hw-modern/
+            os/target/bootstrap/
             os/target/replay/
             target/lantern.qbc
           if-no-files-found: ignore

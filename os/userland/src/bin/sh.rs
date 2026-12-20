@@ -514,6 +514,10 @@ fn run_line(line: &str) -> Result<bool, i64> {
                 return Err(if status < 0 { status } else { -status });
             }
         }
+        "chain" if count >= 2 => {
+            let rc = exec(parts[1], &parts[2..count]);
+            return Err(rc);
+        }
         "bg" if count >= 2 => {
             let res = cmd_spawn_bg(parts[1], &parts[2..count]);
             if res < 0 {

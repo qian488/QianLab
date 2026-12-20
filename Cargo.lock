@@ -11,6 +11,13 @@ dependencies = [
 ]
 
 [[package]]
+name = "qian-codegen"
+version = "0.1.0"
+dependencies = [
+ "qian-vm",
+]
+
+[[package]]
 name = "qian-frontend"
 version = "0.1.0"
 dependencies = [

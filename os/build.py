@@ -19,6 +19,7 @@ import time
 import async_disk_test
 import atomic_lock_test
 import advanced_test
+import bootstrap_test
 import buddy_signal_test
 import computer_test
 import descriptor_test
@@ -750,6 +751,7 @@ def main():
         "native-opt-test": native_opt_test,
         "distro-test": distro_test,
         "hw-modern-test": hw_modern_test,
+        "bootstrap-test": bootstrap_test,
         "qfs-test": qfs_test,
         "smp-qfs-test": smp_qfs_test,
     }
@@ -763,7 +765,7 @@ def main():
                            "smp-locality-test", "smp-locality-bench", "smp-r12-test",
                            "virtio-blk-test", "virtio-net-test", "net-boot-test", "tcp-http-test",
                            "httpd-test", "smp-httpd-test", "reactor-test", "dynlink-test",
-                           "selfhost-test", "native-opt-test", "distro-test", "qfs-test", "smp-qfs-test"}
+                           "selfhost-test", "native-opt-test", "distro-test", "bootstrap-test", "qfs-test", "smp-qfs-test"}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["check", "build", "run", "computer", "distro", "smoke", "replay", "memory-test",
                                            "native-test", "scheduler-test", "advanced-test", "keyboard-test", "elf-test", "smp-test",

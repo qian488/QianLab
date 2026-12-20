@@ -1331,6 +1331,11 @@ def build_modern_milestones():
     reactor_lines = read_lines("reactor/release/serial.log")
     dynlink_lines = read_lines("dynlink/release/serial.log")
     selfhost_lines = read_lines("selfhost/release/serial.log")
+    hw_lines = read_lines("hw-modern/release/serial.log")
+    boot_lines = read_lines("bootstrap/release/serial.log")
+    ioapic_line = next((l for l in hw_lines if l.startswith("ioapic: routed ")), "")
+    lfb_line = next((l for l in hw_lines if l.startswith("lfb: bga ")), "")
+    qiancc_line = next((l for l in boot_lines if l.startswith("qiancc: native-elf ")), "")
     bench_path = OS_TARGET / "native-opt" / "release" / "bench.json"
     native_bench = json.loads(bench_path.read_text(encoding="utf-8")) if bench_path.is_file() else {
         "expected_result": 2204327,
@@ -1405,6 +1410,27 @@ def build_modern_milestones():
             "title": "机内编译器 /bin/qianc & native --opt",
             "metrics": qianc_line or "compiled /disk/src/comet.qian -> /disk/bin/comet.qbc",
             "detail": "全量现代 Qian 前端 no_std 化，在 QianOS 内将 4,113 B《彗阵》源码现场编译落盘运行（hash=d24ada7e）；native --opt 实测 3.25× 提速。",
+            "pages": "7645 → 7645",
+        },
+        {
+            "tag": "R28 · 一体化发行版",
+            "title": "2-CPU Distro & POST /api/compile",
+            "metrics": "remote_src=54B -> qbc=149B · cold-reboot hash=fdc87d41",
+            "detail": "统一 2-CPU SMP 发行版整合 /bin/sh、/bin/qianc、/bin/vm、/bin/httpd 与 libqian.so；宿主机浏览器 POST /api/compile 实时触发机内编译并持久化。",
+            "pages": "7643 → 7643",
+        },
+        {
+            "tag": "R29–R30 · 现代硬件",
+            "title": "IOAPIC · 800×600 LFB · epoll · AIMD",
+            "metrics": f"{ioapic_line or 'ioapic: routed gsi=2 vec=0x50 hits=3 lapic_eoi=1'} | {lfb_line or 'mode=800x600x32 windows=2'}",
+            "detail": "硬件 IOAPIC + LAPIC EOI 屏蔽旧 8259 PIC；BGA 800×600×32 真彩双窗合成器（QMP 截屏验真）；epoll 复用管道/TCP + RFC 5681 AIMD 滑动窗口。",
+            "pages": "7648 → 7648",
+        },
+        {
+            "tag": "R31 · 原生自举",
+            "title": "免 NASM/ld 机内原生编译器 /bin/qiancc",
+            "metrics": qiancc_line or "native-elf folded=3 text=455 elf=4551 -> output=2204327",
+            "detail": "no_std x86-64 直接机器码编码器 + 静态 ELF64 生成器；在 QianOS 内将源码直接编译为 4,551 B 原生 ELF64 并立即 Ring-3 exec 输出 2204327。",
             "pages": "7645 → 7645",
         },
     ]
