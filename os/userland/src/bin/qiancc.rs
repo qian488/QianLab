@@ -166,6 +166,8 @@ extern "C" fn qiancc_main(initial_rsp: usize) -> ! {
     serial_write(dst_path);
     serial_write(" folded=");
     serial_write_u64(stats.folded_ops as u64);
+    serial_write(" regs=");
+    serial_write_u64(stats.regs_allocated as u64);
     serial_write(" text=");
     serial_write_u64(stats.text_bytes as u64);
     serial_write(" elf=");

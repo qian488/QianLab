@@ -5,7 +5,7 @@ use std::fmt::Write;
 use std::fs;
 
 pub const USAGE: &str =
-    "qian native <file.qian> -o <file.asm> [--target qian-os|qian-os-elf] [--opt]";
+    "qian native <file.qian> -o <file.asm|file.elf> [--target qian-os|qian-os-elf] [--opt] [--emit-elf]";
 const QIAN_OS_STACK_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -27,13 +27,16 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), (i32, String)> 
     let mut out = None;
     let mut target = Target::Linux;
     let mut optimize = false;
+    let mut emit_elf = false;
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "-o" if out.is_none() => out = Some(args.next().ok_or_else(usage_error)?),
             "--opt" => optimize = true,
+            "--emit-elf" => emit_elf = true,
             "--target" if target == Target::Linux => {
                 let name = args.next().ok_or_else(usage_error)?;
                 target = match name.as_str() {
+                    "linux" => Target::Linux,
                     "qian-os" => Target::QianOs,
                     "qian-os-elf" => Target::QianOsElf,
                     _ => return Err((2, format!("unknown native target `{name}`"))),
@@ -48,6 +51,22 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), (i32, String)> 
     };
     let (mut bytecode, mut debug) = compile_with_debug(&super::read_source(&path)?)
         .map_err(|error| super::source_error(&path, error))?;
+    if emit_elf {
+        let elf_target = if target.is_qian_os() {
+            qian_codegen::ElfTarget::QianOs
+        } else {
+            qian_codegen::ElfTarget::Linux
+        };
+        let (elf, _) = qian_codegen::compile_program_to_elf64_for(&bytecode, elf_target)
+            .map_err(|msg| (3, format!("{path}: {msg}")))?;
+        fs::write(&out, elf).map_err(|error| (2, format!("{out}: {error}")))?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            let _ = fs::set_permissions(&out, fs::Permissions::from_mode(0o755));
+        }
+        return Ok(());
+    }
     if optimize {
         optimize_bytecode(&mut bytecode, &mut debug);
     }

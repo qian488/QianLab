@@ -12,6 +12,7 @@ name = "vm"
 harness = false
 
 [dependencies]
+qian-codegen = { path = "../qian-codegen" }
 qian-frontend = { path = "../qian-frontend" }
 qian-vm = { path = "../qian-vm" }
 

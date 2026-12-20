@@ -314,3 +314,41 @@ fn linux_elf_matches_vm_and_contains_native_arithmetic_and_branches() {
         }
     }
 }
+
+#[test]
+fn emit_elf_produces_standalone_zero_nasm_linux_and_qianos_binaries() {
+    let fib_src =
+        "fn fib(n) { if n <= 1 { return n; } return fib(n - 1) + fib(n - 2); } print(fib(14));";
+    let fixture = Fixture::new(fib_src);
+    success(fixture.cli(&[
+        "native",
+        "sample.qian",
+        "-o",
+        "direct_linux.elf",
+        "--emit-elf",
+    ]));
+    let linux_elf = fs::read(fixture.dir.join("direct_linux.elf")).unwrap();
+    assert_eq!(&linux_elf[..4], b"\x7fELF");
+    assert_eq!(u16::from_le_bytes([linux_elf[16], linux_elf[17]]), 2);
+
+    success(fixture.cli(&[
+        "native",
+        "sample.qian",
+        "-o",
+        "direct_qianos.elf",
+        "--target",
+        "qian-os-elf",
+        "--emit-elf",
+    ]));
+    let qianos_elf = fs::read(fixture.dir.join("direct_qianos.elf")).unwrap();
+    assert_eq!(&qianos_elf[..4], b"\x7fELF");
+
+    // On Linux x86-64 CI (QIAN_TEST_NATIVE_ELF=1), execute our zero-NASM/zero-ld ELF64 directly!
+    if std::env::var_os("QIAN_TEST_NATIVE_ELF").is_some()
+        && cfg!(all(target_os = "linux", target_arch = "x86_64"))
+    {
+        let out = fixture.command("./direct_linux.elf", &[]);
+        assert_eq!(out.status.code(), Some(0));
+        assert_eq!(String::from_utf8_lossy(&out.stdout), "377\n");
+    }
+}

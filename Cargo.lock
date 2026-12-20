@@ -6,6 +6,7 @@ version = 4
 name = "qian-cli"
 version = "0.1.0"
 dependencies = [
+ "qian-codegen",
  "qian-frontend",
  "qian-vm",
 ]
