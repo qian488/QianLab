@@ -4,7 +4,8 @@ use std::collections::VecDeque;
 use std::fmt::Write;
 use std::fs;
 
-pub const USAGE: &str = "qian native <file.qian> -o <file.asm> [--target qian-os|qian-os-elf]";
+pub const USAGE: &str =
+    "qian native <file.qian> -o <file.asm> [--target qian-os|qian-os-elf] [--opt]";
 const QIAN_OS_STACK_BYTES: usize = 4096;
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -25,9 +26,11 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), (i32, String)> 
     let mut source = None;
     let mut out = None;
     let mut target = Target::Linux;
+    let mut optimize = false;
     while let Some(argument) = args.next() {
         match argument.as_str() {
             "-o" if out.is_none() => out = Some(args.next().ok_or_else(usage_error)?),
+            "--opt" => optimize = true,
             "--target" if target == Target::Linux => {
                 let name = args.next().ok_or_else(usage_error)?;
                 target = match name.as_str() {
@@ -43,11 +46,176 @@ pub fn run(mut args: impl Iterator<Item = String>) -> Result<(), (i32, String)> 
     let (Some(path), Some(out)) = (source, out) else {
         return Err(usage_error());
     };
-    let (bytecode, debug) = compile_with_debug(&super::read_source(&path)?)
+    let (mut bytecode, mut debug) = compile_with_debug(&super::read_source(&path)?)
         .map_err(|error| super::source_error(&path, error))?;
-    let assembly = lower_program(&bytecode, &debug, target)
+    if optimize {
+        optimize_bytecode(&mut bytecode, &mut debug);
+    }
+    let assembly = lower_program_with_opts(&bytecode, &debug, target, optimize)
         .map_err(|error| super::source_error(&path, error))?;
     fs::write(&out, assembly).map_err(|error| (2, format!("{out}: {error}")))
+}
+
+/// SSA-style basic-block constant folding, algebraic simplification, and dead-code elimination.
+fn optimize_bytecode(bytecode: &mut Bytecode, debug: &mut DebugInfo) {
+    for (idx, func) in bytecode.functions.iter_mut().enumerate() {
+        let fdbg = debug.functions.get_mut(idx);
+        optimize_function(func, fdbg);
+    }
+}
+
+fn optimize_function(func: &mut Function, mut debug: Option<&mut FunctionDebugInfo>) {
+    use Instruction::*;
+    for _pass in 0..4 {
+        let len = func.code.len();
+        if len == 0 {
+            break;
+        }
+        let mut is_target = vec![false; len + 1];
+        for ins in &func.code {
+            match *ins {
+                Jump(t) | JumpIfFalse(t) if t <= len => is_target[t] = true,
+                _ => {}
+            }
+        }
+        let mut new_code = Vec::with_capacity(len);
+        let mut new_spans: Vec<Option<Span>> = Vec::with_capacity(len);
+        let mut old_to_new = vec![0usize; len + 1];
+        let mut i = 0usize;
+        let mut changed = false;
+
+        let span_at = |dbg: &Option<&mut FunctionDebugInfo>, ip: usize| -> Option<Span> {
+            dbg.as_ref()
+                .and_then(|d| d.spans.get(ip).copied().flatten())
+        };
+
+        while i < len {
+            old_to_new[i] = new_code.len();
+            // Fold Const(a), Const(b), BinOp inside a single basic block (no jump into middle).
+            if i + 2 < len && !is_target[i + 1] && !is_target[i + 2] {
+                if let (Const(Value::Number(a)), Const(Value::Number(b))) =
+                    (&func.code[i], &func.code[i + 1])
+                {
+                    let folded = match &func.code[i + 2] {
+                        Add => a.checked_add(*b).map(Value::Number),
+                        Sub => a.checked_sub(*b).map(Value::Number),
+                        Mul => a.checked_mul(*b).map(Value::Number),
+                        Div if *b != 0 => a.checked_div(*b).map(Value::Number),
+                        Eq => Some(Value::Bool(a == b)),
+                        Ne => Some(Value::Bool(a != b)),
+                        Lt => Some(Value::Bool(a < b)),
+                        Le => Some(Value::Bool(a <= b)),
+                        Gt => Some(Value::Bool(a > b)),
+                        Ge => Some(Value::Bool(a >= b)),
+                        _ => None,
+                    };
+                    if let Some(val) = folded {
+                        let sp = span_at(&debug, i);
+                        old_to_new[i + 1] = new_code.len();
+                        old_to_new[i + 2] = new_code.len();
+                        new_code.push(Const(val));
+                        new_spans.push(sp);
+                        i += 3;
+                        changed = true;
+                        continue;
+                    }
+                }
+            }
+            // Fold Const(a), Neg or algebraic x + 0 / x - 0 / x * 1 or dead Const(_), Pop
+            if i + 1 < len && !is_target[i + 1] {
+                match (&func.code[i], &func.code[i + 1]) {
+                    (Const(Value::Number(a)), Neg) if a.checked_neg().is_some() => {
+                        let sp = span_at(&debug, i);
+                        old_to_new[i + 1] = new_code.len();
+                        new_code.push(Const(Value::Number(-*a)));
+                        new_spans.push(sp);
+                        i += 2;
+                        changed = true;
+                        continue;
+                    }
+                    (Const(Value::Number(0)), Add | Sub) | (Const(Value::Number(1)), Mul) => {
+                        old_to_new[i + 1] = new_code.len();
+                        i += 2;
+                        changed = true;
+                        continue;
+                    }
+                    (Const(_), Pop) => {
+                        old_to_new[i + 1] = new_code.len();
+                        i += 2;
+                        changed = true;
+                        continue;
+                    }
+                    (Const(Value::Bool(true)), JumpIfFalse(_)) => {
+                        old_to_new[i + 1] = new_code.len();
+                        i += 2;
+                        changed = true;
+                        continue;
+                    }
+                    (Const(Value::Bool(false)), JumpIfFalse(t)) => {
+                        let sp = span_at(&debug, i + 1);
+                        let target = *t;
+                        old_to_new[i + 1] = new_code.len();
+                        new_code.push(Jump(target));
+                        new_spans.push(sp);
+                        i += 2;
+                        changed = true;
+                        continue;
+                    }
+                    _ => {}
+                }
+            }
+
+            new_code.push(func.code[i].clone());
+            new_spans.push(span_at(&debug, i));
+            i += 1;
+        }
+        old_to_new[len] = new_code.len();
+
+        for ins in &mut new_code {
+            match ins {
+                Jump(t) | JumpIfFalse(t) if *t <= len => {
+                    *t = old_to_new[*t];
+                }
+                _ => {}
+            }
+        }
+        func.code = new_code;
+        if let Some(d) = debug.as_deref_mut() {
+            d.spans = new_spans;
+        }
+        if !changed {
+            break;
+        }
+    }
+}
+
+/// Linear scan register allocation for the hottest local slots into callee-saved GPRs.
+fn allocate_local_regs(
+    ops: &[Operation],
+    locals: usize,
+    optimize: bool,
+) -> Vec<Option<&'static str>> {
+    let mut map = vec![None; locals];
+    if !optimize || locals == 0 {
+        return map;
+    }
+    let mut counts = vec![0usize; locals];
+    for &op in ops {
+        match op {
+            Operation::Load(s) | Operation::Store(s) if s < locals => counts[s] += 1,
+            _ => {}
+        }
+    }
+    let mut ranked: Vec<(usize, usize)> = counts
+        .into_iter()
+        .enumerate()
+        .filter(|&(_, c)| c > 0)
+        .collect();
+    ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+    for ((slot, _), reg) in ranked.into_iter().zip(["rbx", "r15"]) {
+        map[slot] = Some(reg);
+    }
+    map
 }
 
 #[derive(Clone, Copy)]
@@ -536,10 +704,20 @@ fn compute_frame_bytes(
     Ok(frame_bytes)
 }
 
+#[cfg(test)]
 fn lower_program(
     bytecode: &Bytecode,
     debug: &DebugInfo,
     target: Target,
+) -> Result<String, FrontendError> {
+    lower_program_with_opts(bytecode, debug, target, false)
+}
+
+fn lower_program_with_opts(
+    bytecode: &Bytecode,
+    debug: &DebugInfo,
+    target: Target,
+    optimize: bool,
 ) -> Result<String, FrontendError> {
     let fallback_debug = FunctionDebugInfo::default();
     let fn_debug = |index: usize| debug.functions.get(index).unwrap_or(&fallback_debug);
@@ -612,7 +790,14 @@ fn lower_program(
     )?;
 
     let vm_defaults = Vm::default();
+    let entry_regs =
+        allocate_local_regs(&entry_analysis.operations, entry_analysis.locals, optimize);
+    let entry_uses_callee_regs = entry_regs.iter().any(Option::is_some);
     let saved_bytes = if target == Target::Linux && has_calls {
+        16
+    } else {
+        0
+    } + if target == Target::Linux && entry_uses_callee_regs {
         16
     } else {
         0
@@ -668,10 +853,13 @@ fn lower_program(
                         "    mov r11, {}              ; VM instruction budget",
                     ),
                     vm_defaults.max_call_depth.saturating_sub(1),
-                    entry_frame_bytes,
+                    entry_frame_bytes + if entry_uses_callee_regs { 16 } else { 0 },
                     vm_defaults.max_instructions,
                 )
                 .unwrap();
+                if entry_uses_callee_regs {
+                    assembly.push_str("\n    mov [rbp - 24], rbx\n    mov [rbp - 32], r15\n");
+                }
             }
             Target::QianOs | Target::QianOsElf => {
                 writeln!(
@@ -701,9 +889,18 @@ fn lower_program(
                 "    xor r10d, r10d               ; pending print flag\n",
                 "    mov r11, {}              ; VM instruction budget",
             ),
-            entry_frame_bytes, vm_defaults.max_instructions,
+            entry_frame_bytes
+                + if target == Target::Linux && entry_uses_callee_regs {
+                    16
+                } else {
+                    0
+                },
+            vm_defaults.max_instructions,
         )
         .unwrap();
+        if target == Target::Linux && entry_uses_callee_regs {
+            assembly.push_str("    mov [rbp - 8], rbx\n    mov [rbp - 16], r15\n");
+        }
     }
 
     emit_function_body(
@@ -711,25 +908,49 @@ fn lower_program(
         entry_function,
         entry_debug,
         entry_analysis,
+        &entry_regs,
         saved_bytes,
         true,
         target,
         "",
+        optimize,
     );
 
-    assembly.push_str(match (target, has_calls) {
-        (Target::Linux, false) => LINUX_EXIT_SIMPLE,
-        (Target::Linux, true) => LINUX_EXIT_CALLS,
-        (Target::QianOs | Target::QianOsElf, false) => QIAN_OS_EXIT_SIMPLE,
-        (Target::QianOs | Target::QianOsElf, true) => QIAN_OS_EXIT_CALLS,
-    });
+    if target == Target::Linux && entry_uses_callee_regs {
+        if has_calls {
+            assembly.push_str(LINUX_EXIT_CALLS);
+            let idx = assembly.rfind("    pop r13\n").unwrap();
+            assembly.insert_str(idx, "    mov rbx, [r12 - 24]\n    mov r15, [r12 - 32]\n");
+        } else {
+            let mut exit_code = String::from(LINUX_EXIT_SIMPLE);
+            exit_code = exit_code.replace(
+                "    leave\n    ret\n",
+                "    mov rbx, [rbp - 8]\n    mov r15, [rbp - 16]\n    leave\n    ret\n",
+            );
+            assembly.push_str(&exit_code);
+        }
+    } else {
+        assembly.push_str(match (target, has_calls) {
+            (Target::Linux, false) => LINUX_EXIT_SIMPLE,
+            (Target::Linux, true) => LINUX_EXIT_CALLS,
+            (Target::QianOs | Target::QianOsElf, false) => QIAN_OS_EXIT_SIMPLE,
+            (Target::QianOs | Target::QianOsElf, true) => QIAN_OS_EXIT_CALLS,
+        });
+    }
 
     let trap_prefix = entry_label;
     for (index, analysis) in analyses.iter().skip(1) {
         let function = &bytecode.functions[*index];
         let fn_dbg = fn_debug(*index);
+        let fn_regs = allocate_local_regs(&analysis.operations, analysis.locals, optimize);
+        let fn_saves = if fn_regs.iter().any(Option::is_some) {
+            16
+        } else {
+            0
+        };
         let frame_bytes =
-            compute_frame_bytes(analysis.locals, analysis.max_stack_depth, fn_dbg, target)?;
+            compute_frame_bytes(analysis.locals, analysis.max_stack_depth, fn_dbg, target)?
+                + fn_saves;
         writeln!(assembly, "\n; function {}\nqian_fn_{index}:", function.name).unwrap();
         assembly.push_str("    push rbp\n    mov rbp, rsp\n");
         if target.is_qian_os() {
@@ -740,24 +961,33 @@ fn lower_program(
             .unwrap();
         }
         writeln!(assembly, "    sub rsp, {frame_bytes}").unwrap();
+        if fn_saves > 0 {
+            assembly.push_str("    mov [rbp - 8], rbx\n    mov [rbp - 16], r15\n");
+        }
         for param in 0..function.params.len() {
             let src = 16 + 8 * param;
-            let dst = 8 * (param + 1);
-            writeln!(
-                assembly,
-                "    mov rax, [rbp + {src}]\n    mov [rbp - {dst}], rax"
-            )
-            .unwrap();
+            if let Some(reg) = fn_regs[param] {
+                writeln!(assembly, "    mov {reg}, [rbp + {src}]").unwrap();
+            } else {
+                let dst = fn_saves + 8 * (param + 1);
+                writeln!(
+                    assembly,
+                    "    mov rax, [rbp + {src}]\n    mov [rbp - {dst}], rax"
+                )
+                .unwrap();
+            }
         }
         emit_function_body(
             &mut assembly,
             function,
             fn_dbg,
             analysis,
-            0,
+            &fn_regs,
+            fn_saves,
             false,
             target,
             trap_prefix,
+            optimize,
         );
     }
 
@@ -773,11 +1003,37 @@ fn emit_function_body(
     function: &Function,
     debug: &FunctionDebugInfo,
     analysis: &Analysis,
+    local_regs: &[Option<&'static str>],
     saved_bytes: usize,
     is_entry: bool,
     target: Target,
     trap_prefix: &str,
+    optimize: bool,
 ) {
+    let n = analysis.operations.len();
+    let mut is_leader = vec![false; n];
+    if n > 0 {
+        is_leader[0] = true;
+    }
+    for (ip, &op) in analysis.operations.iter().enumerate() {
+        match op {
+            Operation::Jump(t) | Operation::Branch(t) => {
+                if t < n {
+                    is_leader[t] = true;
+                }
+                if ip + 1 < n {
+                    is_leader[ip + 1] = true;
+                }
+            }
+            Operation::Call(_, _) | Operation::Return | Operation::Halt => {
+                if ip + 1 < n {
+                    is_leader[ip + 1] = true;
+                }
+            }
+            _ => {}
+        }
+    }
+
     for (ip, (&operation, depth)) in analysis
         .operations
         .iter()
@@ -794,17 +1050,34 @@ fn emit_function_body(
         if let Some(span) = debug.spans.get(ip).copied().flatten() {
             writeln!(assembly, "    ; source {}:{}", span.line, span.column).unwrap();
         }
-        writeln!(
-            assembly,
-            "    sub r11, 1\n    js {trap_prefix}.instruction_budget_exhausted"
-        )
-        .unwrap();
+        if optimize {
+            if is_leader[ip] {
+                let mut blk_len = 1usize;
+                let mut k = ip + 1;
+                while k < n && !is_leader[k] && analysis.stack_depths[k].is_some() {
+                    blk_len += 1;
+                    k += 1;
+                }
+                writeln!(
+                    assembly,
+                    "    sub r11, {blk_len}\n    js {trap_prefix}.instruction_budget_exhausted"
+                )
+                .unwrap();
+            }
+        } else {
+            writeln!(
+                assembly,
+                "    sub r11, 1\n    js {trap_prefix}.instruction_budget_exhausted"
+            )
+            .unwrap();
+        }
         emit(
             assembly,
             operation,
             ip,
             analysis.locals,
             depth,
+            local_regs,
             saved_bytes,
             is_entry,
             target,
@@ -974,6 +1247,7 @@ fn emit(
     ip: usize,
     locals: usize,
     depth: usize,
+    local_regs: &[Option<&'static str>],
     saved_bytes: usize,
     is_entry: bool,
     target: Target,
@@ -981,6 +1255,7 @@ fn emit(
 ) {
     let stack = |index| saved_bytes + 8 * (locals + index + 1);
     let local = |slot| saved_bytes + 8 * (slot + 1);
+    let fn_saved_regs = !is_entry && local_regs.iter().any(Option::is_some);
     match operation {
         Operation::Number(value) => {
             writeln!(
@@ -1003,22 +1278,30 @@ fn emit(
             writeln!(assembly, "    mov qword [rbp - {}], 0", stack(depth)).unwrap();
         }
         Operation::Load(slot) => {
-            writeln!(
-                assembly,
-                "    mov rax, [rbp - {}]\n    mov [rbp - {}], rax",
-                local(slot),
-                stack(depth)
-            )
-            .unwrap();
+            if let Some(reg) = local_regs.get(slot).copied().flatten() {
+                writeln!(assembly, "    mov [rbp - {}], {reg}", stack(depth)).unwrap();
+            } else {
+                writeln!(
+                    assembly,
+                    "    mov rax, [rbp - {}]\n    mov [rbp - {}], rax",
+                    local(slot),
+                    stack(depth)
+                )
+                .unwrap();
+            }
         }
         Operation::Store(slot) => {
-            writeln!(
-                assembly,
-                "    mov rax, [rbp - {}]\n    mov [rbp - {}], rax",
-                stack(depth - 1),
-                local(slot)
-            )
-            .unwrap();
+            if let Some(reg) = local_regs.get(slot).copied().flatten() {
+                writeln!(assembly, "    mov {reg}, [rbp - {}]", stack(depth - 1)).unwrap();
+            } else {
+                writeln!(
+                    assembly,
+                    "    mov rax, [rbp - {}]\n    mov [rbp - {}], rax",
+                    stack(depth - 1),
+                    local(slot)
+                )
+                .unwrap();
+            }
         }
         Operation::Arithmetic(opcode) => {
             let left = stack(depth - 2);
@@ -1119,12 +1402,11 @@ fn emit(
             if is_entry {
                 writeln!(assembly, "    jmp {trap_prefix}.halt").unwrap();
             } else {
-                writeln!(
-                    assembly,
-                    "    mov rax, [rbp - {}]\n    add r13, 1\n    leave\n    ret",
-                    stack(depth - 1)
-                )
-                .unwrap();
+                writeln!(assembly, "    mov rax, [rbp - {}]", stack(depth - 1)).unwrap();
+                if fn_saved_regs {
+                    assembly.push_str("    mov rbx, [rbp - 8]\n    mov r15, [rbp - 16]\n");
+                }
+                assembly.push_str("    add r13, 1\n    leave\n    ret\n");
             }
         }
         Operation::Print => {
@@ -1262,5 +1544,39 @@ mod tests {
         let (bc, dbg) = compile_with_debug("fn show(x) { print(x); }\nshow(1);\nshow(2);").unwrap();
         let err = lower_program(&bc, &dbg, Target::Linux).unwrap_err();
         assert!(err.message.contains("at most one integer"), "{err}");
+    }
+
+    #[test]
+    fn ssa_optimizer_folds_constants_coalesces_budget_and_allocates_registers() {
+        let source = concat!(
+            "let sum = 0;\n",
+            "let i = 0;\n",
+            "while i < 10 + 20 * 2 {\n",
+            "  sum = sum + i + 0;\n",
+            "  i = i + 1;\n",
+            "}\n",
+            "print(sum);\n",
+        );
+        let (bc_raw, dbg_raw) = compile_with_debug(source).unwrap();
+        let unopt = lower_program_with_opts(&bc_raw, &dbg_raw, Target::QianOsElf, false).unwrap();
+
+        let (mut bc_opt, mut dbg_opt) = compile_with_debug(source).unwrap();
+        optimize_bytecode(&mut bc_opt, &mut dbg_opt);
+        let opt = lower_program_with_opts(&bc_opt, &dbg_opt, Target::QianOsElf, true).unwrap();
+
+        // Constant folding folded `10 + 20 * 2` -> `50` and eliminated `+ 0`.
+        assert!(
+            opt.contains("mov rax, 50"),
+            "expected folded constant 50:\n{opt}"
+        );
+        // Linear scan register allocation promoted hottest locals into rbx / r15.
+        assert!(opt.contains("rbx") && opt.contains("r15"));
+        // Basic-block budget coalescing significantly reduced budget checks.
+        let unopt_checks = unopt.matches("sub r11,").count();
+        let opt_checks = opt.matches("sub r11,").count();
+        assert!(
+            opt_checks < unopt_checks,
+            "expected fewer budget checks ({opt_checks} vs {unopt_checks})"
+        );
     }
 }

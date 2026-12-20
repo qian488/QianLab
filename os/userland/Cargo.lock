@@ -3,9 +3,17 @@
 version = 4
 
 [[package]]
+name = "qian-frontend"
+version = "0.1.0"
+dependencies = [
+ "qian-vm",
+]
+
+[[package]]
 name = "qian-os-userland"
 version = "0.1.0"
 dependencies = [
+ "qian-frontend",
  "qian-vm",
 ]
 

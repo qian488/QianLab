@@ -1,6 +1,15 @@
+#![cfg_attr(not(feature = "std"), no_std)]
+
+extern crate alloc;
+
+use alloc::boxed::Box;
+use alloc::collections::{BTreeMap as HashMap, BTreeSet as HashSet};
+use alloc::format;
+use alloc::string::{String, ToString};
+use alloc::vec;
+use alloc::vec::Vec;
+use core::fmt;
 use qian_vm::{Builtin, Bytecode, Function, Instruction, Value, ValueType};
-use std::collections::{HashMap, HashSet};
-use std::fmt;
 
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq)]
 pub struct Span {
@@ -36,6 +45,7 @@ impl fmt::Display for FrontendError {
         )
     }
 }
+#[cfg(feature = "std")]
 impl std::error::Error for FrontendError {}
 
 #[derive(Clone, Debug, PartialEq)]
@@ -1001,7 +1011,7 @@ impl Parser {
         }
     }
     fn check(&self, k: &TokenKind) -> bool {
-        std::mem::discriminant(&self.peek().kind) == std::mem::discriminant(k)
+        core::mem::discriminant(&self.peek().kind) == core::mem::discriminant(k)
     }
     fn match_kind(&mut self, k: &TokenKind) -> bool {
         if self.check(k) {

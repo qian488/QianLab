@@ -3,6 +3,10 @@ name = "qian-frontend"
 version.workspace = true
 edition.workspace = true
 
+[features]
+default = ["std"]
+std = ["qian-vm/std"]
+
 [dependencies]
-qian-vm = { path = "../qian-vm" }
+qian-vm = { path = "../qian-vm", default-features = false }
 

@@ -5,6 +5,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
+qian-frontend = { path = "../../crates/qian-frontend", default-features = false }
 qian-vm = { path = "../../crates/qian-vm", default-features = false }
 
 [profile.release]

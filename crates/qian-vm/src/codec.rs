@@ -10,25 +10,32 @@ const MAX_DECODE_STRING_BYTES: usize = 16 * 1024 * 1024;
 
 // A compact, deterministic binary format for qian compile/disasm.
 impl Bytecode {
-    #[cfg(feature = "std")]
-    pub fn encode<W: Write>(&self, mut w: W) -> io::Result<()> {
-        w.write_all(&self.magic)?;
-        w.write_all(&[self.format_version, self.isa_version])?;
-        write_u32(&mut w, self.entry as u32)?;
-        write_u32(&mut w, self.functions.len() as u32)?;
+    /// Encode bytecode into a deterministic byte vector, including on `no_std` targets.
+    pub fn encode_bytes(&self) -> Vec<u8> {
+        let mut out = Vec::new();
+        out.extend_from_slice(&self.magic);
+        out.push(self.format_version);
+        out.push(self.isa_version);
+        push_u32(&mut out, self.entry as u32);
+        push_u32(&mut out, self.functions.len() as u32);
         for f in &self.functions {
-            write_str(&mut w, &f.name)?;
-            write_u32(&mut w, f.params.len() as u32)?;
+            push_str(&mut out, &f.name);
+            push_u32(&mut out, f.params.len() as u32);
             for p in &f.params {
-                write_str(&mut w, p)?;
+                push_str(&mut out, p);
             }
-            write_u32(&mut w, f.locals as u32)?;
-            write_u32(&mut w, f.code.len() as u32)?;
+            push_u32(&mut out, f.locals as u32);
+            push_u32(&mut out, f.code.len() as u32);
             for ins in &f.code {
-                encode_instruction(&mut w, ins)?;
+                encode_instruction_vec(&mut out, ins);
             }
         }
-        Ok(())
+        out
+    }
+
+    #[cfg(feature = "std")]
+    pub fn encode<W: Write>(&self, mut w: W) -> io::Result<()> {
+        w.write_all(&self.encode_bytes())
     }
     /// Decode bytecode held in a byte slice, including on no_std targets.
     pub fn decode_bytes(bytes: &[u8]) -> Result<Self, VmError> {
@@ -129,9 +136,8 @@ impl<R: Read> Input for Stream<R> {
     }
 }
 
-#[cfg(feature = "std")]
-fn write_u32<W: Write>(w: &mut W, n: u32) -> io::Result<()> {
-    w.write_all(&n.to_le_bytes())
+fn push_u32(out: &mut Vec<u8>, n: u32) {
+    out.extend_from_slice(&n.to_le_bytes());
 }
 fn read_u32<R: Input>(r: &mut R) -> Result<u32, R::Error> {
     let mut b = [0; 4];
@@ -150,10 +156,9 @@ fn read_count<R: Input>(r: &mut R, label: &str) -> Result<usize, R::Error> {
     }
     Ok(count)
 }
-#[cfg(feature = "std")]
-fn write_str<W: Write>(w: &mut W, s: &str) -> io::Result<()> {
-    write_u32(w, s.len() as u32)?;
-    w.write_all(s.as_bytes())
+fn push_str(out: &mut Vec<u8>, s: &str) {
+    push_u32(out, s.len() as u32);
+    out.extend_from_slice(s.as_bytes());
 }
 fn read_str<R: Input>(r: &mut R) -> Result<String, R::Error> {
     let n = read_u32(r)? as usize;
@@ -164,8 +169,7 @@ fn read_str<R: Input>(r: &mut R) -> Result<String, R::Error> {
     r.read_exact(&mut b)?;
     String::from_utf8(b).map_err(|error| R::invalid(error.to_string()))
 }
-#[cfg(feature = "std")]
-fn encode_instruction<W: Write>(w: &mut W, i: &Instruction) -> io::Result<()> {
+fn encode_instruction_vec(out: &mut Vec<u8>, i: &Instruction) {
     let tag = match i {
         Instruction::Const(_) => 0,
         Instruction::Load(_) => 1,
@@ -197,30 +201,29 @@ fn encode_instruction<W: Write>(w: &mut W, i: &Instruction) -> io::Result<()> {
         Instruction::Builtin(_) => 27,
         Instruction::CheckType(_) => 28,
     };
-    w.write_all(&[tag])?;
+    out.push(tag);
     match i {
-        Instruction::Const(v) => encode_value(w, v),
+        Instruction::Const(v) => encode_value_vec(out, v),
         Instruction::Load(n)
         | Instruction::Store(n)
         | Instruction::Jump(n)
         | Instruction::JumpIfFalse(n)
         | Instruction::Print(n)
         | Instruction::Emit(n)
-        | Instruction::Array(n) => write_u32(w, *n as u32),
+        | Instruction::Array(n) => push_u32(out, *n as u32),
         Instruction::Call(name, n) | Instruction::Render(name, n) => {
-            write_str(w, name)?;
-            write_u32(w, *n as u32)
+            push_str(out, name);
+            push_u32(out, *n as u32);
         }
         Instruction::Object(keys) => {
-            write_u32(w, keys.len() as u32)?;
+            push_u32(out, keys.len() as u32);
             for key in keys {
-                write_str(w, key)?;
+                push_str(out, key);
             }
-            Ok(())
         }
-        Instruction::Builtin(function) => w.write_all(&[*function as u8]),
-        Instruction::CheckType(expected) => w.write_all(&[*expected as u8]),
-        _ => Ok(()),
+        Instruction::Builtin(function) => out.push(*function as u8),
+        Instruction::CheckType(expected) => out.push(*expected as u8),
+        _ => {}
     }
 }
 fn decode_instruction<R: Input>(r: &mut R) -> Result<Instruction, R::Error> {
@@ -281,35 +284,35 @@ fn decode_instruction<R: Input>(r: &mut R) -> Result<Instruction, R::Error> {
         _ => Err(R::invalid("unknown instruction")),
     }
 }
-#[cfg(feature = "std")]
-fn encode_value<W: Write>(w: &mut W, v: &Value) -> io::Result<()> {
+fn encode_value_vec(out: &mut Vec<u8>, v: &Value) {
     match v {
-        Value::Null => w.write_all(&[0]),
-        Value::Bool(b) => w.write_all(&[1, *b as u8]),
+        Value::Null => out.push(0),
+        Value::Bool(b) => {
+            out.push(1);
+            out.push(*b as u8);
+        }
         Value::Number(n) => {
-            w.write_all(&[2])?;
-            w.write_all(&n.to_le_bytes())
+            out.push(2);
+            out.extend_from_slice(&n.to_le_bytes());
         }
         Value::String(s) => {
-            w.write_all(&[3])?;
-            write_str(w, s)
+            out.push(3);
+            push_str(out, s);
         }
         Value::Array(values) => {
-            w.write_all(&[4])?;
-            write_u32(w, values.len() as u32)?;
+            out.push(4);
+            push_u32(out, values.len() as u32);
             for value in values.iter() {
-                encode_value(w, value)?;
+                encode_value_vec(out, value);
             }
-            Ok(())
         }
         Value::Object(fields) => {
-            w.write_all(&[5])?;
-            write_u32(w, fields.len() as u32)?;
+            out.push(5);
+            push_u32(out, fields.len() as u32);
             for (key, value) in fields.iter() {
-                write_str(w, key)?;
-                encode_value(w, value)?;
+                push_str(out, key);
+                encode_value_vec(out, value);
             }
-            Ok(())
         }
     }
 }
