@@ -1312,6 +1312,25 @@ pub(crate) fn http_get(
     Ok(copy_len)
 }
 
+#[cfg(not(test))]
+fn http_request_complete(buf: &[u8]) -> bool {
+    let Some(hdr_end) = buf.windows(4).position(|w| w == b"\r\n\r\n") else {
+        return false;
+    };
+    let headers = &buf[..hdr_end];
+    let mut content_len = 0usize;
+    if let Ok(hdr_str) = core::str::from_utf8(headers) {
+        for line in hdr_str.split("\r\n").skip(1) {
+            if let Some((k, v)) = line.split_once(':') {
+                if k.trim().eq_ignore_ascii_case("content-length") {
+                    content_len = v.trim().parse::<usize>().unwrap_or(0);
+                }
+            }
+        }
+    }
+    buf.len() >= hdr_end + 4 + content_len
+}
+
 /// Syscall 69 (`SYS_NET_TCP_ACCEPT`): listen on `listen_port`, complete passive RFC 793
 /// 3-way handshake (`LISTEN -> SYN_RCVD -> ESTABLISHED`), buffer the incoming HTTP request
 /// until `\r\n\r\n`, and copy it into `out`. Keeps the connection open for `tcp_respond_and_close`.
@@ -1354,8 +1373,9 @@ pub(crate) fn tcp_accept_request(
         if let Some(conn) = stack.tcp.as_ref() {
             match conn.state {
                 TcpState::Established => {
-                    let has_end = conn.rx_buf.windows(4).any(|w| w == b"\r\n\r\n");
-                    if has_end || (conn.peer_fin && !conn.rx_buf.is_empty()) {
+                    if http_request_complete(&conn.rx_buf)
+                        || (conn.peer_fin && !conn.rx_buf.is_empty())
+                    {
                         let copy_len = conn.rx_buf.len().min(out.len());
                         out[..copy_len].copy_from_slice(&conn.rx_buf[..copy_len]);
                         return Ok(copy_len);

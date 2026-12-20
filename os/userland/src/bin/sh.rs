@@ -378,6 +378,68 @@ fn run_line(line: &str) -> Result<bool, i64> {
             serial_write_u64(n as u64);
             serial_write("\n");
         }
+        "write" if count >= 3 => {
+            let path = parts[1];
+            let Some(after_cmd) = trimmed.strip_prefix("write") else {
+                return Err(-22);
+            };
+            let after_cmd = after_cmd.trim_start();
+            let Some(raw_text) = after_cmd.strip_prefix(path) else {
+                return Err(-22);
+            };
+            let raw_text = raw_text.trim_start();
+            let buf = unsafe { &mut *IO_BUF.0.get() };
+            let mut out_len = 0usize;
+            let bytes = raw_text.as_bytes();
+            let mut idx = 0usize;
+            while idx < bytes.len() && out_len < buf.len() {
+                if bytes[idx] == b'\\' && idx + 1 < bytes.len() && bytes[idx + 1] == b'n' {
+                    buf[out_len] = b'\n';
+                    out_len += 1;
+                    idx += 2;
+                } else {
+                    buf[out_len] = bytes[idx];
+                    out_len += 1;
+                    idx += 1;
+                }
+            }
+            let fd = open_flags(path, O_WRONLY | O_CREAT | O_TRUNC);
+            if fd < 0 {
+                return Err(fd);
+            }
+            let wrote = write(fd as u64, &buf[..out_len]);
+            let closed = close(fd as u64);
+            if wrote != out_len as i64 || closed < 0 {
+                return Err(if wrote < 0 { wrote } else { closed });
+            }
+            serial_write("sh: write path=");
+            serial_write(path);
+            serial_write(" bytes=");
+            serial_write_u64(out_len as u64);
+            serial_write("\n");
+        }
+        "compile" if count >= 3 => {
+            let tool = {
+                let fd = open_flags("/bin/qianc", 0);
+                if fd >= 0 {
+                    let _ = close(fd as u64);
+                    "/bin/qianc"
+                } else {
+                    "/disk/bin/qianc"
+                }
+            };
+            let status = cmd_exec(tool, &[parts[1], parts[2]]);
+            serial_write("sh: compile src=");
+            serial_write(parts[1]);
+            serial_write(" dst=");
+            serial_write(parts[2]);
+            serial_write(" status=");
+            serial_write_i64(status);
+            serial_write("\n");
+            if status != 0 {
+                return Err(if status < 0 { status } else { -status });
+            }
+        }
         "cp" if count >= 3 => {
             let buf = unsafe { &mut *HTTP_BUF.0.get() };
             let Some(n) = read_all(parts[1], buf) else {
@@ -465,7 +527,16 @@ fn run_line(line: &str) -> Result<bool, i64> {
             }
         }
         "play" if count >= 3 => {
-            let status = cmd_exec("/bin/vm", &[parts[1], "none", parts[2]]);
+            let vm = {
+                let fd = open_flags("/bin/vm", 0);
+                if fd >= 0 {
+                    let _ = close(fd as u64);
+                    "/bin/vm"
+                } else {
+                    "/disk/bin/vm"
+                }
+            };
+            let status = cmd_exec(vm, &[parts[1], "none", parts[2]]);
             serial_write("sh: play path=");
             serial_write(parts[1]);
             serial_write(" status=");

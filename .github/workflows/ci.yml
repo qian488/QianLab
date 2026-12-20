@@ -64,7 +64,7 @@ jobs:
           path: web/test-results/
           if-no-files-found: ignore
 
-  qemu-core:
+  qemu-core-a:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -95,16 +95,44 @@ jobs:
       - run: python os/build.py memory-test --release
       - run: python os/build.py native-test
       - run: python os/build.py native-test --release --linux
-      - name: Run core OS and VM pressure labs
+      - name: Run core OS process, IPC, and sync labs
         run: |
-          for lab in scheduler keyboard elf fs process pipe exec vmem fork shmem futex timed-futex atomic-lock poll descriptor file-mapping runtime-disk sync execution async-disk storage file-cache-budget memory-pressure mixed-pressure page-reclaim-policy io-scheduling pressure-scheduling swap-in-scheduling advanced paging; do
+          for lab in scheduler keyboard elf fs process pipe exec vmem fork shmem futex timed-futex atomic-lock poll descriptor; do
             python os/build.py "${lab}-test"
             python os/build.py "${lab}-test" --release
           done
       - uses: actions/upload-artifact@v4
         if: failure()
         with:
-          name: qemu-core-logs
+          name: qemu-core-a-logs
+          path: os/target/
+          if-no-files-found: ignore
+
+  qemu-core-b:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-none
+          components: llvm-tools
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install NASM and QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm qemu-system-x86
+      - name: Run VM pressure, swap, disk, and paging labs
+        run: |
+          for lab in file-mapping runtime-disk sync execution async-disk storage file-cache-budget memory-pressure mixed-pressure page-reclaim-policy io-scheduling pressure-scheduling swap-in-scheduling advanced paging; do
+            python os/build.py "${lab}-test"
+            python os/build.py "${lab}-test" --release
+          done
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: qemu-core-b-logs
           path: os/target/
           if-no-files-found: ignore
 

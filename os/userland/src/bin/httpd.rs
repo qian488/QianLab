@@ -6,12 +6,12 @@ use core::cell::UnsafeCell;
 use core::panic::PanicInfo;
 
 use qian_os_userland::{
-    exit, fnv1a, net_info, net_tcp_accept, net_tcp_respond, qfs_list, qfs_read, read_exec_args,
-    serial_write, serial_write_i64, ticks,
+    close, exec, exit, fnv1a, fork, net_info, net_tcp_accept, net_tcp_respond, open, qfs_list,
+    qfs_mkdir, qfs_read, qfs_write, read_exec_args, serial_write, serial_write_i64, ticks, wait,
 };
 
 const STACK_SIZE: usize = 32 * 1024;
-const REQ_BUF_LEN: usize = 2048;
+const REQ_BUF_LEN: usize = 4096;
 const BODY_BUF_LEN: usize = 16 * 1024;
 const RESP_BUF_LEN: usize = 20 * 1024;
 const LIST_BUF_LEN: usize = 1024;
@@ -190,6 +190,105 @@ fn build_files_json(buf: &mut [u8], list_buf: &mut [u8]) -> usize {
     pos
 }
 
+fn run_child(path: &str, args: &[&str]) -> i64 {
+    let pid = fork();
+    if pid < 0 {
+        return pid;
+    }
+    if pid == 0 {
+        let _ = exec(path, args);
+        exit(127);
+    }
+    wait(pid as u64)
+}
+
+fn find_tool(primary: &'static str, fallback: &'static str) -> &'static str {
+    let fd = open(primary);
+    if fd >= 0 {
+        let _ = close(fd as u64);
+        primary
+    } else {
+        fallback
+    }
+}
+
+fn handle_api_compile(req_text: &str, body_buf: &mut [u8]) -> (u16, &'static str, usize) {
+    let Some((_, src)) = req_text.split_once("\r\n\r\n") else {
+        let mut pos = 0usize;
+        let _ = append_bytes(
+            body_buf,
+            &mut pos,
+            b"{\"ok\":false,\"error\":\"missing body\"}\n",
+        );
+        return (400, "400 Bad Request", pos);
+    };
+    let src_bytes = src.as_bytes();
+    if src_bytes.is_empty() {
+        let mut pos = 0usize;
+        let _ = append_bytes(
+            body_buf,
+            &mut pos,
+            b"{\"ok\":false,\"error\":\"empty source\"}\n",
+        );
+        return (400, "400 Bad Request", pos);
+    }
+    let _ = qfs_mkdir("/src");
+    let _ = qfs_mkdir("/bin");
+    let wres = qfs_write("/src/web.qian", src_bytes);
+    if wres < 0 {
+        let mut pos = 0usize;
+        let _ = append_bytes(
+            body_buf,
+            &mut pos,
+            b"{\"ok\":false,\"error\":\"qfs write failed\"}\n",
+        );
+        return (500, "500 Internal Server Error", pos);
+    }
+
+    let qianc = find_tool("/bin/qianc", "/disk/bin/qianc");
+    let compile_status = run_child(qianc, &["/disk/src/web.qian", "/disk/bin/web.qbc"]);
+    let mut qbc_bytes = 0usize;
+    let mut qbc_hash = 0u32;
+    let mut vm_status = -1i64;
+    if compile_status == 0 {
+        for off in (0..body_buf.len()).step_by(4096) {
+            body_buf[off] = 0;
+        }
+        let n = qfs_read("/bin/web.qbc", body_buf);
+        if n > 0 {
+            qbc_bytes = n as usize;
+            qbc_hash = fnv1a(&body_buf[..qbc_bytes]);
+        }
+        let vm = find_tool("/bin/vm", "/disk/bin/vm");
+        vm_status = run_child(vm, &["/disk/bin/web.qbc", "none", "0"]);
+    }
+
+    let mut pos = 0usize;
+    let ok = compile_status == 0 && vm_status == 0;
+    let _ = append_bytes(body_buf, &mut pos, b"{\"ok\":");
+    let _ = append_bytes(body_buf, &mut pos, if ok { b"true" } else { b"false" });
+    let _ = append_bytes(body_buf, &mut pos, b",\"src_bytes\":");
+    let _ = append_u64(body_buf, &mut pos, src_bytes.len() as u64);
+    let _ = append_bytes(body_buf, &mut pos, b",\"qbc_bytes\":");
+    let _ = append_u64(body_buf, &mut pos, qbc_bytes as u64);
+    let _ = append_bytes(body_buf, &mut pos, b",\"qbc_hash\":\"");
+    let _ = append_hex32(body_buf, &mut pos, qbc_hash);
+    let _ = append_bytes(body_buf, &mut pos, b"\",\"compile_status\":");
+    let _ = append_i64(body_buf, &mut pos, compile_status);
+    let _ = append_bytes(body_buf, &mut pos, b",\"vm_status\":");
+    let _ = append_i64(body_buf, &mut pos, vm_status);
+    let _ = append_bytes(
+        body_buf,
+        &mut pos,
+        b",\"src\":\"/disk/src/web.qian\",\"qbc\":\"/disk/bin/web.qbc\"}\n",
+    );
+    if ok {
+        (200, "200 OK", pos)
+    } else {
+        (422, "422 Unprocessable Entity", pos)
+    }
+}
+
 fn build_http_response(
     resp: &mut [u8],
     status_line: &str,
@@ -260,6 +359,12 @@ extern "C" fn httpd_main(initial_rsp: usize) -> ! {
         if max_requests > 0 && served >= max_requests {
             break;
         }
+        // Re-touch buffers in case a prior POST /api/compile forked and marked pages COW.
+        req_buf[0] = 0;
+        for off in (0..body_buf.len()).step_by(4096) {
+            body_buf[off] = 0;
+        }
+        list_buf[0] = 0;
         let n = net_tcp_accept(port, req_buf, 1200);
         if n < 0 {
             let mut line = [0u8; 64];
@@ -275,7 +380,10 @@ extern "C" fn httpd_main(initial_rsp: usize) -> ! {
 
         let mut path_buf = [0u8; 160];
         let (status_code, status_line, ctype, body_slice): (u16, &str, &str, &[u8]) =
-            if method != "GET" {
+            if method == "POST" && target == "/api/compile" {
+                let (code, sline, len) = handle_api_compile(req_text, body_buf);
+                (code, sline, "application/json", &body_buf[..len])
+            } else if method != "GET" {
                 (
                     405,
                     "405 Method Not Allowed",

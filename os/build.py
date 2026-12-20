@@ -22,6 +22,7 @@ import advanced_test
 import buddy_signal_test
 import computer_test
 import descriptor_test
+import distro_test
 import dynlink_test
 import elf_test
 import exec_test
@@ -746,6 +747,7 @@ def main():
         "dynlink-test": dynlink_test,
         "selfhost-test": selfhost_test,
         "native-opt-test": native_opt_test,
+        "distro-test": distro_test,
         "qfs-test": qfs_test,
         "smp-qfs-test": smp_qfs_test,
     }
@@ -759,9 +761,9 @@ def main():
                            "smp-locality-test", "smp-locality-bench", "smp-r12-test",
                            "virtio-blk-test", "virtio-net-test", "net-boot-test", "tcp-http-test",
                            "httpd-test", "smp-httpd-test", "reactor-test", "dynlink-test",
-                           "selfhost-test", "native-opt-test", "qfs-test", "smp-qfs-test"}
+                           "selfhost-test", "native-opt-test", "distro-test", "qfs-test", "smp-qfs-test"}
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["check", "build", "run", "computer", "smoke", "replay", "memory-test",
+    parser.add_argument("action", choices=["check", "build", "run", "computer", "distro", "smoke", "replay", "memory-test",
                                            "native-test", "scheduler-test", "advanced-test", "keyboard-test", "elf-test", "smp-test",
                                            *archive_tests, "clean"],
                         nargs="?", default="check")
@@ -824,12 +826,28 @@ def main():
                 shutil.rmtree(TARGET_DIR)
             return 0
         objcopy = check(args.action in archive_tests or args.action in (
-            "run", "computer", "smoke", "replay", "memory-test", "native-test", "scheduler-test", "advanced-test", "keyboard-test", "elf-test",
+            "run", "computer", "distro", "smoke", "replay", "memory-test", "native-test", "scheduler-test", "advanced-test", "keyboard-test", "elf-test",
             "smp-test",
         ))
         if args.action == "check":
             print(f"Build tools ready for {TARGET}")
             return 0
+        if args.action == "distro":
+            linker = objcopy.with_name("rust-lld.exe" if os.name == "nt" else "rust-lld")
+            if not linker.is_file():
+                raise RuntimeError(f"Rust ELF linker not found: {linker}")
+            image_builder = lambda archive: build(args.release, objcopy, initramfs=archive, smp_scheduler_lab=True)
+            boot_img, qfs_disk = distro_test.prepare_interactive(image_builder, args.release, TARGET_DIR, linker)
+            return subprocess.call(
+                qemu_args(boot_img, cpus=2, threaded_tcg=True, explicit_topology=True)
+                + [
+                    "-drive", f"file={qfs_disk},if=none,format=raw,id=qfs0",
+                    "-device", "virtio-blk-pci,drive=qfs0,disable-modern=on",
+                    "-netdev", "user,id=n0,hostfwd=tcp:127.0.0.1:8080-:8080",
+                    "-device", "virtio-net-pci,netdev=n0,disable-modern=on,mac=52:54:00:12:34:56",
+                    "-serial", "stdio", "-monitor", "none",
+                ]
+            )
         if args.action == "computer":
             linker = objcopy.with_name("rust-lld.exe" if os.name == "nt" else "rust-lld")
             if not linker.is_file():
@@ -881,7 +899,7 @@ def main():
                                                                "smp-performance-test", "smp-scaling-test",
                                                                "smp-scaling-bench", "smp-locality-test",
                                                                "smp-locality-bench", "smp-r12-test",
-                                                               "smp-qfs-test", "smp-httpd-test"},
+                                                               "smp-qfs-test", "smp-httpd-test", "distro-test"},
                              smp_performance_lab=args.action in {"smp-performance-test", "smp-scaling-bench",
                                                                  "smp-locality-bench"})
 

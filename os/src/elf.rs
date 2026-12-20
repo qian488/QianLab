@@ -592,7 +592,10 @@ mod tests {
         }
 
         let so = SharedObject::parse(&bytes).unwrap();
-        assert_eq!(so.segments().count(), 2);
+        let segs: Vec<_> = so.segments().collect();
+        assert_eq!(segs.len(), 2);
+        assert!(segs[0].executable && !segs[0].writable && segs[0].memory_size == 0x2000);
+        assert!(segs[1].writable && !segs[1].executable && segs[1].memory_size == 0x1000);
         assert_eq!(so.sym_value(1), Some(0x1500));
         assert_eq!(so.lookup_symbol("qian_calc"), Some(0x1500));
         assert_eq!(so.lookup_symbol("missing"), None);
