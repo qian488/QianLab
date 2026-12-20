@@ -7,7 +7,7 @@ use core::alloc::Layout;
 use core::arch::asm;
 use core::fmt::Write;
 use core::ptr::{read_volatile, write_volatile, NonNull};
-use core::sync::atomic::{compiler_fence, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU16, AtomicU64, Ordering};
 
 use crate::spin::SpinLock;
 use crate::{inb, interrupts, outb, Serial};
@@ -171,6 +171,25 @@ struct VirtioNet {
 unsafe impl Send for VirtioNet {}
 
 static VNET_DEVICE: SpinLock<Option<VirtioNet>> = SpinLock::new(None);
+static VNET_IO_BASE: AtomicU16 = AtomicU16::new(0);
+static VNET_IRQ_PENDING: AtomicBool = AtomicBool::new(false);
+static VNET_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn on_irq() {
+    let io_base = VNET_IO_BASE.load(Ordering::Acquire);
+    if io_base != 0 && inb(io_base + REG_ISR_STATUS) != 0 {
+        VNET_IRQ_PENDING.store(true, Ordering::Release);
+        VNET_IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+pub(crate) fn irq_pending() -> bool {
+    VNET_IRQ_PENDING.load(Ordering::Acquire)
+}
+
+pub(crate) fn irq_count() -> u64 {
+    VNET_IRQ_COUNT.load(Ordering::Relaxed)
+}
 
 impl Drop for VirtioNet {
     fn drop(&mut self) {
@@ -259,6 +278,11 @@ impl VirtioNet {
                     io_base + REG_DEVICE_STATUS,
                     STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_DRIVER_OK,
                 );
+                let irq_line = (pci_read32(device, 0x3c) & 0xff) as u8;
+                VNET_IO_BASE.store(io_base, Ordering::Release);
+                if (9..=11).contains(&irq_line) {
+                    interrupts::unmask_irq(irq_line);
+                }
                 outw(io_base + REG_QUEUE_NOTIFY, RX_QUEUE);
 
                 writeln!(
@@ -317,6 +341,7 @@ impl VirtioNet {
     }
 
     fn poll_rx_frame(&mut self, out: &mut [u8]) -> Option<usize> {
+        VNET_IRQ_PENDING.store(false, Ordering::Release);
         compiler_fence(Ordering::SeqCst);
         let used = unsafe { read_volatile(self.rx_q.used_idx_ptr()) };
         if used == self.rx_q.last_used_idx {
@@ -325,7 +350,6 @@ impl VirtioNet {
         let slot = usize::from(self.rx_q.last_used_idx) % self.rx_q.size;
         let elem = unsafe { read_volatile(self.rx_q.used_elem_ptr(slot)) };
         self.rx_q.last_used_idx = self.rx_q.last_used_idx.wrapping_add(1);
-        let _ = inb(self.io_base + REG_ISR_STATUS);
 
         let desc_id = elem.id as usize;
         let total = elem.len as usize;

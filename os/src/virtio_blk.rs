@@ -3,7 +3,7 @@ use core::alloc::Layout;
 use core::arch::asm;
 use core::fmt::Write;
 use core::ptr::{read_volatile, write_volatile, NonNull};
-use core::sync::atomic::{compiler_fence, Ordering};
+use core::sync::atomic::{compiler_fence, AtomicBool, AtomicU16, AtomicU64, Ordering};
 
 use crate::spin::SpinLock;
 use crate::{inb, interrupts, outb, Serial};
@@ -96,6 +96,22 @@ struct VirtioBlk {
 unsafe impl Send for VirtioBlk {}
 
 static VBLK_DEVICE: SpinLock<Option<VirtioBlk>> = SpinLock::new(None);
+static VBLK_IO_BASE: AtomicU16 = AtomicU16::new(0);
+static VBLK_IRQ_PENDING: AtomicBool = AtomicBool::new(false);
+static VBLK_IRQ_COUNT: AtomicU64 = AtomicU64::new(0);
+
+pub(crate) fn on_irq() {
+    let io_base = VBLK_IO_BASE.load(Ordering::Acquire);
+    if io_base != 0 && inb(io_base + REG_ISR_STATUS) != 0 {
+        VBLK_IRQ_PENDING.store(true, Ordering::Release);
+        VBLK_IRQ_COUNT.fetch_add(1, Ordering::Relaxed);
+    }
+}
+
+#[allow(dead_code)]
+pub(crate) fn irq_count() -> u64 {
+    VBLK_IRQ_COUNT.load(Ordering::Relaxed)
+}
 
 impl Drop for VirtioBlk {
     fn drop(&mut self) {
@@ -167,6 +183,11 @@ impl VirtioBlk {
                     io_base + REG_DEVICE_STATUS,
                     STATUS_ACKNOWLEDGE | STATUS_DRIVER | STATUS_DRIVER_OK,
                 );
+                let irq_line = (pci_read32(device, 0x3c) & 0xff) as u8;
+                VBLK_IO_BASE.store(io_base, Ordering::Release);
+                if (9..=11).contains(&irq_line) {
+                    interrupts::unmask_irq(irq_line);
+                }
 
                 let cap_lo = u64::from(inl(io_base + REG_CONFIG_CAPACITY));
                 let cap_hi = u64::from(inl(io_base + REG_CONFIG_CAPACITY + 4));

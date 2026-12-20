@@ -6,7 +6,7 @@ use crate::initramfs::Archive;
 use crate::memory::{Memory, UserRoot};
 use crate::pipe::End;
 use crate::process::CAPACITY;
-use crate::qfs;
+use crate::{net, qfs};
 
 pub(crate) const MAX_OPEN: usize = 8;
 const ENOENT: i64 = -2;
@@ -29,6 +29,7 @@ enum OpenBacking {
         writable: bool,
         dirty: bool,
     },
+    TcpSocket(usize),
 }
 
 struct OpenFile {
@@ -112,6 +113,71 @@ impl OpenFiles {
         fd as i64
     }
 
+    pub(crate) fn open_tcp_listen(&mut self, files: &mut Files, port: u16) -> i64 {
+        let Some(fd) = files.descriptors.iter().position(Option::is_none) else {
+            return EMFILE;
+        };
+        let Some(id) = self.0.iter().position(Option::is_none) else {
+            return ENFILE;
+        };
+        let sock_id = match net::tcp_sock_listen(port) {
+            Ok(s) => s,
+            Err(err) => return err,
+        };
+        self.0[id] = Some(OpenFile {
+            backing: OpenBacking::TcpSocket(sock_id),
+            offset: 0,
+            refs: 1,
+        });
+        files.descriptors[fd] = Some(Descriptor::File(id));
+        fd as i64
+    }
+
+    pub(crate) fn open_tcp_accept(&mut self, files: &mut Files, listen_fd: u64) -> i64 {
+        let Some(Descriptor::File(listen_file_id)) = files.descriptor(listen_fd) else {
+            return EBADF;
+        };
+        let OpenBacking::TcpSocket(listen_sock_id) = self.0[listen_file_id]
+            .as_ref()
+            .expect("open socket")
+            .backing
+        else {
+            return EBADF;
+        };
+        let Some(fd) = files.descriptors.iter().position(Option::is_none) else {
+            return EMFILE;
+        };
+        let Some(id) = self.0.iter().position(Option::is_none) else {
+            return ENFILE;
+        };
+        let child_sock_id = match net::tcp_sock_accept(listen_sock_id) {
+            Ok(Some(s)) => s,
+            Ok(None) => return -11, // EAGAIN
+            Err(err) => return err,
+        };
+        self.0[id] = Some(OpenFile {
+            backing: OpenBacking::TcpSocket(child_sock_id),
+            offset: 0,
+            refs: 1,
+        });
+        files.descriptors[fd] = Some(Descriptor::File(id));
+        fd as i64
+    }
+
+    pub(crate) fn poll_events(&self, id: usize) -> u16 {
+        match &self.0[id].as_ref().expect("open file description").backing {
+            OpenBacking::Initramfs(_) | OpenBacking::QianFs { .. } => 1, // POLLIN
+            OpenBacking::TcpSocket(sock_id) => net::tcp_sock_poll_events(*sock_id),
+        }
+    }
+
+    pub(crate) fn has_any_socket(&self) -> bool {
+        self.0
+            .iter()
+            .flatten()
+            .any(|f| matches!(f.backing, OpenBacking::TcpSocket(_)))
+    }
+
     pub(crate) fn read(
         &mut self,
         memory: &mut Memory,
@@ -129,9 +195,28 @@ impl OpenFiles {
             return EBADF;
         };
         let file = self.0[id].as_mut().expect("open file description");
+        if let OpenBacking::TcpSocket(sock_id) = file.backing {
+            let cap = (length as usize).min(4096);
+            if cap == 0 {
+                return 0;
+            }
+            let mut buf = vec![0u8; cap];
+            return match net::tcp_sock_read(sock_id, &mut buf) {
+                Ok(0) => 0,
+                Ok(n) => {
+                    if memory.copy_to_task(root, address, &buf[..n], pid).is_err() {
+                        EFAULT
+                    } else {
+                        n as i64
+                    }
+                }
+                Err(err) => err,
+            };
+        }
         let bytes: &[u8] = match &file.backing {
             OpenBacking::Initramfs(data) => data,
             OpenBacking::QianFs { data, .. } => data.as_slice(),
+            OpenBacking::TcpSocket(_) => unreachable!(),
         };
         let remaining = &bytes[file.offset.min(bytes.len())..];
         let count = length.min(remaining.len() as u64) as usize;
@@ -164,6 +249,25 @@ impl OpenFiles {
             return EBADF;
         };
         let file = self.0[id].as_mut().expect("open file description");
+        if let OpenBacking::TcpSocket(sock_id) = file.backing {
+            let Ok(count) = usize::try_from(length) else {
+                return EINVAL;
+            };
+            if count == 0 {
+                return 0;
+            }
+            if count > net::MAX_HTTP_RESPONSE {
+                return EINVAL;
+            }
+            let mut chunk = vec![0u8; count];
+            if memory.copy_from_task(root, address, &mut chunk).is_err() {
+                return EFAULT;
+            }
+            return match net::tcp_sock_write(sock_id, &chunk) {
+                Ok(n) => n as i64,
+                Err(err) => err,
+            };
+        }
         let OpenBacking::QianFs {
             data,
             writable: true,
@@ -212,7 +316,7 @@ impl OpenFiles {
         };
         match &self.0[id].as_ref().expect("open file description").backing {
             OpenBacking::Initramfs(bytes) => Some(bytes),
-            OpenBacking::QianFs { .. } => None,
+            OpenBacking::QianFs { .. } | OpenBacking::TcpSocket(_) => None,
         }
     }
 
@@ -236,23 +340,25 @@ impl OpenFiles {
         let file = self.0[id].as_mut().expect("open file description");
         file.refs -= 1;
         if file.refs == 0 {
-            if let Some(OpenFile {
-                backing:
+            if let Some(open_file) = self.0[id].take() {
+                match open_file.backing {
                     OpenBacking::QianFs {
                         path,
                         data,
                         dirty: true,
                         ..
-                    },
-                ..
-            }) = self.0[id].take()
-            {
-                return match qfs::write_file(&path, &data) {
-                    Ok(_) => 0,
-                    Err(err) => err,
-                };
+                    } => {
+                        return match qfs::write_file(&path, &data) {
+                            Ok(_) => 0,
+                            Err(err) => err,
+                        };
+                    }
+                    OpenBacking::TcpSocket(sock_id) => {
+                        let _ = net::tcp_sock_close(sock_id);
+                    }
+                    _ => {}
+                }
             }
-            self.0[id] = None;
         }
         0
     }

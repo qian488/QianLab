@@ -447,6 +447,7 @@ impl Processes {
         self.has_futex_deadlines()
             || self.has_mutex_deadlines()
             || self.has_timed_poll()
+            || self.has_socket_poll_waiter()
             || self.oldest_reader().is_some()
             || self.disk.busy()
     }
@@ -578,6 +579,7 @@ impl Processes {
                 let timer_sample = (self.has_futex_deadlines()
                     || self.has_mutex_deadlines()
                     || self.has_timed_poll()
+                    || self.has_socket_poll_waiter()
                     || self.disk.busy())
                 .then_some(tick);
                 interrupts::idle_until_io(older_reader, timer_sample, self.disk.busy());
@@ -1122,6 +1124,8 @@ impl Processes {
                 journal::commit(&mut self.disk, memory, task.user_root(), address)
             }
             FileCall::RecoverDisk => journal::recover(&mut self.disk),
+            FileCall::SockListen(port) => self.files.open_tcp_listen(task.files_mut(), port),
+            FileCall::SockAccept(fd) => self.files.open_tcp_accept(task.files_mut(), fd),
         };
         process.reply(result);
     }

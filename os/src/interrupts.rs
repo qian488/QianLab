@@ -2,7 +2,7 @@ use core::arch::{asm, global_asm};
 use core::fmt::Write;
 use core::sync::atomic::{AtomicBool, AtomicU16, AtomicU64, AtomicU8, AtomicUsize, Ordering};
 
-use crate::{ata, halt, inb, outb, user, Serial};
+use crate::{ata, halt, inb, outb, user, virtio_blk, virtio_net, Serial};
 
 global_asm!(include_str!("interrupts.S"));
 
@@ -132,6 +132,18 @@ pub fn enable() {
     unsafe { asm!("sti", options(nostack)) };
 }
 
+pub(crate) fn unmask_irq(irq: u8) {
+    if irq < 8 {
+        let mask = inb(PIC_MASTER_COMMAND + 1) & !(1u8 << irq);
+        outb(PIC_MASTER_COMMAND + 1, mask);
+    } else if irq < 16 {
+        let master = inb(PIC_MASTER_COMMAND + 1) & !(1u8 << 2);
+        outb(PIC_MASTER_COMMAND + 1, master);
+        let mask = inb(PIC_SLAVE_COMMAND + 1) & !(1u8 << (irq - 8));
+        outb(PIC_SLAVE_COMMAND + 1, mask);
+    }
+}
+
 pub fn ticks() -> u64 {
     TICKS.load(Ordering::Relaxed)
 }
@@ -224,6 +236,7 @@ pub(crate) fn idle_until_io(
     unsafe { asm!("cli", options(nostack)) };
     if (waiting_for_key && key_pending())
         || ctrl_c_pending()
+        || virtio_net::irq_pending()
         || timer_sample.is_some_and(|tick| tick != ticks())
         || (waiting_for_disk && ata::irq_pending())
     {
@@ -295,6 +308,12 @@ extern "C" fn qian_interrupt_dispatch(
             }
             // Only a user interrupt has a resumable task frame.
             return cs & 3 == 3 && unsafe { user::on_user_tick(tick, frame) };
+        }
+        41..=43 => {
+            virtio_net::on_irq();
+            virtio_blk::on_irq();
+            outb(PIC_SLAVE_COMMAND, 0x20);
+            outb(PIC_MASTER_COMMAND, 0x20);
         }
         47 => {
             ata::on_irq();

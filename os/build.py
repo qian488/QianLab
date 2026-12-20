@@ -43,6 +43,7 @@ import poll_test
 import pressure_scheduling_test
 import process_test
 import qfs_test
+import reactor_test
 import runtime_disk_test
 import scheduler_test
 import shmem_test
@@ -738,6 +739,7 @@ def main():
         "httpd-test": httpd_test,
         "smp-httpd-test": smp_httpd_test,
         "buddy-signal-test": buddy_signal_test,
+        "reactor-test": reactor_test,
         "qfs-test": qfs_test,
         "smp-qfs-test": smp_qfs_test,
     }
@@ -750,7 +752,7 @@ def main():
                            "smp-performance-test", "smp-scaling-test", "smp-scaling-bench",
                            "smp-locality-test", "smp-locality-bench", "smp-r12-test",
                            "virtio-blk-test", "virtio-net-test", "net-boot-test", "tcp-http-test",
-                           "httpd-test", "smp-httpd-test", "qfs-test", "smp-qfs-test"}
+                           "httpd-test", "smp-httpd-test", "reactor-test", "qfs-test", "smp-qfs-test"}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["check", "build", "run", "computer", "smoke", "replay", "memory-test",
                                            "native-test", "scheduler-test", "advanced-test", "keyboard-test", "elf-test", "smp-test",

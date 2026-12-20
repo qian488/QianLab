@@ -2,7 +2,7 @@ use core::fmt::Write;
 
 use crate::files::{Descriptor, EBADF, EMFILE, MAX_OPEN};
 use crate::memory::{Memory, UserRoot};
-use crate::pipe::{Call, Pipes, POLLERR, POLLHUP, POLLIN, POLLNVAL};
+use crate::pipe::{Call, Pipes, POLLERR, POLLHUP, POLLNVAL};
 use crate::user::{PollRequest, Task, MAX_POLL_FDS};
 use crate::vmem::FutexKey;
 use crate::{interrupts, Serial};
@@ -220,7 +220,9 @@ impl Processes {
             return;
         }
         let now = interrupts::ticks();
-        if let Some(result) = Self::poll_ready(&self.pipes, memory, process, request, now) {
+        if let Some(result) =
+            Self::poll_ready(&self.pipes, &self.files, memory, process, request, now)
+        {
             process.reply(result);
             return;
         }
@@ -239,6 +241,7 @@ impl Processes {
 
     pub(super) fn poll_ready(
         pipes: &Pipes,
+        files: &crate::files::OpenFiles,
         memory: &mut Memory,
         process: &Process,
         request: PollRequest,
@@ -253,7 +256,7 @@ impl Processes {
             } else {
                 match task.files().descriptor(fd.fd as u64) {
                     Some(Descriptor::Pipe(end)) => pipes.readiness(end),
-                    Some(Descriptor::File(_)) => POLLIN,
+                    Some(Descriptor::File(id)) => files.poll_events(id),
                     None => POLLNVAL,
                 }
             };
@@ -297,7 +300,9 @@ impl Processes {
             if active_roots.contains(&Some(root)) {
                 continue;
             }
-            if let Some(result) = Self::poll_ready(&self.pipes, memory, process, request, now) {
+            if let Some(result) =
+                Self::poll_ready(&self.pipes, &self.files, memory, process, request, now)
+            {
                 let pid = process.pid;
                 process.reply(result);
                 writeln!(Serial, "poll: wake pid={pid} result={result} tick={now}").ok();
@@ -315,6 +320,15 @@ impl Processes {
                 })
             )
         })
+    }
+
+    pub(super) fn has_socket_poll_waiter(&self) -> bool {
+        self.files.has_any_socket()
+            && self
+                .slots
+                .iter()
+                .flatten()
+                .any(|process| matches!(process.state, State::WaitingPoll(_)))
     }
 
     pub(super) fn duplicate_descriptor(&mut self, index: usize, old: u64, new: u64) {

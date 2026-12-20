@@ -330,6 +330,40 @@ pub fn net_tcp_respond(resp: &[u8]) -> i64 {
     unsafe { syscall2(70, resp.as_ptr() as u64, resp.len() as u64) }
 }
 
+#[repr(C)]
+#[derive(Clone, Copy)]
+pub struct PollFd {
+    pub fd: i32,
+    pub events: u16,
+    pub revents: u16,
+}
+
+pub const POLLIN: u16 = 1;
+pub const POLLHUP: u16 = 0x10;
+
+pub fn poll(fds: &mut [PollFd], timeout_ticks: i64) -> i64 {
+    unsafe {
+        syscall3(
+            20,
+            fds.as_mut_ptr() as u64,
+            fds.len() as u64,
+            timeout_ticks as u64,
+        )
+    }
+}
+
+pub fn sock_listen(port: u16) -> i64 {
+    unsafe { syscall1(75, u64::from(port)) }
+}
+
+pub fn sock_accept(listen_fd: u64) -> i64 {
+    unsafe { syscall1(76, listen_fd) }
+}
+
+pub fn net_irq_count() -> u64 {
+    unsafe { syscall0(77) as u64 }
+}
+
 pub fn sleep_ticks(delta: u64) {
     let start = ticks();
     while ticks().wrapping_sub(start) < delta {

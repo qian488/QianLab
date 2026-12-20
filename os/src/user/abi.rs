@@ -7,7 +7,7 @@ use crate::files::{FileRead, EBADF};
 use crate::memory::Memory;
 use crate::pipe::{self, End, Operation, Request};
 use crate::vmem;
-use crate::{buddy, interrupts, net, qfs, screen, speaker, virtio_blk, Serial};
+use crate::{buddy, interrupts, net, qfs, screen, speaker, virtio_blk, virtio_net, Serial};
 
 use super::{
     Context, Outcome, RunState, MAX_PROGRAM_PATH, SAVED_R10, SAVED_R8, SAVED_R9, SAVED_RAX,
@@ -156,6 +156,8 @@ pub(crate) enum FileCall {
     FlushDisk,
     CommitDisk(u64),
     RecoverDisk,
+    SockListen(u16),
+    SockAccept(u64),
 }
 
 pub(crate) const MAX_POLL_FDS: usize = 8;
@@ -687,6 +689,19 @@ pub(super) fn dispatch_syscall(frame: &mut Context, state: &mut RunState) -> boo
             return state.stop_at_syscall(frame, Slice::Signal(SignalCall::SigReturn));
         }
         74 if state.process_calls => buddy::run_kernel_lab().unwrap_or_else(|error| error),
+        75 if state.process_calls => {
+            return state.stop_at_syscall(
+                frame,
+                Slice::File(FileCall::SockListen(argument as u16), state.ticks_left),
+            );
+        }
+        76 if state.process_calls => {
+            return state.stop_at_syscall(
+                frame,
+                Slice::File(FileCall::SockAccept(argument), state.ticks_left),
+            );
+        }
+        77 if state.process_calls => virtio_net::irq_count() as i64,
         _ => -38,
     };
     frame.registers[SAVED_RAX] = result as u64;

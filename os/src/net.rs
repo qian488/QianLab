@@ -80,6 +80,8 @@ pub(crate) enum TcpState {
     Reset,
 }
 
+const TCP_POOL_CAP: usize = 6;
+
 pub(crate) struct TcpConn {
     local_port: u16,
     remote_ip: [u8; 4],
@@ -88,6 +90,8 @@ pub(crate) struct TcpConn {
     state: TcpState,
     server_mode: bool,
     peer_fin: bool,
+    parent_listen: Option<usize>,
+    accepted: bool,
     snd_una: u32,
     snd_nxt: u32,
     rcv_nxt: u32,
@@ -102,6 +106,7 @@ pub(crate) struct NetStack {
     icmp_reply_seq: Option<(u16, [u8; 4])>,
     udp_queue: VecDeque<UdpDatagram>,
     tcp: Option<TcpConn>,
+    tcp_pool: [Option<TcpConn>; TCP_POOL_CAP],
 }
 
 impl NetStack {
@@ -114,6 +119,7 @@ impl NetStack {
             icmp_reply_seq: None,
             udp_queue: VecDeque::new(),
             tcp: None,
+            tcp_pool: [const { None }; TCP_POOL_CAP],
         }
     }
 
@@ -300,7 +306,113 @@ impl NetStack {
         let payload = &tcp[data_off..];
 
         let ip_id = self.next_ip_id();
-        let conn = self.tcp.as_mut()?;
+        // 1. Legacy single-connection slot (R20/R21/R22 client & server).
+        if let Some(conn) = self.tcp.as_mut() {
+            if conn.local_port == dst_port
+                && (conn.state == TcpState::Listen
+                    || (conn.remote_ip == src_ip && conn.remote_port == src_port))
+            {
+                return Self::step_tcp_conn(
+                    conn,
+                    local_mac,
+                    eth_src_mac,
+                    src_ip,
+                    src_port,
+                    dst_port,
+                    seq,
+                    ack,
+                    flags,
+                    payload,
+                    ip_id,
+                );
+            }
+        }
+
+        // 2. Multi-connection TCP pool (R24 Reactor): match established/handshaking socket first.
+        for conn in self.tcp_pool.iter_mut().flatten() {
+            if conn.state != TcpState::Listen
+                && conn.local_port == dst_port
+                && conn.remote_ip == src_ip
+                && conn.remote_port == src_port
+            {
+                return Self::step_tcp_conn(
+                    conn,
+                    local_mac,
+                    eth_src_mac,
+                    src_ip,
+                    src_port,
+                    dst_port,
+                    seq,
+                    ack,
+                    flags,
+                    payload,
+                    ip_id,
+                );
+            }
+        }
+
+        // 3. New passive-open SYN matching a listening socket in `tcp_pool` -> spawn child slot.
+        if flags & TCP_SYN != 0 && flags & TCP_ACK == 0 {
+            let listen_id = self.tcp_pool.iter().position(|slot| {
+                slot.as_ref()
+                    .is_some_and(|c| c.state == TcpState::Listen && c.local_port == dst_port)
+            })?;
+            let child_id = self.tcp_pool.iter().position(Option::is_none)?;
+            let server_isn = 0x724e_0000u32.wrapping_add(u32::from(self.next_ephemeral_port()));
+            let rcv_nxt = seq.wrapping_add(1);
+            self.tcp_pool[child_id] = Some(TcpConn {
+                local_port: dst_port,
+                remote_ip: src_ip,
+                remote_port: src_port,
+                dst_mac: eth_src_mac,
+                state: TcpState::SynRcvd,
+                server_mode: true,
+                peer_fin: false,
+                parent_listen: Some(listen_id),
+                accepted: false,
+                snd_una: server_isn,
+                snd_nxt: server_isn.wrapping_add(1),
+                rcv_nxt,
+                rx_buf: Vec::new(),
+            });
+            #[cfg(not(test))]
+            writeln!(
+                Serial,
+                "net: sock syn id={child_id} listen={listen_id} src={}.{}.{}.{}:{src_port} dst=10.0.2.15:{dst_port} state=SYN_RCVD",
+                src_ip[0], src_ip[1], src_ip[2], src_ip[3]
+            )
+            .ok();
+            return Some(build_tcp_frame(
+                local_mac,
+                eth_src_mac,
+                LOCAL_IP,
+                src_ip,
+                ip_id,
+                dst_port,
+                src_port,
+                server_isn,
+                rcv_nxt,
+                TCP_SYN | TCP_ACK,
+                &[],
+            ));
+        }
+        None
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn step_tcp_conn(
+        conn: &mut TcpConn,
+        local_mac: [u8; 6],
+        eth_src_mac: [u8; 6],
+        src_ip: [u8; 4],
+        src_port: u16,
+        dst_port: u16,
+        seq: u32,
+        ack: u32,
+        flags: u8,
+        payload: &[u8],
+        ip_id: u16,
+    ) -> Option<Vec<u8>> {
         if conn.local_port != dst_port {
             return None;
         }
@@ -1079,6 +1191,8 @@ pub(crate) fn http_get(
         state: TcpState::SynSent,
         server_mode: false,
         peer_fin: false,
+        parent_listen: None,
+        accepted: true,
         snd_una: isn,
         snd_nxt: isn.wrapping_add(1),
         rcv_nxt: 0,
@@ -1221,6 +1335,8 @@ pub(crate) fn tcp_accept_request(
         state: TcpState::Listen,
         server_mode: true,
         peer_fin: false,
+        parent_listen: None,
+        accepted: true,
         snd_una: isn,
         snd_nxt: isn,
         rcv_nxt: 0,
@@ -1384,6 +1500,241 @@ pub(crate) fn tcp_respond_and_close(resp: &[u8]) -> Result<usize, i64> {
     Ok(resp.len())
 }
 
+/// R24 Multi-connection TCP socket API: create a listening socket slot in `tcp_pool`.
+#[cfg(not(test))]
+pub(crate) fn tcp_sock_listen(port: u16) -> Result<usize, i64> {
+    if port == 0 {
+        return Err(EINVAL);
+    }
+    let _mac = virtio_net::mac_address()?;
+    let mut stack = NET_STATE.lock();
+    let Some(id) = stack.tcp_pool.iter().position(Option::is_none) else {
+        return Err(-23); // ENFILE
+    };
+    stack.tcp_pool[id] = Some(TcpConn {
+        local_port: port,
+        remote_ip: [0; 4],
+        remote_port: 0,
+        dst_mac: [0; 6],
+        state: TcpState::Listen,
+        server_mode: true,
+        peer_fin: false,
+        parent_listen: None,
+        accepted: true,
+        snd_una: 0,
+        snd_nxt: 0,
+        rcv_nxt: 0,
+        rx_buf: Vec::new(),
+    });
+    writeln!(Serial, "net: sock listen id={id} port={port}").ok();
+    Ok(id)
+}
+
+/// Non-blocking accept on a listening socket in `tcp_pool`. Returns an established child socket ID.
+#[cfg(not(test))]
+pub(crate) fn tcp_sock_accept(listen_id: usize) -> Result<Option<usize>, i64> {
+    let local_mac = virtio_net::mac_address()?;
+    let mut stack = NET_STATE.lock();
+    drain_rx(&mut stack, local_mac)?;
+    if !matches!(
+        stack.tcp_pool.get(listen_id).and_then(|s| s.as_ref()),
+        Some(c) if c.state == TcpState::Listen
+    ) {
+        return Err(EINVAL);
+    }
+    for (id, slot) in stack.tcp_pool.iter_mut().enumerate() {
+        if let Some(conn) = slot.as_mut() {
+            if conn.parent_listen == Some(listen_id)
+                && !conn.accepted
+                && conn.state == TcpState::Established
+            {
+                conn.accepted = true;
+                writeln!(
+                    Serial,
+                    "net: sock accept listen={listen_id} child={id} remote={}.{}.{}.{}:{}",
+                    conn.remote_ip[0],
+                    conn.remote_ip[1],
+                    conn.remote_ip[2],
+                    conn.remote_ip[3],
+                    conn.remote_port
+                )
+                .ok();
+                return Ok(Some(id));
+            }
+        }
+    }
+    Ok(None)
+}
+
+/// Poll readiness bits (`POLLIN=1`, `POLLHUP=0x10`) for a socket slot in `tcp_pool`.
+#[cfg(not(test))]
+pub(crate) fn tcp_sock_poll_events(id: usize) -> u16 {
+    let Ok(local_mac) = virtio_net::mac_address() else {
+        return 0;
+    };
+    let mut stack = NET_STATE.lock();
+    let _ = drain_rx(&mut stack, local_mac);
+    let Some(conn) = stack.tcp_pool.get(id).and_then(|s| s.as_ref()) else {
+        return 0x20; // POLLNVAL
+    };
+    match conn.state {
+        TcpState::Listen => {
+            let ready = stack.tcp_pool.iter().flatten().any(|c| {
+                c.parent_listen == Some(id) && !c.accepted && c.state == TcpState::Established
+            });
+            u16::from(ready)
+        }
+        TcpState::Established => {
+            if !conn.rx_buf.is_empty() || conn.peer_fin {
+                1 // POLLIN
+            } else {
+                0
+            }
+        }
+        TcpState::Closed | TcpState::Reset => 0x10 | u16::from(!conn.rx_buf.is_empty()),
+        _ => 0,
+    }
+}
+
+/// Non-blocking read from a connected socket in `tcp_pool`.
+#[cfg(not(test))]
+pub(crate) fn tcp_sock_read(id: usize, out: &mut [u8]) -> Result<usize, i64> {
+    let local_mac = virtio_net::mac_address()?;
+    let mut stack = NET_STATE.lock();
+    drain_rx(&mut stack, local_mac)?;
+    let Some(conn) = stack.tcp_pool.get_mut(id).and_then(|s| s.as_mut()) else {
+        return Err(-9); // EBADF
+    };
+    if !conn.rx_buf.is_empty() {
+        let take = conn.rx_buf.len().min(out.len());
+        out[..take].copy_from_slice(&conn.rx_buf[..take]);
+        conn.rx_buf.drain(..take);
+        return Ok(take);
+    }
+    if conn.peer_fin || matches!(conn.state, TcpState::Closed | TcpState::Reset) {
+        return Ok(0);
+    }
+    Err(EAGAIN)
+}
+
+/// Write response bytes over a connected socket in `tcp_pool` with MSS segmentation + ACK wait.
+#[cfg(not(test))]
+pub(crate) fn tcp_sock_write(id: usize, data: &[u8]) -> Result<usize, i64> {
+    if data.len() > MAX_HTTP_RESPONSE {
+        return Err(EINVAL);
+    }
+    let local_mac = virtio_net::mac_address()?;
+    let mut stack = NET_STATE.lock();
+    let (local_port, remote_ip, remote_port, dst_mac) =
+        match stack.tcp_pool.get(id).and_then(|s| s.as_ref()) {
+            Some(c) if c.state == TcpState::Established => {
+                (c.local_port, c.remote_ip, c.remote_port, c.dst_mac)
+            }
+            _ => return Err(EIO),
+        };
+    for chunk in data.chunks(TCP_MSS) {
+        let (seg_seq, seg_ack, expected_ack) = {
+            let conn = stack.tcp_pool[id].as_mut().expect("active pool sock");
+            let s = conn.snd_nxt;
+            conn.snd_nxt = conn.snd_nxt.wrapping_add(chunk.len() as u32);
+            (s, conn.rcv_nxt, conn.snd_nxt)
+        };
+        let mut acked = false;
+        for _ in 0..3u8 {
+            let ip_id = stack.next_ip_id();
+            let frame = build_tcp_frame(
+                local_mac,
+                dst_mac,
+                LOCAL_IP,
+                remote_ip,
+                ip_id,
+                local_port,
+                remote_port,
+                seg_seq,
+                seg_ack,
+                TCP_PSH | TCP_ACK,
+                chunk,
+            );
+            virtio_net::send_frame(&frame)?;
+            let deadline = interrupts::ticks() + 60;
+            while interrupts::ticks() < deadline {
+                drain_rx(&mut stack, local_mac)?;
+                match stack.tcp_pool[id].as_ref() {
+                    Some(c) if c.state == TcpState::Reset => return Err(EIO),
+                    Some(c) if (c.snd_una.wrapping_sub(expected_ack) as i32) >= 0 => {
+                        acked = true;
+                        break;
+                    }
+                    _ => {}
+                }
+                core::hint::spin_loop();
+            }
+            if acked {
+                break;
+            }
+        }
+        if !acked {
+            return Err(ETIMEDOUT);
+        }
+    }
+    Ok(data.len())
+}
+
+/// Close a socket slot in `tcp_pool` (active FIN|ACK close if Established, then free slot).
+#[cfg(not(test))]
+pub(crate) fn tcp_sock_close(id: usize) -> Result<(), i64> {
+    let Ok(local_mac) = virtio_net::mac_address() else {
+        return Ok(());
+    };
+    let mut stack = NET_STATE.lock();
+    let Some(slot) = stack.tcp_pool.get_mut(id) else {
+        return Ok(());
+    };
+    if let Some(conn) = slot.as_mut() {
+        if conn.state == TcpState::Established {
+            let (local_port, remote_ip, remote_port, dst_mac) = (
+                conn.local_port,
+                conn.remote_ip,
+                conn.remote_port,
+                conn.dst_mac,
+            );
+            let fin_seq = conn.snd_nxt;
+            conn.snd_nxt = conn.snd_nxt.wrapping_add(1);
+            let fin_ack = conn.rcv_nxt;
+            conn.state = TcpState::FinWait1;
+            let ip_id = stack.next_ip_id();
+            let fin_frame = build_tcp_frame(
+                local_mac,
+                dst_mac,
+                LOCAL_IP,
+                remote_ip,
+                ip_id,
+                local_port,
+                remote_port,
+                fin_seq,
+                fin_ack,
+                TCP_FIN | TCP_ACK,
+                &[],
+            );
+            let _ = virtio_net::send_frame(&fin_frame);
+            let deadline = interrupts::ticks() + 40;
+            while interrupts::ticks() < deadline {
+                let _ = drain_rx(&mut stack, local_mac);
+                if matches!(
+                    stack.tcp_pool[id].as_ref().map(|c| c.state),
+                    Some(TcpState::Closed | TcpState::Reset)
+                ) {
+                    break;
+                }
+                core::hint::spin_loop();
+            }
+        }
+    }
+    stack.tcp_pool[id] = None;
+    writeln!(Serial, "net: sock close id={id}").ok();
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1449,6 +1800,8 @@ mod tests {
             state: TcpState::SynSent,
             server_mode: false,
             peer_fin: false,
+            parent_listen: None,
+            accepted: true,
             snd_una: isn,
             snd_nxt: isn + 1,
             rcv_nxt: 0,
@@ -1536,6 +1889,8 @@ mod tests {
             state: TcpState::Listen,
             server_mode: true,
             peer_fin: false,
+            parent_listen: None,
+            accepted: true,
             snd_una: server_isn,
             snd_nxt: server_isn,
             rcv_nxt: 0,
@@ -1623,5 +1978,101 @@ mod tests {
             .expect("server final ACK");
         assert_eq!(stack.tcp.as_ref().unwrap().state, TcpState::Closed);
         assert_eq!(final_ack[ETH_HEADER_LEN + IPV4_HEADER_LEN + 13], TCP_ACK);
+    }
+
+    #[test]
+    fn tcp_multi_connection_pool_interleaved_clients() {
+        let local_mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+        let gw_mac = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02];
+        let mut stack = NetStack::new();
+        stack.tcp_pool[0] = Some(TcpConn {
+            local_port: 8080,
+            remote_ip: [0; 4],
+            remote_port: 0,
+            dst_mac: [0; 6],
+            state: TcpState::Listen,
+            server_mode: true,
+            peer_fin: false,
+            parent_listen: None,
+            accepted: true,
+            snd_una: 0,
+            snd_nxt: 0,
+            rcv_nxt: 0,
+            rx_buf: Vec::new(),
+        });
+
+        // Two simultaneous clients send SYN before either finishes handshake!
+        let syn1 = build_tcp_frame(
+            gw_mac,
+            local_mac,
+            GATEWAY_IP,
+            LOCAL_IP,
+            1,
+            50001,
+            8080,
+            100,
+            0,
+            TCP_SYN,
+            &[],
+        );
+        let syn2 = build_tcp_frame(
+            gw_mac,
+            local_mac,
+            GATEWAY_IP,
+            LOCAL_IP,
+            2,
+            50002,
+            8080,
+            200,
+            0,
+            TCP_SYN,
+            &[],
+        );
+        assert!(stack.ingest_frame(local_mac, &syn1).is_some());
+        assert!(stack.ingest_frame(local_mac, &syn2).is_some());
+        assert_eq!(stack.tcp_pool[1].as_ref().unwrap().state, TcpState::SynRcvd);
+        assert_eq!(stack.tcp_pool[2].as_ref().unwrap().state, TcpState::SynRcvd);
+
+        // Interleaved ACKs + HTTP requests
+        let isn1 = stack.tcp_pool[1].as_ref().unwrap().snd_nxt;
+        let isn2 = stack.tcp_pool[2].as_ref().unwrap().snd_nxt;
+        let req2 = build_tcp_frame(
+            gw_mac,
+            local_mac,
+            GATEWAY_IP,
+            LOCAL_IP,
+            3,
+            50002,
+            8080,
+            201,
+            isn2,
+            TCP_PSH | TCP_ACK,
+            b"GET /c2\r\n\r\n",
+        );
+        let req1 = build_tcp_frame(
+            gw_mac,
+            local_mac,
+            GATEWAY_IP,
+            LOCAL_IP,
+            4,
+            50001,
+            8080,
+            101,
+            isn1,
+            TCP_PSH | TCP_ACK,
+            b"GET /c1\r\n\r\n",
+        );
+        assert!(stack.ingest_frame(local_mac, &req2).is_some());
+        assert!(stack.ingest_frame(local_mac, &req1).is_some());
+        assert_eq!(
+            stack.tcp_pool[1].as_ref().unwrap().rx_buf,
+            b"GET /c1\r\n\r\n"
+        );
+        assert_eq!(
+            stack.tcp_pool[2].as_ref().unwrap().rx_buf,
+            b"GET /c2\r\n\r\n"
+        );
+        assert_eq!(stack.tcp_pool[1].as_ref().unwrap().parent_listen, Some(0));
+        assert!(!stack.tcp_pool[1].as_ref().unwrap().accepted);
     }
 }
