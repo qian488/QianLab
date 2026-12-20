@@ -1,0 +1,82 @@
+<!doctype html>
+<html lang="zh-CN">
+  <head>
+    <meta charset="utf-8" />
+    <meta name="viewport" content="width=device-width, initial-scale=1" />
+    <title>QianOS Live · 浏览器交互式 800×600 工作站</title>
+    <link rel="stylesheet" href="./styles.css" />
+  </head>
+  <body>
+    <main class="shell">
+      <header class="topbar">
+        <div>
+          <div class="eyebrow">QIANOS R1–R37 · LIVE WASM COMPILER/VM + 800×600 DESKTOP</div>
+          <h1>QianOS Live 交互式工作站</h1>
+          <p class="lede">
+            免安装直接在浏览器体验 QianOS 800×600 可拖拽图形桌面与 <code>/bin/sh</code> 终端：内置真实 Rust
+            <code>qian-frontend</code> + <code>qian-vm</code> WebAssembly 引擎，支持现场编写、编译并运行 <code>.qian</code> 卡带。
+          </p>
+        </div>
+        <div class="actions">
+          <a class="nav-link" href="../kernel-lab/">Kernel Lab 2.0</a>
+          <a class="nav-link" href="../player/">离线卡带播放器</a>
+        </div>
+      </header>
+
+      <section class="workspace">
+        <div class="desktop-panel">
+          <div class="panel-head">
+            <strong>800×600 图形桌面合成器（鼠标可拖拽窗口标题栏 · 点击切换焦点）</strong>
+            <span id="desktopStatus" class="pill mono">WASM 加载中...</span>
+          </div>
+          <canvas id="desktopCanvas" width="800" height="600" aria-label="QianOS 800x600 交互图形桌面"></canvas>
+          <div class="quick-bar">
+            <button data-cmd="uefi">查看 UEFI+ACPI 引导</button>
+            <button data-cmd="qianc">WASM 现场编译并运行</button>
+            <button data-cmd="aslr">ASLR + rlimit 演示</button>
+            <button data-cmd="dns qianos.lab">RFC 1035 DNS 解析</button>
+            <button data-cmd="reset-win">重置窗口布局</button>
+          </div>
+        </div>
+
+        <div class="terminal-panel">
+          <div class="panel-head">
+            <strong>Ring-3 <code>/bin/sh</code> 交互终端 &amp; 源码编辑器</strong>
+            <span id="wasmBadge" class="pill mono">READY</span>
+          </div>
+
+          <div class="editor-box">
+            <label for="sourceInput" class="mono muted">/disk/src/app.qian（点击“编译并运行”或终端输入 <code>qianc</code>）</label>
+            <textarea id="sourceInput" class="mono" rows="6" spellcheck="false">let wave = 0;
+while wave < 4 {
+  screen(1);
+  pixel(4 + wave * 6, 8, 14);
+  pixel(5 + wave * 6, 8, 10);
+  pixel(16, 10, 15);
+  present();
+  wave = wave + 1;
+}
+print(2204327);</textarea>
+            <div class="editor-actions">
+              <button id="compileRunBtn" class="primary">编译并在桌面窗口运行 (/bin/qianc + /bin/vm)</button>
+              <button id="loadCometBtn">载入示例动画</button>
+            </div>
+          </div>
+
+          <pre id="termOutput" class="term-out mono" aria-live="polite"></pre>
+
+          <form id="termForm" class="term-form">
+            <span class="prompt mono">qian&gt;</span>
+            <input id="termInput" class="mono" type="text" placeholder="输入 help / uname / uefi / ls / qianc / dns qianos.lab ..." autocomplete="off" />
+            <button type="submit">执行</button>
+          </form>
+        </div>
+      </section>
+
+      <footer class="footer mono">
+        <span>本地真机运行：<code>python os/build.py desktop --release</code> · <code>python os/build.py distro --release</code> · <code>python os/build.py uefi-test --release</code></span>
+      </footer>
+    </main>
+    <script type="module" src="./app.js"></script>
+  </body>
+</html>

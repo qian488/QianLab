@@ -190,9 +190,9 @@ jobs:
       - run: cargo clippy --manifest-path os/uefi-boot/Cargo.toml --target x86_64-unknown-uefi --target-dir os/target/uefi -- -D warnings
       - run: python os/build.py uefi-test
       - run: python os/build.py uefi-test --release
-      - name: Run QianOS 1.0/2.0 & R14-R34 modern subsystem suites
+      - name: Run QianOS 1.0/2.0 & R14-R36 modern subsystem suites
         run: |
-          for lab in computer virtio-blk virtio-net net-boot tcp-http httpd smp-httpd qfs smp-qfs buddy-signal reactor dynlink selfhost native-opt distro hw-modern bootstrap security-net; do
+          for lab in computer virtio-blk virtio-net net-boot tcp-http httpd smp-httpd qfs smp-qfs buddy-signal reactor dynlink selfhost native-opt distro hw-modern bootstrap security-net desktop; do
             python os/build.py "${lab}-test"
             python os/build.py "${lab}-test" --release
           done
@@ -230,6 +230,7 @@ jobs:
             os/target/hw-modern/
             os/target/bootstrap/
             os/target/security-net/
+            os/target/desktop/
             os/target/uefi/
             os/target/replay/
             target/lantern.qbc

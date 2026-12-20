@@ -16,14 +16,14 @@
         │         ├─▶ 宿主机/裸机原生 x86-64 ELF64 (QEMU RDTSC 实测 3.25× 提速)
         │         └─▶ QianOS Ring-3 机内自举编译器 `/bin/qiancc` (免 NASM/ld 直接输出 ELF64)
         │
-        └─▶ QianOS (bare-metal x86-64 SMP Rust 内核, BIOS 两阶段高内存引导 `0x100000..0x1e0000`)
-                  ├─▶ 1–4 vCPU 独立调度 · 逐核就绪队列 · IOAPIC/LAPIC · TLB Shootdown
+        └─▶ QianOS (bare-metal x86-64 SMP Rust 内核, BIOS + UEFI OVMF 双固件统一引导 `0x100000`)
+                  ├─▶ 1–4 vCPU 独立调度 · ACPI 2.0 XSDT/MADT · IOAPIC/LAPIC · TLB Shootdown
                   ├─▶ 按需分页 · fork COW · Swap · Clock/FIFO 淘汰 · Order 0–8 Buddy + 256B Slab
                   ├─▶ 统一 VFS · QianFS v2 (136 KiB 一级间接块 + CRC32 Redo 日志崩溃恢复)
-                  ├─▶ Legacy PCI VirtIO-Blk / VirtIO-Net (PCI IRQ 中断驱动) · BGA 800×600 线性帧缓冲
-                  ├─▶ 内核网络栈 (ARP/IPv4/ICMP/UDP/RFC 793 TCP + AIMD 滑动窗口) · `poll()` / `epoll`
-                  ├─▶ ELF64 动态链接器 (`dlopen`/`dlsym` 共享 RX 物理帧) · POSIX 信号 + Ctrl-C
-                  └─▶ Ring-3 用户态系统 (`/bin/sh` · `/bin/httpd` · `/bin/reactor` · `/bin/qianc` · `/bin/qiancc`)
+                  ├─▶ VirtIO-Blk/Net (PCI IRQ 中断) · BGA 800×600 交互桌面 + PS/2 鼠标/键盘
+                  ├─▶ 内核网络栈 (ARP/IPv4/ICMP/UDP/DNS/TCP + AIMD 多包窗口) · `poll()` / `epoll`
+                  ├─▶ ELF64 动态链接器 (`dlopen` ASLR + 共享 RX 帧) · POSIX 信号 + `rlimit` 配额
+                  └─▶ Ring-3 用户态系统 (`/bin/sh` · `/bin/desktop` · `/bin/httpd` · `/bin/qianc` · `/bin/qiancc`)
 ```
 
 ---
@@ -38,8 +38,9 @@ npm ci --prefix web
 npm start --prefix web
 ```
 
+- **QianOS Live 交互式工作站**：打开 <http://127.0.0.1:5173/web/os-live/> 直接在浏览器拖拽 800×600 图形窗口、输入 `/bin/sh` 命令，并用内置真实 Rust `qian_wasm.wasm` 编译器与 VM 现场编译运行 `.qian` 卡带。
 - **Web Playground**：打开 <http://127.0.0.1:5173/web/playground/> 试玩《灯径》《星匣》《彗阵》，单步查看 VM 指令/栈变化、逐帧反查源码像素与导出 `.qcart`。
-- **Kernel Lab 2.0**：打开 <http://127.0.0.1:5173/web/kernel-lab/> 交互回放 10 组真实 QEMU Release 内核轨迹（双核 SMP 锁拆分泳道、3 MiB 内存压力换页、QianFS 256 扇区崩溃恢复热力图、VirtIO-Blk/Net DMA 协议栈、TCP/HTTP 状态机、Buddy+Slab 交互沙盒、R11–R26 RDTSC 火焰图与实时 SSE 串口遥测桥）。
+- **Kernel Lab 2.0**：打开 <http://127.0.0.1:5173/web/kernel-lab/> 交互回放 10 组真实 QEMU Release 内核轨迹（双核 SMP 锁拆分泳道、3 MiB 内存压力换页、QianFS 256 扇区崩溃恢复热力图、VirtIO-Blk/Net DMA 协议栈、TCP/HTTP 状态机、Buddy+Slab 交互沙盒、R11–R37 RDTSC 火焰图与实时 SSE 串口遥测桥）。
 
 ### 2. 零后端静态门户（WASM 离线游戏机 + Kernel Lab 2.0）
 
@@ -68,8 +69,14 @@ rustup component add llvm-tools
 # 启动 QianOS 1.0 微型计算机（图形菜单 + 持久化存档 + 原生 ELF）
 python os/build.py computer --release
 
+# 启动 QianOS 800×600 PS/2 鼠标/键盘交互式图形桌面
+python os/build.py desktop --release
+
 # 启动一体化 QianOS 发行版（2-CPU SMP + QianFS + /bin/sh + /bin/qianc + /bin/httpd）
 python os/build.py distro --release
+
+# 在 Tianocore OVMF 上执行 UEFI → 主内核链式引导验收
+python os/build.py uefi-test --release
 
 # 直接在裸机 VGA 上运行《灯径》卡带
 python os/build.py run --cartridge examples/lantern.qian --release
@@ -77,7 +84,7 @@ python os/build.py run --cartridge examples/lantern.qian --release
 
 ---
 
-## 核心技术里程碑（R1–R31）
+## 核心技术里程碑（R1–R37）
 
 | 阶段 | 核心能力 | 关键验收命令 |
 | --- | --- | --- |
@@ -88,7 +95,8 @@ python os/build.py run --cartridge examples/lantern.qian --release
 | **内核 TCP/HTTP 服务 (R20–R22)** | RFC 793 客户端/服务端 TCP、多 MSS 分片与重组、HTTP/1.0 客户端、Ring-3 `/bin/httpd`（静态文件 + `/api/status` & `/api/files` JSON）、2-CPU SMP 锁外网络+存储并发 | `python os/build.py tcp-http-test --release` · `httpd-test` · `smp-httpd-test` |
 | **现代 OS 深水区 (R23–R25)** | Order 0–8 Buddy + 256B Slab 分配器、POSIX 信号（`sigaction`/`sigreturn`/Ctrl-C `SIGINT`）、PCI IRQ 硬件中断 VirtIO + 6 槽 `poll()` Socket Reactor、ELF64 `ET_DYN` 动态链接器（共享只读 RX 物理帧） | `python os/build.py buddy-signal-test --release` · `reactor-test` · `dynlink-test` |
 | **自托管编译与优化 (R26–R27)** | `qian-frontend` 全面 `no_std` 化、Ring-3 机内编译器 `/bin/qianc`、`qian native --opt`（SSA+寄存器分配实测 **3.25×** RDTSC 提速）、Kernel Lab 2.0（10 大视图 + SSE 实时 QEMU 桥） | `python os/build.py selfhost-test --release` · `native-opt-test` · `npm run test:e2e --prefix web` |
-| **发行版、硬件跃迁与原生自举 (R28–R34)** | 一体化 2-CPU 发行版（`POST /api/compile`）、ACPI RSDP/MADT 动态发现与零依赖 UEFI (OVMF) 引导、IOAPIC + BGA 800×600 双窗合成器、`epoll` + DNS + 多包在途窗口 TCP、ASLR 与 `rlimit` 配额、统一 `qian-codegen`（`rbx`/`r15` 寄存器分配 + 免 NASM/ld 直出 Linux/QianOS ELF64） | `python os/build.py distro-test --release` · `hw-modern-test` · `uefi-test` · `bootstrap-test` · `security-net-test` |
+| **发行版、硬件跃迁与原生自举 (R28–R34)** | 一体化 2-CPU 发行版（`POST /api/compile`）、ACPI RSDP/MADT 动态发现与零依赖 UEFI (OVMF) 引导、IOAPIC + BGA 800×600 双窗合成器、`epoll` + DNS + 多包在途窗口 TCP、ASLR 与 `rlimit` 配额、统一 `qian-codegen`（`rbx`/`r15` 寄存器分配 + 免 NASM/ld 直出 Linux/QianOS ELF64） | `python os/build.py distro-test --release` · `hw-modern-test` · `bootstrap-test` · `security-net-test` |
+| **双固件闭环与交互视觉展示 (R35–R37)** | 同一份主内核原生支持 BIOS MBR 与 Tianocore OVMF UEFI 双固件链式引导（E820+ACPI 2.0 XSDT+IOAPIC+Ring-3 `/bin/init`，`14363/14363`）；PS/2 鼠标 IRQ 12 + 8×8 点阵字体 + Z-Order 可拖拽 800×600 图形桌面 `/bin/desktop`；浏览器零安装 QianOS Live WASM 工作站 (`web/os-live/`) 与三入口静态门户 | `python os/build.py uefi-test --release` · `desktop-test --release` · `npm run test:e2e --prefix web` |
 
 ---
 
@@ -109,8 +117,9 @@ os/
 web/
   playground/         实时调试 Playground（WebGL + 游戏机）
   player/             离线 PWA / WebAssembly 独立播放器
+  os-live/            QianOS Live 浏览器 800×600 交互式工作站（真实 Rust WASM 引擎）
   kernel-lab/         QianOS Kernel Lab 2.0（10 大交互可视化视图）
-  portal/             静态门户首页（GitHub Pages 入口）
+  portal/             三入口静态门户首页（GitHub Pages 入口）
 examples/             现代 Qian 示例游戏（《灯径》《星匣》《彗阵》）与创作模板
 docs/                 产品规范、底层学习路线、实验设计与 R14–R31 架构文档
 spec/                 CLI、卡带、语言与协议契约

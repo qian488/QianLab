@@ -129,6 +129,10 @@ def main():
     kernel_lab_src = WEB / "kernel-lab"
     if kernel_lab_src.is_dir():
         copytree(kernel_lab_src, WEB / "dist" / "kernel-lab", dirs_exist_ok=True)
+    os_live_src = WEB / "os-live"
+    if os_live_src.is_dir():
+        copytree(os_live_src, WEB / "dist" / "os-live", dirs_exist_ok=True)
+        copy2(WASM, WEB / "dist" / "os-live" / "qian_wasm.wasm")
     portal_index = WEB / "portal" / "index.html"
     if portal_index.is_file():
         copy2(portal_index, WEB / "dist" / "index.html")

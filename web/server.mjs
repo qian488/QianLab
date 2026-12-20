@@ -37,6 +37,11 @@ const routes = new Map([
   ["/web/kernel-lab/parser.js", ["kernel-lab/parser.js", "text/javascript"]],
   ["/web/kernel-lab/sandbox.js", ["kernel-lab/sandbox.js", "text/javascript"]],
   ["/web/kernel-lab/data/traces.json", ["kernel-lab/data/traces.json", "application/json"]],
+  ["/web/os-live/", ["os-live/index.html", "text/html"]],
+  ["/web/os-live/styles.css", ["os-live/styles.css", "text/css"]],
+  ["/web/os-live/app.js", ["os-live/app.js", "text/javascript"]],
+  ["/web/os-live/qian_wasm.wasm", ["dist/player/qian_wasm.wasm", "application/wasm"]],
+  ["/web/player/qian_wasm.wasm", ["dist/player/qian_wasm.wasm", "application/wasm"]],
   ["/web/README.md", ["README.md", "text/plain"]],
 ]);
 

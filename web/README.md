@@ -30,9 +30,11 @@ npm start --prefix web
 - 点绘制记录里的像素坐标，在画面上定位。暂停时也可以直接点游戏画面里的像素，查看本帧最后一次给它着色的源码。选择最近的帧可以查看当时的画面和执行记录，点击 **返回实时画面** 回到当前运行位置。
 - 编辑脚本、切换示例或重置会开始新的记录。每次最多保留 24 条记录。较长的一次执行达到记录上限时，界面会提示截断。 [调试事件字段](../spec/cli.md#调试会话)
 
-## 独立播放器与内核可视化实验台
+## 独立播放器、QianOS Live 工作站与内核可视化实验台
 
-构建后的 `web/dist/player/` 可从静态 HTTPS 或 localhost 打开。WebAssembly 在浏览器内编译和执行游戏，支持 `.qian`、`.qbc` 和 `.qcart`，并附带离线作品目录。首次加载完成后出现「可离线游玩」，随后可断网刷新并导入本地卡带。下载按钮生成可分享的 `.qcart`。 [构建命令](../README.md#分发独立播放器) · [卡带格式](../spec/console.md#卡带清单)
+构建后的 `web/dist/` 包含三入口静态门户（`index.html`）：
+- **QianOS Live 交互式工作站**（<http://127.0.0.1:5173/web/os-live/> 或 `web/dist/os-live/`）：在浏览器内直接提供可拖拽、可切换 Z-Order 焦点的 800×600 图形桌面、交互式 `/bin/sh` 终端与源码编辑器，并直接调用真实 Rust `qian_wasm.wasm`（`qian-frontend` + `qian-vm`）现场将 `.qian` 编译为 QBC 字节码并在 32×20 桌面卡带窗口中渲染运行（注：未采用 `v86`，因 `v86` 仅模拟 32 位 x86，而 QianOS 为纯 64 位 x86-64 长模式内核）。
+- **独立卡带播放器**（`web/dist/player/`）：可从静态 HTTPS 或 localhost 打开，WebAssembly 在浏览器内编译和执行游戏，支持 `.qian`、`.qbc` 和 `.qcart`，并附带离线作品目录与 PWA 断网游玩。 [构建命令](../README.md#2-零后端静态门户wasm-离线游戏机--kernel-lab-20) · [卡带格式](../spec/console.md#卡带清单)
 
 访问 <http://127.0.0.1:5173/web/kernel-lab/>（或静态包 `web/dist/kernel-lab/`）可打开 **QianOS Kernel Lab 交互式内核可视化实验台**。页面内置由 `python os/export_kernel_traces.py` 从真实 QEMU Release 日志与磁盘快照导出的 10 组交互演示：
 1. **多核 SMP 与锁拆分泳道**：回放 R15 双核锁外存储、R22 双核 HTTP+QianFS 并发、R11/R12 TLB Shootdown IPI/ACK 与同根 COW 竞态，并支持点击「导入 QEMU 日志」实时加载任意本地 `os/target/*/*.log`；

@@ -1338,7 +1338,9 @@ def build_modern_milestones():
     ioapic_line = next((l for l in hw_lines if l.startswith("ioapic: routed ")), "")
     lfb_line = next((l for l in hw_lines if l.startswith("lfb: bga ")), "")
     qiancc_line = next((l for l in boot_lines if l.startswith("qiancc: native-elf ")), "")
-    uefi_acpi = next((l for l in uefi_lines if l.startswith("uefi: acpi ")), "")
+    uefi_acpi = next((l for l in uefi_lines if l.startswith("acpi: madt ")), "")
+    desktop_lines = read_lines(OS_TARGET / "desktop" / "release" / "serial.log")
+    desktop_complete = next((l for l in desktop_lines if l.startswith("desktop: complete ")), "")
     dns_line = next((l for l in sec_lines if l.startswith("net: dns resolved ")), "")
     bench_path = OS_TARGET / "native-opt" / "release" / "bench.json"
     native_bench = json.loads(bench_path.read_text(encoding="utf-8")) if bench_path.is_file() else {
@@ -1438,17 +1440,24 @@ def build_modern_milestones():
             "pages": "7645 → 7645",
         },
         {
-            "tag": "R33 · 现代固件",
-            "title": "ACPI RSDP/MADT & UEFI (OVMF) 引导",
-            "metrics": uefi_acpi or "uefi: acpi lapic=0xfee00000 ioapic=0xfec00000 pit_gsi=2 cpus=2",
-            "detail": "告别硬编码地址：内核动态解析 ACPI RSDP/RSDT/MADT；零依赖 64 位 UEFI Bootloader 在 Tianocore OVMF 实测 1280×800 GOP 帧缓冲、ACPI 2.0 XSDT 与 ExitBootServices。",
-            "pages": "OVMF 2-CPU",
+            "tag": "R33 / R35 · 双固件引导",
+            "title": "UEFI (OVMF) → 主内核链式引导 & ACPI 2.0",
+            "metrics": uefi_acpi or "acpi: madt rev=2 lapic=0xfee00000 ioapic=0xfec00000 id=0 pit_gsi=2 cpus=2",
+            "detail": "同一份 qian-kernel-lab 主内核二进制原生兼容 BIOS MBR 与 Tianocore OVMF UEFI 双固件：BOOTX64.EFI 完成 GOP 1280×800、ExitBootServices 与 E820/RSDP 交接并直启 Ring-3 /bin/init。",
+            "pages": "14363 → 14363",
         },
         {
             "tag": "R34 · 安全与网络",
             "title": "ASLR · rlimit · RFC 1035 DNS · 窗口 TCP",
             "metrics": f"{dns_line or 'net: dns resolved name=qianos.lab ip=10.0.2.99'} · sigxcpu=152 · in_flight>=2",
             "detail": "硬件 RDTSC+SplitMix64 ASLR 随机化 dlopen 基址；RLIMIT_AS 拒绝越界映射、RLIMIT_CPU 触发 SIGXCPU(152)；UDP DNS 解析与多包在途滑动窗口 TCP。",
+            "pages": "7648 → 7648",
+        },
+        {
+            "tag": "R36–R37 · 交互桌面与在线工作站",
+            "title": "PS/2 鼠标 800×600 图形桌面 & QianOS Live",
+            "metrics": desktop_complete or "desktop: complete pkts=14 drags=5 keys=3 focused=1 term_x=44 game_x=500",
+            "detail": "内核 IRQ 12 PS/2 鼠标驱动 + 8×8 点阵字体 + Z-Order 可拖拽多窗口合成器（QMP 真实鼠标拖拽与像素 Diff 验真），配套浏览器零安装 WASM 交互工作站 web/os-live/。",
             "pages": "7648 → 7648",
         },
     ]

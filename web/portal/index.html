@@ -30,7 +30,7 @@
       .eyebrow { color: var(--accent); font-size: 12px; font-weight: 700; letter-spacing: .12em; }
       h1 { margin: 0; font-size: clamp(28px, 4vw, 42px); }
       .lede { margin: 0; color: var(--muted); line-height: 1.65; max-width: 72ch; }
-      .cards { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 18px; }
+      .cards { display: grid; grid-template-columns: repeat(3, minmax(0, 1fr)); gap: 18px; }
       .card {
         display: grid;
         gap: 12px;
@@ -79,6 +79,16 @@
       </header>
 
       <section class="cards">
+        <a class="card" href="./os-live/">
+          <span class="tag">免安装浏览器实操 · 800×600 桌面 + WASM 编译器</span>
+          <h2>QianOS Live 工作站</h2>
+          <p>
+            直接在浏览器拖拽 800×600 双窗图形桌面、操作 <code>/bin/sh</code> 终端，并使用真实 Rust WASM
+            前端与虚拟机现场编译运行 <code>.qian</code> 程序。
+          </p>
+          <span class="cta">立即启动 QianOS Live →</span>
+        </a>
+
         <a class="card" href="./kernel-lab/">
           <span class="tag">10 大交互视图 · 真实 QEMU Release 数据</span>
           <h2>QianOS Kernel Lab 2.0</h2>
