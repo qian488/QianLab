@@ -9997,7 +9997,7 @@
         {
           "id": 1,
           "port": 8080,
-          "src": "10.0.2.2:53460",
+          "src": "10.0.2.2:56287",
           "dst": "10.0.2.15:8080",
           "method": "GET",
           "path": "/",
@@ -10026,8 +10026,8 @@
               "state": "SYN_RCVD",
               "sent": 0,
               "total": 0,
-              "label": "收到宿主机客户端 SYN (10.0.2.2:53460 seq=64001) → SYN_RCVD",
-              "raw": "net: tcp-srv rx flags=SYN seq=64001 src=10.0.2.2:53460 dst=10.0.2.15:8080 state=SYN_RCVD"
+              "label": "收到宿主机客户端 SYN (10.0.2.2:56287 seq=64001) → SYN_RCVD",
+              "raw": "net: tcp-srv rx flags=SYN seq=64001 src=10.0.2.2:56287 dst=10.0.2.15:8080 state=SYN_RCVD"
             },
             {
               "step": 3,
@@ -10122,7 +10122,7 @@
         {
           "id": 2,
           "port": 8080,
-          "src": "10.0.2.2:53461",
+          "src": "10.0.2.2:56288",
           "dst": "10.0.2.15:8080",
           "method": "GET",
           "path": "/comet.qbc",
@@ -10151,8 +10151,8 @@
               "state": "SYN_RCVD",
               "sent": 0,
               "total": 0,
-              "label": "收到宿主机客户端 SYN (10.0.2.2:53461 seq=128001) → SYN_RCVD",
-              "raw": "net: tcp-srv rx flags=SYN seq=128001 src=10.0.2.2:53461 dst=10.0.2.15:8080 state=SYN_RCVD"
+              "label": "收到宿主机客户端 SYN (10.0.2.2:56288 seq=128001) → SYN_RCVD",
+              "raw": "net: tcp-srv rx flags=SYN seq=128001 src=10.0.2.2:56288 dst=10.0.2.15:8080 state=SYN_RCVD"
             },
             {
               "step": 3,
@@ -10280,7 +10280,7 @@
         {
           "id": 3,
           "port": 8080,
-          "src": "10.0.2.2:53468",
+          "src": "10.0.2.2:56290",
           "dst": "10.0.2.15:8080",
           "method": "GET",
           "path": "/missing.txt",
@@ -10309,8 +10309,8 @@
               "state": "SYN_RCVD",
               "sent": 0,
               "total": 0,
-              "label": "收到宿主机客户端 SYN (10.0.2.2:53468 seq=960001) → SYN_RCVD",
-              "raw": "net: tcp-srv rx flags=SYN seq=960001 src=10.0.2.2:53468 dst=10.0.2.15:8080 state=SYN_RCVD"
+              "label": "收到宿主机客户端 SYN (10.0.2.2:56290 seq=960001) → SYN_RCVD",
+              "raw": "net: tcp-srv rx flags=SYN seq=960001 src=10.0.2.2:56290 dst=10.0.2.15:8080 state=SYN_RCVD"
             },
             {
               "step": 3,
@@ -10425,17 +10425,17 @@
         "sh: mount format=1 result=0",
         "sh: cp src=/www/index.html dest=/disk/www/index.html bytes=243",
         "sh: cp src=/www/comet.qbc dest=/disk/www/comet.qbc bytes=5012",
-        "process: fork parent=1 pid=2 shared=19 pages-before=7621 pages-after=7616",
-        "exception: vector=14 error=0x7 rip=0x40005033 cr2=0x4000fdc0",
-        "cow: write pid=2 address=0x4000f000 mode=copy pages-before=7616 pages-after=7615",
-        "exception: vector=14 error=0x7 rip=0x40005024 cr2=0x4000fdc0",
-        "cow: write pid=1 address=0x4000f000 mode=reuse pages-before=7615 pages-after=7615",
-        "process: exec pid=2 path=/bin/httpd argc=2 old-root=0x218000 new-root=0x21e000 pages-before=7615 pages-after=7594",
+        "process: fork parent=1 pid=2 shared=20 pages-before=7620 pages-after=7615",
+        "exception: vector=14 error=0x7 rip=0x40005033 cr2=0x40010dc0",
+        "cow: write pid=2 address=0x40010000 mode=copy pages-before=7615 pages-after=7614",
+        "exception: vector=14 error=0x7 rip=0x40005024 cr2=0x40010dc0",
+        "cow: write pid=1 address=0x40010000 mode=reuse pages-before=7614 pages-after=7614",
+        "process: exec pid=2 path=/bin/httpd argc=2 old-root=0x219000 new-root=0x21f000 pages-before=7614 pages-after=7592",
         "process: wait parent=1 pid=2 blocked",
         "virtio-net: pci slot=4 fn=0 io=0xc080 rxq=256 txq=256 mac=52:54:00:12:34:56",
         "httpd: listening port=8080 root=/disk/www max=3",
         "net: tcp-srv listen port=8080 state=LISTEN",
-        "net: tcp-srv rx flags=SYN seq=64001 src=10.0.2.2:53460 dst=10.0.2.15:8080 state=SYN_RCVD",
+        "net: tcp-srv rx flags=SYN seq=64001 src=10.0.2.2:56287 dst=10.0.2.15:8080 state=SYN_RCVD",
         "net: tcp-srv tx flags=SYN|ACK seq=1900979216 ack=64002 state=SYN_RCVD",
         "net: tcp-srv rx flags=ACK seq=64002 ack=1900979217 state=ESTABLISHED",
         "net: tcp-srv rx flags=PSH|ACK seq=64002 ack=1900979217 len=119 total=119",
@@ -10446,7 +10446,7 @@
         "net: tcp-srv tx flags=ACK seq=1900979586 ack=64122 len=0 state=CLOSED",
         "httpd: served req=1 method=GET path=/ status=200 body=243 hash=69572685",
         "net: tcp-srv listen port=8080 state=LISTEN",
-        "net: tcp-srv rx flags=SYN seq=128001 src=10.0.2.2:53461 dst=10.0.2.15:8080 state=SYN_RCVD",
+        "net: tcp-srv rx flags=SYN seq=128001 src=10.0.2.2:56288 dst=10.0.2.15:8080 state=SYN_RCVD",
         "net: tcp-srv tx flags=SYN|ACK seq=1900979217 ack=128002 state=SYN_RCVD",
         "net: tcp-srv rx flags=ACK seq=128002 ack=1900979218 state=ESTABLISHED",
         "net: tcp-srv rx flags=PSH|ACK seq=128002 ack=1900979218 len=128 total=128",
@@ -10460,7 +10460,7 @@
         "net: tcp-srv tx flags=ACK seq=1900984357 ack=128131 len=0 state=CLOSED",
         "httpd: served req=2 method=GET path=/comet.qbc status=200 body=5012 hash=59217b5a",
         "net: tcp-srv listen port=8080 state=LISTEN",
-        "net: tcp-srv rx flags=SYN seq=960001 src=10.0.2.2:53468 dst=10.0.2.15:8080 state=SYN_RCVD",
+        "net: tcp-srv rx flags=SYN seq=960001 src=10.0.2.2:56290 dst=10.0.2.15:8080 state=SYN_RCVD",
         "net: tcp-srv tx flags=SYN|ACK seq=1900979218 ack=960002 state=SYN_RCVD",
         "net: tcp-srv rx flags=ACK seq=960002 ack=1900979219 state=ESTABLISHED",
         "net: tcp-srv rx flags=PSH|ACK seq=960002 ack=1900979219 len=130 total=130",
@@ -11220,5 +11220,182 @@
         "smp-scale: complete cpus=2 online-mask=0x3 stopped-mask=0x3 pages-before=7643 pages-after=7643"
       ]
     }
+  },
+  "milestones": {
+    "native_bench": {
+      "expected_result": 2204327,
+      "unopt_asm_lines": 402,
+      "opt_asm_lines": 278,
+      "unopt_budget_checks": 52,
+      "opt_budget_checks": 10,
+      "unopt_elf_bytes": 8616,
+      "opt_elf_bytes": 7824,
+      "unopt_tsc": 33957475,
+      "opt_tsc": 10463955,
+      "speedup": 3.25
+    },
+    "flame_rows": [
+      {
+        "group": "R11→R13 RUNTIME 持锁 (TSC/页)",
+        "before_label": "R11 全锁路径",
+        "before_val": 330000000,
+        "after_label": "R13 锁外直写帧",
+        "after_val": 9996000,
+        "delta": "-97.0%",
+        "unit": "TSC"
+      },
+      {
+        "group": "R26 qian native --opt (fib14 + 2100 循环)",
+        "before_label": "未优化栈机 x86-64",
+        "before_val": 33957475,
+        "after_label": "SSA 折叠 + 寄存器分配",
+        "after_val": 10463955,
+        "delta": "3.25× 提速",
+        "unit": "TSC"
+      },
+      {
+        "group": "R26 预算检查指令密度 (基本块合并)",
+        "before_label": "逐指令检查",
+        "before_val": 52,
+        "after_label": "基本块合并检查",
+        "after_val": 10,
+        "delta": "-81%",
+        "unit": "checks"
+      }
+    ],
+    "cards": [
+      {
+        "tag": "R23 · 内存与信号",
+        "title": "Buddy+Slab & POSIX 信号",
+        "metrics": "buddy: complete free_pages=256 order8=1 splits=12 coalesces=12 slabs_reclaimed=2",
+        "detail": "Order 0–8 二进制伙伴分裂/合并 + 256B Slab 回收；SIGUSR1 用户态跳板帧完整恢复全部 GPR + SIGTERM(143) + PS/2 Ctrl-C SIGINT(130)。",
+        "pages": "7648 → 7648"
+      },
+      {
+        "tag": "R24 · 异步网络",
+        "title": "PCI IRQ VirtIO + poll() Reactor",
+        "metrics": "reactor: complete served=3 max_concurrent=3 pci_irqs=20",
+        "detail": "解除 8259 PIC IRQ 9–11 屏蔽触发真实 PCI 硬件中断；6 槽位多连接 TCP 池纳入统一 Socket FD，单进程 poll() 同时服务 3 路宿主机并发连接。",
+        "pages": "7648 → 7648"
+      },
+      {
+        "tag": "R25 · 动态链接",
+        "title": "ELF64 ET_DYN 共享库 libqian.so",
+        "metrics": "shared_rx_frames=2 · DT_RELA relocated",
+        "detail": "独立 CR3 的 PID 1 与 PID 2 共享完全相同的只读代码物理帧，同时各自持有私有可写 .data/.got 重定位页（隔离互不干扰）。",
+        "pages": "7648 → 7648"
+      },
+      {
+        "tag": "R26 · 自托管与优化",
+        "title": "机内编译器 /bin/qianc & native --opt",
+        "metrics": "qianc: compiled src=/disk/src/comet.qian dst=/disk/bin/comet.qbc src_bytes=4113 qbc_bytes=5012 funcs=2",
+        "detail": "全量现代 Qian 前端 no_std 化，在 QianOS 内将 4,113 B《彗阵》源码现场编译落盘运行（hash=d24ada7e）；native --opt 实测 3.25× 提速。",
+        "pages": "7645 → 7645"
+      }
+    ],
+    "buddy_log": [
+      "buddy: coalesce order=4->5 base=0x400000",
+      "buddy: coalesce order=5->6 base=0x400000",
+      "buddy: coalesce order=6->7 base=0x400000",
+      "buddy: coalesce order=7->8 base=0x400000",
+      "buddy: complete free_pages=256 order8=1 splits=12 coalesces=12 slabs_reclaimed=2",
+      "signal: action pid=1 signo=10 handler=0x400051c0",
+      "process: fork parent=1 pid=2 shared=3 pages-before=7640 pages-after=7635",
+      "signal: send from=1 to=2 signo=10",
+      "cow: copyout pid=2 address=0x7ffff000 mode=copy pages-before=7634 pages-after=7634",
+      "signal: deliver pid=2 signo=10 handler=0x400051c0 rip=0x40005147",
+      "exception: vector=14 error=0x7 rip=0x400051c0 cr2=0x40008020",
+      "cow: write pid=2 address=0x40008000 mode=copy pages-before=7634 pages-after=7633",
+      "process: wait parent=1 pid=2 blocked",
+      "signal: return pid=2 rip=0x40005147",
+      "process: exit pid=2 status=42",
+      "process: reap parent=1 pid=2 result=42",
+      "process: fork parent=1 pid=3 shared=3 pages-before=7640 pages-after=7635",
+      "signal: send from=1 to=3 signo=15",
+      "signal: terminate pid=3 signo=15 status=143",
+      "process: exit pid=3 status=143",
+      "process: wait parent=1 pid=3 ready",
+      "process: reap parent=1 pid=3 result=143",
+      "process: fork parent=1 pid=4 shared=3 pages-before=7640 pages-after=7635",
+      "signal-test: awaiting-ctrl-c",
+      "process: wait parent=1 pid=4 blocked",
+      "signal: ctrl-c target_pid=4 signo=2",
+      "signal: terminate pid=4 signo=2 status=130",
+      "process: exit pid=4 status=130",
+      "process: reap parent=1 pid=4 result=130",
+      "process: exit pid=1 status=0",
+      "smp-cleanup: inventory task-slots-before=1 task-slots-after=0 wait-records-before=0 wait-records-after=0 swap-slots-before=0 swap-slots-after=0 swap-pins-before=0 swap-pins-after=0 resident-cache-before=0 resident-cache-after=0",
+      "fs: complete status=0 output=1212 pages=7648"
+    ],
+    "reactor_log": [
+      "net: tcp-srv tx flags=ACK seq=1917756435 ack=128129 len=0 state=ESTABLISHED",
+      "poll: wake pid=1 result=1 tick=37",
+      "net: sock accept listen=0 child=1 remote=10.0.2.2:58583",
+      "net: sock accept listen=0 child=2 remote=10.0.2.2:58584",
+      "net: sock accept listen=0 child=3 remote=10.0.2.2:58585",
+      "net: tcp-srv rx flags=FIN|ACK seq=129 ack=1917756609 state=CLOSED",
+      "net: tcp-srv tx flags=ACK seq=1917756610 ack=130 len=0 state=CLOSED",
+      "net: sock close id=1",
+      "reactor: served req=1 fd=1 path=/client-1 irqs=13",
+      "net: tcp-srv rx flags=ACK seq=64129 ack=1917756612 state=FIN_WAIT_2",
+      "net: tcp-srv rx flags=FIN|ACK seq=64129 ack=1917756612 state=CLOSED",
+      "net: tcp-srv tx flags=ACK seq=1917756612 ack=64130 len=0 state=CLOSED",
+      "net: sock close id=2",
+      "reactor: served req=2 fd=2 path=/client-3 irqs=17",
+      "net: tcp-srv rx flags=ACK seq=128129 ack=1917756613 state=FIN_WAIT_2",
+      "net: tcp-srv rx flags=FIN|ACK seq=128129 ack=1917756613 state=CLOSED",
+      "net: tcp-srv tx flags=ACK seq=1917756613 ack=128130 len=0 state=CLOSED",
+      "net: sock close id=3",
+      "reactor: served req=3 fd=3 path=/client-2 irqs=20",
+      "net: sock close id=0",
+      "reactor: complete served=3 max_concurrent=3 pci_irqs=20",
+      "process: exit pid=1 status=0",
+      "smp-cleanup: inventory task-slots-before=1 task-slots-after=0 wait-records-before=0 wait-records-after=0 swap-slots-before=0 swap-slots-after=0 swap-pins-before=0 swap-pins-after=0 resident-cache-before=0 resident-cache-after=0",
+      "fs: complete status=0 output=240 pages=7648"
+    ],
+    "dynlink_log": [
+      "Hello OS",
+      "qian-kernel-lab: booted",
+      "fs: boot path=/bin/init pages=7648",
+      "dynlink: map-rx pid=1 base=0x50000000 vaddr=0x50000000 frame=0x208000 shared=0",
+      "dynlink: map-rx pid=1 base=0x50000000 vaddr=0x50001000 frame=0x208000 shared=1",
+      "dynlink: relocate pid=1 path=/lib/libqian.so base=0x50000000 relas=1",
+      "process: spawn parent=1 pid=2 path=/bin/peer",
+      "dynlink: map-rx pid=2 base=0x50000000 vaddr=0x50000000 frame=0x208000 shared=1",
+      "dynlink: map-rx pid=2 base=0x50000000 vaddr=0x50001000 frame=0x208000 shared=1",
+      "dynlink: relocate pid=2 path=/lib/libqian.so base=0x50000000 relas=1",
+      "process: exit pid=2 status=45",
+      "process: wait parent=1 pid=2 ready",
+      "process: reap parent=1 pid=2 result=45",
+      "process: exit pid=1 status=0",
+      "smp-cleanup: inventory task-slots-before=1 task-slots-after=0 wait-records-before=0 wait-records-after=0 swap-slots-before=0 swap-slots-after=0 swap-pins-before=0 swap-pins-after=0 resident-cache-before=1 resident-cache-after=0",
+      "fs: complete status=0 output=307 pages=7648"
+    ],
+    "selfhost_log": [
+      "vm: start path=/disk/bin/comet.qbc restored=0",
+      "console: frame=1 buttons=0 hash=cfb04b50",
+      "console: frame=2 buttons=8 hash=9ae071e0",
+      "console: frame=3 buttons=8 hash=641dbbe0",
+      "console: frame=4 buttons=16 hash=4421d14e",
+      "console: frame=5 buttons=0 hash=ed98aece",
+      "console: frame=6 buttons=4 hash=361f3220",
+      "console: frame=7 buttons=4 hash=d92b05de",
+      "console: frame=8 buttons=0 hash=90b3a05c",
+      "console: frame=9 buttons=8 hash=4d151f98",
+      "console: frame=10 buttons=0 hash=c96ae350",
+      "console: frame=11 buttons=0 hash=60cfad28",
+      "console: frame=12 buttons=0 hash=4138ca20",
+      "console: frame=13 buttons=8 hash=7bcbe0ed",
+      "console: frame=14 buttons=0 hash=9c57573d",
+      "console: frame=15 buttons=4 hash=f64a038e",
+      "console: frame=16 buttons=0 hash=d24ada7e",
+      "console: save=3,0,0,0,0,0,0,0,0,0,0,0,0,0,0,0",
+      "process: exit pid=3 status=0",
+      "process: reap parent=1 pid=3 result=0",
+      "sh: play path=/disk/bin/comet.qbc status=0",
+      "process: exit pid=1 status=0",
+      "smp-cleanup: inventory task-slots-before=1 task-slots-after=0 wait-records-before=0 wait-records-after=0 swap-slots-before=0 swap-slots-after=0 swap-pins-before=0 swap-pins-after=0 resident-cache-before=0 resident-cache-after=0",
+      "fs: complete status=0 output=260 pages=7645"
+    ]
   }
 }

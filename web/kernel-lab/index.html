@@ -10,7 +10,7 @@
     <main class="shell">
       <header class="topbar">
         <div>
-          <div class="eyebrow">QIANOS R1–R22 · REAL QEMU TELEMETRY</div>
+          <div class="eyebrow">QIANOS R1–R27 · REAL QEMU TELEMETRY &amp; INTERACTIVE LAB</div>
           <h1>QianOS Kernel Lab</h1>
           <p class="lede">全部轨迹与磁盘快照直接采自真实 QEMU 内核运行，支持单步回放、状态反查与导入本地串口日志。</p>
         </div>
@@ -32,6 +32,8 @@
         <button role="tab" aria-selected="false" data-view="pipeline">6 · 全栈端到端流水线</button>
         <button role="tab" aria-selected="false" data-view="tcp">7 · TCP 状态机与 HTTP/1.0</button>
         <button role="tab" aria-selected="false" data-view="httpd">8 · QianOS HTTP 服务端</button>
+        <button role="tab" aria-selected="false" data-view="sandbox">9 · 交互式故障注入与沙盒</button>
+        <button role="tab" aria-selected="false" data-view="evolution">10 · TSC 火焰图与实时 QEMU 桥</button>
       </nav>
 
       <div id="loadError" class="error-banner" role="alert" hidden></div>
@@ -399,6 +401,164 @@
           <div class="subcard">
             <div class="subcard-head"><strong>真实 QEMU /bin/httpd 串口轨迹</strong></div>
             <pre id="httpdLogBox" class="raw-log"></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 9: Interactive Kernel Algorithm & Fault-Injection Sandboxes (R27) -->
+      <section id="view-sandbox" class="panel view-section" aria-label="交互式故障注入与沙盒" hidden>
+        <div class="section-head">
+          <div>
+            <h2>内核算法沙盒与故障注入实验室（R27）</h2>
+            <p class="muted">直接动手实验 Order 0–8 Buddy/Slab 实时分裂合并、QianFS 断电撕裂与 TCP 丢包重传，以及自定义页序列 FIFO/Clock/LRU 对比。</p>
+          </div>
+          <div class="subtabs" id="sandboxModeButtons" role="group" aria-label="沙盒实验切换">
+            <button data-sb-mode="buddy" class="active">Buddy + Slab 分配沙盒</button>
+            <button data-sb-mode="fault">QianFS 断电 &amp; TCP 丢包注错</button>
+            <button data-sb-mode="vmcustom">FIFO vs Clock vs LRU 淘汰</button>
+          </div>
+        </div>
+
+        <div id="sbBuddyPane">
+          <div class="playback-bar">
+            <div class="playback-buttons" id="buddyActionButtons">
+              <button data-buddy-order="0">分配 Order 0 (1页)</button>
+              <button data-buddy-order="1">Order 1 (2页)</button>
+              <button data-buddy-order="2" class="primary">Order 2 (4页)</button>
+              <button data-buddy-order="3">Order 3 (8页)</button>
+              <button data-buddy-order="4">Order 4 (16页)</button>
+              <button id="buddySlabAllocBtn">+4×256B Slab</button>
+              <button id="buddySlabFreeBtn">-4×Slab</button>
+              <button id="buddyResetBtn">重置 1 MiB 池</button>
+            </div>
+          </div>
+
+          <div class="kpi-strip" id="buddyKpis"></div>
+
+          <div class="net-grid">
+            <div class="subcard">
+              <div class="subcard-head">
+                <strong>256 物理页映射图 (1 MiB · 点击已分配块即时释放合并)</strong>
+                <span class="mono muted" id="buddyPoolBadge">Order 8 = 1</span>
+              </div>
+              <div class="legend legend-compact">
+                <span><i class="dot dot-buddy-free"></i>空闲页</span>
+                <span><i class="dot dot-buddy-0"></i>Order 0</span>
+                <span><i class="dot dot-buddy-1"></i>Order 1</span>
+                <span><i class="dot dot-buddy-2"></i>Order 2</span>
+                <span><i class="dot dot-buddy-3"></i>Order 3–4</span>
+                <span><i class="dot dot-buddy-slab"></i>256B Slab 页</span>
+              </div>
+              <div id="buddyGrid" class="buddy-grid" role="grid" aria-label="Buddy 物理页网格"></div>
+            </div>
+            <div class="subcard">
+              <div class="subcard-head"><strong>Buddy / Slab 实时分裂合并日志</strong></div>
+              <pre id="buddyLogBox" class="raw-log"></pre>
+            </div>
+          </div>
+        </div>
+
+        <div id="sbFaultPane" hidden>
+          <div class="fault-grid">
+            <div class="subcard">
+              <div class="subcard-head">
+                <strong>QianFS Redo 日志断电故障注入</strong>
+                <span class="lock-pill pill-storage" id="faultQfsBadge">SAFE</span>
+              </div>
+              <div class="subtabs" id="faultQfsButtons" role="group" aria-label="选择 QianFS 断电时机">
+                <button data-crash="data-midwrite">数据写入途中</button>
+                <button data-crash="journal-torn">日志头撕裂 (Torn)</button>
+                <button data-crash="journal-committed" class="active">日志已提交未回放</button>
+                <button data-crash="post-checkpoint">落盘清零之后</button>
+              </div>
+              <div id="faultQfsResult" class="fault-result"></div>
+            </div>
+
+            <div class="subcard">
+              <div class="subcard-head">
+                <strong>TCP MSS 丢包与乱序 Dup-ACK 注入</strong>
+                <span class="lock-pill pill-shootdown" id="faultTcpBadge">RETX=1</span>
+              </div>
+              <div class="controls-inline fault-controls">
+                <label for="faultTcpDropSelect">丢弃分片：</label>
+                <select id="faultTcpDropSelect" aria-label="选择 TCP 丢包分片">
+                  <option value="0">无丢包（正常 4 片）</option>
+                  <option value="1">丢弃分片 #1 (seq=1000)</option>
+                  <option value="2" selected>丢弃分片 #2 (seq=2440)</option>
+                  <option value="3">丢弃分片 #3 (seq=3880)</option>
+                  <option value="4">丢弃分片 #4 (seq=5320)</option>
+                </select>
+                <label class="checkbox-inline">
+                  <input id="faultTcpOooCheck" type="checkbox" checked />
+                  启用乱序 Dup-ACK 快速恢复
+                </label>
+              </div>
+              <div id="faultTcpLadder" class="tcp-ladder" role="list"></div>
+            </div>
+          </div>
+        </div>
+
+        <div id="sbVmCustomPane" hidden>
+          <div class="playback-bar">
+            <div class="controls-inline">
+              <label for="customVmSeqInput">自定义访问序列：</label>
+              <input id="customVmSeqInput" class="text-input mono" type="text" value="ABCDEBFB" maxlength="24" aria-label="页面访问序列" />
+              <label for="customVmBudgetSlider">物理页预算：<strong class="mono" id="customVmBudgetVal">4</strong> 页</label>
+              <input id="customVmBudgetSlider" type="range" min="1" max="6" value="4" aria-label="自定义页帧预算" />
+            </div>
+          </div>
+          <div id="customVmCompare" class="reclaim-compare three-col"></div>
+        </div>
+      </section>
+
+      <!-- View 10: R11-R26 TSC Flamegraph, Modern Milestones & Live QEMU SSE Bridge (R27) -->
+      <section id="view-evolution" class="panel view-section" aria-label="TSC 火焰图与实时 QEMU 桥" hidden>
+        <div class="section-head">
+          <div>
+            <h2>R11–R26 内核演进 · TSC 性能火焰对比 · 实时 QEMU 遥测桥</h2>
+            <p class="muted">汇总 R11→R26 真实 QEMU Release RDTSC 实测加速比、R23–R26 全套现代内核里程碑，并可通过 SSE 直连实时串口遥测流。</p>
+          </div>
+        </div>
+
+        <div class="subcard">
+          <div class="subcard-head">
+            <strong>真实 QEMU RDTSC 性能火焰对比 (R11→R13 锁外直写 · R26 native --opt SSA+寄存器分配)</strong>
+            <span class="lock-pill pill-user" id="evoBenchBadge">3.25× 提速</span>
+          </div>
+          <div id="evoFlame" class="flame-list"></div>
+        </div>
+
+        <div id="evoCards" class="evo-cards"></div>
+
+        <div class="net-grid">
+          <div class="subcard">
+            <div class="subcard-head">
+              <strong>R23–R26 真实 QEMU Release 串口回放</strong>
+              <div class="subtabs" id="evoLogTabs" role="group" aria-label="选择里程碑日志">
+                <button data-evo-log="buddy_log" class="active">R23 Buddy+Signal</button>
+                <button data-evo-log="reactor_log">R24 PCI-IRQ Reactor</button>
+                <button data-evo-log="dynlink_log">R25 ELF64 DynLink</button>
+                <button data-evo-log="selfhost_log">R26 /bin/qianc</button>
+              </div>
+            </div>
+            <pre id="evoMilestoneLog" class="raw-log"></pre>
+          </div>
+
+          <div class="subcard live-console">
+            <div class="subcard-head">
+              <strong>浏览器 ↔ QEMU 实时 SSE 遥测桥 (<code class="mono">/api/qemu/stream</code>)</strong>
+              <span class="lock-pill" id="liveStatusBadge">未连接</span>
+            </div>
+            <div class="controls-inline live-controls">
+              <div class="subtabs" id="liveModeButtons" role="group" aria-label="遥测模式">
+                <button data-live-mode="replay" class="active">真实轨迹 SSE 流</button>
+                <button data-live-mode="live">本地 QEMU 实时直连</button>
+              </div>
+              <button id="liveConnectBtn" class="primary">连接遥测流</button>
+              <button id="liveDisconnectBtn" disabled>断开</button>
+              <span class="mono muted" id="liveLineCount">0 行</span>
+            </div>
+            <pre id="liveLogBox" class="raw-log">点击“连接遥测流”通过 Server-Sent Events 实时接收 QEMU 串口遥测输出...</pre>
           </div>
         </div>
       </section>

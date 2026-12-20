@@ -964,9 +964,9 @@ fn lower_program_with_opts(
         if fn_saves > 0 {
             assembly.push_str("    mov [rbp - 8], rbx\n    mov [rbp - 16], r15\n");
         }
-        for param in 0..function.params.len() {
+        for (param, reg_opt) in fn_regs.iter().enumerate().take(function.params.len()) {
             let src = 16 + 8 * param;
-            if let Some(reg) = fn_regs[param] {
+            if let Some(reg) = *reg_opt {
                 writeln!(assembly, "    mov {reg}, [rbp + {src}]").unwrap();
             } else {
                 let dst = fn_saves + 8 * (param + 1);
@@ -1025,10 +1025,8 @@ fn emit_function_body(
                     is_leader[ip + 1] = true;
                 }
             }
-            Operation::Call(_, _) | Operation::Return | Operation::Halt => {
-                if ip + 1 < n {
-                    is_leader[ip + 1] = true;
-                }
+            Operation::Call(_, _) | Operation::Return | Operation::Halt if ip + 1 < n => {
+                is_leader[ip + 1] = true;
             }
             _ => {}
         }

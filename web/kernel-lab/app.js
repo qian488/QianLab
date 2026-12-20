@@ -1,4 +1,5 @@
 import { parseUploadedSmpLog, simulateReclaimPolicy } from "./parser.js";
+import { BuddySandbox, simulateLruPolicy, simulateQfsCrash, simulateTcpDrop } from "./sandbox.js";
 
 const $ = (id) => document.getElementById(id);
 
@@ -38,6 +39,21 @@ let httpdMode = "single";
 let httpdConnIndex = 0;
 let httpdStep = 0;
 
+// View 9: Interactive Sandboxes state
+let sandboxMode = "buddy";
+const buddyBox = new BuddySandbox();
+let faultQfsStage = "journal-committed";
+let faultTcpDropSeg = 2;
+let faultTcpOoo = true;
+let customVmSeq = "ABCDEBFB";
+let customVmBudget = 4;
+
+// View 10: Evolution & Live QEMU SSE Bridge state
+let evoLogKey = "buddy_log";
+let liveMode = "replay";
+let liveSource = null;
+let liveLines = [];
+
 function showError(msg = "") {
   const el = $("loadError");
   el.hidden = !msg;
@@ -51,7 +67,7 @@ function switchView(view) {
     btn.classList.toggle("active", on);
     btn.setAttribute("aria-selected", String(on));
   }
-  for (const id of ["smp", "vm", "qfs", "virtio", "net", "pipeline", "tcp", "httpd"]) {
+  for (const id of ["smp", "vm", "qfs", "virtio", "net", "pipeline", "tcp", "httpd", "sandbox", "evolution"]) {
     $(`view-${id}`).hidden = id !== view;
   }
   if (view !== "smp") stopSmpPlay();
@@ -841,6 +857,243 @@ function renderHttpd() {
     .join("\n");
 }
 
+/* ==================== VIEW 9: INTERACTIVE SANDBOXES (R27) ==================== */
+
+function renderBuddySandbox() {
+  const kpis = [
+    ["空闲物理页", `${buddyBox.freePages} / 256 (${buddyBox.freePages * 4} KiB)`, "ok"],
+    ["分裂 / 合并次数", `splits=${buddyBox.splits} · coalesces=${buddyBox.coalesces}`, "accent"],
+    ["256B Slab 活跃对象", `${buddyBox.slabActive} objs · ${buddyBox.slabPages.length} slab pages`, ""],
+    ["顶层 Order-8 整块", buddyBox.freeLists[8].length === 1 ? "完整合并 (1 MiB)" : `已拆分 (${buddyBox.allocated.size} 块在用)`, ""],
+  ];
+  $("buddyKpis").replaceChildren(...kpis.map(([label, val, cls]) => {
+    const box = document.createElement("div");
+    box.className = "kpi";
+    box.innerHTML = `<div class="kpi-label"></div><div class="kpi-val ${cls}"></div>`;
+    box.children[0].textContent = label;
+    box.children[1].textContent = String(val);
+    return box;
+  }));
+
+  $("buddyPoolBadge").textContent = `Order 8 = ${buddyBox.freeLists[8].length} · Free = ${buddyBox.freePages}`;
+
+  const pages = buddyBox.snapshotPages();
+  const blockOwner = new Array(256).fill(-1);
+  for (const [idx, rec] of buddyBox.allocated.entries()) {
+    const len = 1 << rec.order;
+    for (let i = 0; i < len; i += 1) blockOwner[idx + i] = idx;
+  }
+
+  const grid = $("buddyGrid");
+  grid.replaceChildren();
+  pages.forEach((cls, i) => {
+    const cell = document.createElement("button");
+    const owner = blockOwner[i];
+    const rec = owner >= 0 ? buddyBox.allocated.get(owner) : null;
+    cell.type = "button";
+    cell.className = `buddy-cell ${cls}${rec && rec.kind !== "slab" ? " alloc" : ""}`;
+    cell.title = rec
+      ? (rec.kind === "slab"
+        ? `Page ${i} · 256B Slab 页 (使用 -4×Slab 按钮释放)`
+        : `Page ${i} · Order ${rec.order} 块起点 p${owner}（点击释放并尝试合并）`)
+      : `Page ${i} · 空闲`;
+    if (rec && rec.kind !== "slab") {
+      cell.addEventListener("click", () => {
+        buddyBox.free(owner);
+        renderBuddySandbox();
+      });
+    }
+    grid.append(cell);
+  });
+
+  $("buddyLogBox").textContent = buddyBox.log.slice(-26).join("\n");
+}
+
+function renderFaultSandbox() {
+  for (const btn of $("faultQfsButtons").querySelectorAll("button[data-crash]")) {
+    btn.classList.toggle("active", btn.dataset.crash === faultQfsStage);
+  }
+  const qfsRes = simulateQfsCrash(faultQfsStage);
+  $("faultQfsBadge").textContent = qfsRes.journalState.split(" ")[0];
+  const resBox = $("faultQfsResult");
+  resBox.replaceChildren();
+  for (const [k, v] of [
+    ["断电场景", qfsRes.stage],
+    ["日志区状态", qfsRes.journalState],
+    ["CRC32 校验", qfsRes.crcStatus],
+    ["冷重启恢复策略", qfsRes.recoveryAction],
+    ["最终文件状态", qfsRes.finalFile],
+  ]) {
+    const row = document.createElement("div");
+    row.innerHTML = `<strong class="muted"></strong> <span class="mono"></span>`;
+    row.children[0].textContent = `${k}：`;
+    row.children[1].textContent = v;
+    resBox.append(row);
+  }
+
+  const tcpRes = simulateTcpDrop({ dropSeg: faultTcpDropSeg, outOfOrder: faultTcpOoo });
+  $("faultTcpBadge").textContent = `RETX=${tcpRes.retransmits} · ${tcpRes.totalBytes} B`;
+  const ladder = $("faultTcpLadder");
+  ladder.replaceChildren();
+  tcpRes.steps.forEach((step, idx) => {
+    const row = document.createElement("div");
+    row.className = "tcp-row mono";
+    row.setAttribute("role", "listitem");
+    const dirCls = step.dir === "DROP" ? "tcp-dir-drop" : (step.dir === "TX" ? "tcp-dir-tx" : "tcp-dir-rx");
+    row.innerHTML = `<span>#${idx + 1}</span><span class="${dirCls}">${step.dir}</span><span></span><span></span>`;
+    row.children[2].textContent = step.flags;
+    row.children[3].textContent = step.note;
+    ladder.append(row);
+  });
+}
+
+function renderCustomVmSandbox() {
+  const cleanSeq = (customVmSeq.toUpperCase().replace(/[^A-Z0-9]/g, "") || "ABCDEBFB").slice(0, 24);
+  $("customVmBudgetVal").textContent = String(customVmBudget);
+  const sims = [
+    ["FIFO (先进先出)", simulateReclaimPolicy("fifo", customVmBudget, cleanSeq)],
+    ["Clock (二次机会)", simulateReclaimPolicy("clock", customVmBudget, cleanSeq)],
+    ["LRU (最近最少使用)", simulateLruPolicy(customVmBudget, cleanSeq)],
+  ];
+  const wrap = $("customVmCompare");
+  wrap.replaceChildren();
+  for (const [title, sim] of sims) {
+    const card = document.createElement("div");
+    card.className = "subcard";
+    const head = document.createElement("div");
+    head.className = "subcard-head";
+    head.innerHTML = `<strong></strong><span class="lock-pill pill-user"></span>`;
+    head.children[0].textContent = title;
+    head.children[1].textContent = `缺页 ${sim.faults} · 淘汰 ${sim.evictions || "无"}`;
+    const list = document.createElement("div");
+    list.className = "tcp-ladder";
+    const items = sim.steps
+      ? sim.steps
+      : sim.rows.map((r) => ({
+          page: r.page,
+          hit: r.outcome === "hit",
+          evicted: r.evicted,
+          frames: r.resident.map((s) => s.page),
+        }));
+    items.forEach((st, i) => {
+      const row = document.createElement("div");
+      row.className = "tcp-row mono";
+      const statusCls = st.hit ? "tcp-dir-rx" : "tcp-dir-tx";
+      row.innerHTML = `<span>#${i + 1}</span><span class="${statusCls}">${st.hit ? "HIT" : "MISS"}</span><span></span><span></span>`;
+      row.children[2].textContent = `访问 ${st.page}`;
+      row.children[3].textContent = `帧=[${st.frames.join(",")}]${st.evicted ? ` 淘汰=${st.evicted}` : ""}`;
+      list.append(row);
+    });
+    card.append(head, list);
+    wrap.append(card);
+  }
+}
+
+function renderSandbox() {
+  for (const btn of $("sandboxModeButtons").querySelectorAll("button[data-sb-mode]")) {
+    btn.classList.toggle("active", btn.dataset.sbMode === sandboxMode);
+  }
+  $("sbBuddyPane").hidden = sandboxMode !== "buddy";
+  $("sbFaultPane").hidden = sandboxMode !== "fault";
+  $("sbVmCustomPane").hidden = sandboxMode !== "vmcustom";
+  renderBuddySandbox();
+  renderFaultSandbox();
+  renderCustomVmSandbox();
+}
+
+/* ==================== VIEW 10: EVOLUTION, FLAMEGRAPH & LIVE SSE (R27) ==================== */
+
+function renderEvolution() {
+  const ms = data.milestones;
+  if (!ms) return;
+  $("evoBenchBadge").textContent = `native --opt ${ms.native_bench.speedup}× 提速 · R11→R13 -97.0%`;
+
+  const flame = $("evoFlame");
+  flame.replaceChildren();
+  for (const row of ms.flame_rows) {
+    const maxVal = Math.max(row.before_val, row.after_val, 1);
+    const beforePct = Math.max(4, Math.round((row.before_val / maxVal) * 100));
+    const afterPct = Math.max(4, Math.round((row.after_val / maxVal) * 100));
+    const el = document.createElement("div");
+    el.className = "flame-row";
+    el.innerHTML = `
+      <div class="flame-head"><strong></strong><span class="flame-delta mono"></span></div>
+      <div class="flame-bar-wrap mono"><span></span><div class="flame-track"><div class="flame-fill before"></div></div><span></span></div>
+      <div class="flame-bar-wrap mono"><span></span><div class="flame-track"><div class="flame-fill after"></div></div><span></span></div>
+    `;
+    el.children[0].children[0].textContent = row.group;
+    el.children[0].children[1].textContent = row.delta;
+    el.children[1].children[0].textContent = row.before_label;
+    el.children[1].children[1].children[0].style.width = `${beforePct}%`;
+    el.children[1].children[2].textContent = `${row.before_val.toLocaleString()} ${row.unit}`;
+    el.children[2].children[0].textContent = row.after_label;
+    el.children[2].children[1].children[0].style.width = `${afterPct}%`;
+    el.children[2].children[2].textContent = `${row.after_val.toLocaleString()} ${row.unit}`;
+    flame.append(el);
+  }
+
+  const cards = $("evoCards");
+  cards.replaceChildren();
+  for (const c of ms.cards) {
+    const card = document.createElement("article");
+    card.className = "evo-card";
+    card.innerHTML = `<div class="evo-tag"></div><h3></h3><div class="evo-metrics mono"></div><p class="evo-detail"></p><div class="mono muted"></div>`;
+    card.children[0].textContent = c.tag;
+    card.children[1].textContent = c.title;
+    card.children[2].textContent = c.metrics;
+    card.children[3].textContent = c.detail;
+    card.children[4].textContent = `物理页守恒：${c.pages}`;
+    cards.append(card);
+  }
+
+  for (const btn of $("evoLogTabs").querySelectorAll("button[data-evo-log]")) {
+    btn.classList.toggle("active", btn.dataset.evoLog === evoLogKey);
+  }
+  $("evoMilestoneLog").textContent = (ms[evoLogKey] || []).join("\n");
+}
+
+function disconnectLiveStream(label = "已断开") {
+  if (liveSource) {
+    liveSource.close();
+    liveSource = null;
+  }
+  $("liveStatusBadge").textContent = label;
+  $("liveConnectBtn").disabled = false;
+  $("liveDisconnectBtn").disabled = true;
+}
+
+function connectLiveStream() {
+  disconnectLiveStream("重连中");
+  liveLines = [];
+  $("liveLogBox").textContent = "";
+  $("liveLineCount").textContent = "0 行";
+  $("liveStatusBadge").textContent = "连接中...";
+  $("liveConnectBtn").disabled = true;
+  $("liveDisconnectBtn").disabled = false;
+
+  const es = new EventSource(`/api/qemu/stream?mode=${encodeURIComponent(liveMode)}`);
+  liveSource = es;
+
+  es.addEventListener("status", (ev) => {
+    const msg = JSON.parse(ev.data);
+    $("liveStatusBadge").textContent = msg.mode === "live" ? "QEMU LIVE" : "SSE STREAM";
+    liveLines.push(`[bridge] ${msg.message}`);
+    $("liveLogBox").textContent = liveLines.join("\n");
+  });
+  es.addEventListener("serial", (ev) => {
+    const msg = JSON.parse(ev.data);
+    liveLines.push(msg.line);
+    $("liveLineCount").textContent = `${liveLines.length} 行`;
+    $("liveLogBox").textContent = liveLines.slice(-40).join("\n");
+  });
+  es.addEventListener("done", () => {
+    disconnectLiveStream("已完成");
+  });
+  es.onerror = () => {
+    if (liveSource === es) disconnectLiveStream("流已结束");
+  };
+}
+
 /* ==================== WIRING & INIT ==================== */
 
 $("viewTabs").addEventListener("click", (event) => {
@@ -965,6 +1218,65 @@ $("httpdNextBtn").addEventListener("click", () => {
 });
 $("httpdResetBtn").addEventListener("click", () => { httpdStep = 0; renderHttpd(); });
 
+// View 9: Interactive Sandboxes
+$("sandboxModeButtons").addEventListener("click", (event) => {
+  const btn = event.target.closest("button[data-sb-mode]");
+  if (!btn) return;
+  sandboxMode = btn.dataset.sbMode;
+  renderSandbox();
+});
+$("buddyActionButtons").addEventListener("click", (event) => {
+  const btn = event.target.closest("button[data-buddy-order]");
+  if (!btn) return;
+  buddyBox.alloc(Number(btn.dataset.buddyOrder));
+  renderBuddySandbox();
+});
+$("buddySlabAllocBtn").addEventListener("click", () => { buddyBox.slabAlloc(4); renderBuddySandbox(); });
+$("buddySlabFreeBtn").addEventListener("click", () => { buddyBox.slabFree(4); renderBuddySandbox(); });
+$("buddyResetBtn").addEventListener("click", () => { buddyBox.reset(); renderBuddySandbox(); });
+
+$("faultQfsButtons").addEventListener("click", (event) => {
+  const btn = event.target.closest("button[data-crash]");
+  if (!btn) return;
+  faultQfsStage = btn.dataset.crash;
+  renderFaultSandbox();
+});
+$("faultTcpDropSelect").addEventListener("change", (event) => {
+  faultTcpDropSeg = Number(event.target.value);
+  renderFaultSandbox();
+});
+$("faultTcpOooCheck").addEventListener("change", (event) => {
+  faultTcpOoo = event.target.checked;
+  renderFaultSandbox();
+});
+
+$("customVmSeqInput").addEventListener("input", (event) => {
+  customVmSeq = event.target.value;
+  renderCustomVmSandbox();
+});
+$("customVmBudgetSlider").addEventListener("input", (event) => {
+  customVmBudget = Number(event.target.value);
+  renderCustomVmSandbox();
+});
+
+// View 10: Evolution & Live SSE Bridge
+$("evoLogTabs").addEventListener("click", (event) => {
+  const btn = event.target.closest("button[data-evo-log]");
+  if (!btn) return;
+  evoLogKey = btn.dataset.evoLog;
+  renderEvolution();
+});
+$("liveModeButtons").addEventListener("click", (event) => {
+  const btn = event.target.closest("button[data-live-mode]");
+  if (!btn) return;
+  liveMode = btn.dataset.liveMode;
+  for (const b of $("liveModeButtons").querySelectorAll("button[data-live-mode]")) {
+    b.classList.toggle("active", b.dataset.liveMode === liveMode);
+  }
+});
+$("liveConnectBtn").addEventListener("click", () => connectLiveStream());
+$("liveDisconnectBtn").addEventListener("click", () => disconnectLiveStream("已手动断开"));
+
 $("logFileInput").addEventListener("change", async (event) => {
   const file = event.target.files?.[0];
   event.target.value = "";
@@ -998,6 +1310,8 @@ async function init() {
     renderTcp();
     populateHttpdSelect();
     renderHttpd();
+    renderSandbox();
+    renderEvolution();
   } catch (error) {
     showError(error.message);
   }

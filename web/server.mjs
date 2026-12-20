@@ -1,4 +1,6 @@
+import { spawn } from "node:child_process";
 import { randomUUID } from "node:crypto";
+import { existsSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { createServer } from "node:http";
 import { join } from "node:path";
@@ -33,6 +35,7 @@ const routes = new Map([
   ["/web/kernel-lab/styles.css", ["kernel-lab/styles.css", "text/css"]],
   ["/web/kernel-lab/app.js", ["kernel-lab/app.js", "text/javascript"]],
   ["/web/kernel-lab/parser.js", ["kernel-lab/parser.js", "text/javascript"]],
+  ["/web/kernel-lab/sandbox.js", ["kernel-lab/sandbox.js", "text/javascript"]],
   ["/web/kernel-lab/data/traces.json", ["kernel-lab/data/traces.json", "application/json"]],
   ["/web/README.md", ["README.md", "text/plain"]],
 ]);
@@ -152,6 +155,82 @@ async function route(request, response) {
   if (request.method === "GET" && routes.has(pathname)) {
     const [filename, contentType] = routes.get(pathname);
     send(response, 200, contentType, await readFile(new URL(filename, import.meta.url)));
+    return;
+  }
+  if (request.method === "GET" && pathname === "/api/qemu/capabilities") {
+    const liveImg = join(repository, "os", "target", "buddy-signal", "release", "buddy-signal.img");
+    sendJson(response, 200, {
+      liveImageAvailable: existsSync(liveImg),
+      replayAvailable: true,
+      modes: ["replay", "live"],
+    });
+    return;
+  }
+  if (request.method === "GET" && pathname === "/api/qemu/stream") {
+    const mode = searchParams.get("mode") === "live" ? "live" : "replay";
+    response.writeHead(200, {
+      "Content-Type": "text/event-stream; charset=utf-8",
+      "Cache-Control": "no-cache",
+      Connection: "keep-alive",
+      "X-Content-Type-Options": "nosniff",
+    });
+    const emit = (event, payload) => {
+      if (!response.destroyed) {
+        response.write(`event: ${event}\ndata: ${JSON.stringify(payload)}\n\n`);
+      }
+    };
+    const liveImg = join(repository, "os", "target", "buddy-signal", "release", "buddy-signal.img");
+    if (mode === "live" && existsSync(liveImg)) {
+      const qemuBin = process.platform === "win32"
+        ? "C:\\Users\\Administrator\\AppData\\Local\\QianLab-QEMU\\qemu-system-x86_64.exe"
+        : "qemu-system-x86_64";
+      emit("status", { mode: "live", message: "正在启动本地 QEMU 实时串口桥接..." });
+      const child = spawn(qemuBin, [
+        "-machine", "pc,accel=tcg", "-m", "32M",
+        "-drive", `format=raw,file=${liveImg}`, "-boot", "c", "-snapshot", "-no-reboot",
+        "-display", "none", "-serial", "stdio", "-monitor", "none",
+      ], { stdio: ["ignore", "pipe", "pipe"] });
+      let buf = "";
+      child.stdout.on("data", (chunk) => {
+        buf += chunk.toString("utf8");
+        const lines = buf.split("\n");
+        buf = lines.pop() ?? "";
+        for (const line of lines) {
+          emit("serial", { line: line.replace(/\r$/, ""), source: "qemu-live" });
+        }
+      });
+      child.on("error", (err) => {
+        emit("status", { mode: "fallback", message: `QEMU 启动失败 (${err.message})，切换真实轨迹回放` });
+        response.end();
+      });
+      child.on("close", () => {
+        emit("done", { mode: "live" });
+        if (!response.destroyed) response.end();
+      });
+      request.on("close", () => child.kill());
+      return;
+    }
+
+    // Replay real exported QEMU Release telemetry live over SSE (works everywhere including CI).
+    const traces = JSON.parse(await readFile(new URL("kernel-lab/data/traces.json", import.meta.url), "utf8"));
+    const lines = [
+      ...(traces.milestones?.buddy_log ?? []),
+      ...(traces.milestones?.reactor_log ?? []),
+      ...(traces.milestones?.selfhost_log ?? []),
+    ].slice(0, 48);
+    emit("status", { mode: "replay", total: lines.length, message: "已连接 SSE 实时遥测流（真实 QEMU Release 日志）" });
+    let idx = 0;
+    const timer = setInterval(() => {
+      if (response.destroyed || idx >= lines.length) {
+        clearInterval(timer);
+        emit("done", { mode: "replay", sent: idx });
+        if (!response.destroyed) response.end();
+        return;
+      }
+      emit("serial", { index: idx + 1, line: lines[idx], source: "qemu-release-sse" });
+      idx += 1;
+    }, 35);
+    request.on("close", () => clearInterval(timer));
     return;
   }
   if (request.method === "POST" && pathname === "/api/session") {

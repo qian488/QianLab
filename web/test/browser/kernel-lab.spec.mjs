@@ -130,4 +130,36 @@ test("renders real QEMU traces across all four Kernel Lab views and supports log
   await page.locator("#httpdConnSelect").selectOption("3");
   await expect(page.locator("#httpdKpis")).toContainText("body=5012 B");
   await expect(page.locator("#httpdKpis")).toContainText("7643 → 7643");
+
+  // View 9: Interactive Buddy+Slab, Fault Injection & Custom FIFO/Clock/LRU Sandboxes (R27)
+  await page.locator('#viewTabs button[data-view="sandbox"]').click();
+  await expect(page.locator("#view-sandbox")).toBeVisible();
+  await expect(page.locator("#buddyGrid .buddy-cell")).toHaveCount(256);
+  await page.locator('#buddyActionButtons button[data-buddy-order="2"]').click();
+  await expect(page.locator("#buddyKpis")).toContainText("252 / 256");
+  await page.locator("#buddySlabAllocBtn").click();
+  await expect(page.locator("#buddyKpis")).toContainText("4 objs");
+
+  await page.locator('#sandboxModeButtons button[data-sb-mode="fault"]').click();
+  await page.locator('#faultQfsButtons button[data-crash="journal-torn"]').click();
+  await expect(page.locator("#faultQfsResult")).toContainText("TORN");
+  await expect(page.locator("#faultTcpLadder")).toContainText("RETX #2");
+
+  await page.locator('#sandboxModeButtons button[data-sb-mode="vmcustom"]').click();
+  await expect(page.locator("#customVmCompare")).toContainText("LRU");
+  await expect(page.locator("#customVmCompare")).toContainText("缺页 6");
+
+  // View 10: R11-R26 TSC Flamegraph, Milestone Cards & Live QEMU SSE Bridge (R27)
+  await page.locator('#viewTabs button[data-view="evolution"]').click();
+  await expect(page.locator("#view-evolution")).toBeVisible();
+  await expect(page.locator("#evoFlame")).toContainText("-97.0%");
+  await expect(page.locator("#evoFlame")).toContainText("3.25×");
+  await expect(page.locator("#evoCards")).toContainText("libqian.so");
+  await expect(page.locator("#evoCards")).toContainText("/bin/qianc");
+  await expect(page.locator("#evoCards")).toContainText("pci_irqs=");
+
+  // Connect live SSE telemetry stream and verify real QEMU Release lines arrive
+  await page.locator("#liveConnectBtn").click();
+  await expect(page.locator("#liveLogBox")).toContainText("buddy:", { timeout: 10_000 });
+  await expect(page.locator("#liveLineCount")).not.toHaveText("0 行");
 });

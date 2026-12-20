@@ -368,11 +368,12 @@ python os/build.py smp-performance-test --release
 
 结果位于 `os/target/smp-performance/{debug,release}/`，快速验收写入其中的 `smoke/`。打开 `report.md` 查看吞吐 p50、延迟 p50/p95、锁等待和同根重查，并跟随配置链接打开每核事件时间线。用 `summary.json` 查看采样、校验和、时钟偏移和原始事件。同名 `.run.json` 保留启动命令与镜像校验和，可配合串口日志复核单次运行。
 
-## R14–R22 现代内核进阶（高内存引导、VirtIO-Blk/Net、锁外子系统、QianFS v2、VFS、Shell、TCP/HTTP 与双核 /bin/httpd）
+## R14–R27 现代内核深水区（高内存引导、VirtIO-Blk/Net、QianFS v2、TCP/HTTP、Buddy/Slab、信号、PCI IRQ Reactor、ELF64 动态链接、机内自托管编译与 `native --opt`）
 
 ```sh
 rustc --edition=2021 --test os/src/qfs.rs -o /tmp/qian-qfs && /tmp/qian-qfs
 rustc --edition=2021 --test os/src/net.rs -o /tmp/qian-net && /tmp/qian-net
+rustc --edition=2021 --test os/src/buddy.rs -o /tmp/qian-buddy && /tmp/qian-buddy
 python os/build.py virtio-blk-test --release
 python os/build.py virtio-net-test --release
 python os/build.py net-boot-test --release
@@ -381,6 +382,11 @@ python os/build.py httpd-test --release
 python os/build.py smp-httpd-test --release
 python os/build.py qfs-test --release
 python os/build.py smp-qfs-test --release
+python os/build.py buddy-signal-test --release
+python os/build.py reactor-test --release
+python os/build.py dynlink-test --release
+python os/build.py selfhost-test --release
+python os/build.py native-opt-test --release
 python os/export_kernel_traces.py
 ```
 
@@ -392,4 +398,8 @@ python os/export_kernel_traces.py
 - **R19 QianOS 2.0 端到端闭环与 `/bin/sh`**：`os/src/process/lifecycle.rs` 支持从 `/disk/...` 直接 `spawn`/`exec` 原生 ELF64；新增 10 KiB 零依赖 Ring-3 交互/脚本化 Shell `os/userland/src/bin/sh.rs`。`net-boot-test` 完成两轮冷启动：首启 UDP 拉取 `native.elf` 与 `comet.qbc` 落盘，次启拔除网卡离线直接 `exec` 原生 ELF 并由 Ring-3 `/bin/vm` 渲染 16 帧（`hash=d24ada7e`）。
 - **R20 内核 TCP 状态机与 HTTP/1.0 客户端**：`os/src/net.rs` 新增 RFC 793 客户端 TCP 状态机（`SYN_SENT → ESTABLISHED → CLOSED`、伪首部校验和、多 MSS `PSH|ACK` 按序重组与 `FIN|ACK` 挥手）及 HTTP/1.0 解析器，开放 68 号锁外系统调用 `SYS_NET_HTTP_GET` 与 `/bin/sh` `http` 命令。`tcp-http-test` 对接真实宿主机 Python `ThreadingHTTPServer`，经 HTTP/1.0 下载 2,048 B 文本与 5,012 B `comet.qbc` 落盘并运行验证。
 - **R21/R22 内核被动打开 TCP 服务端、动态 API 与双核 SMP 并发服务**：`os/src/net.rs` 实现 RFC 793 服务端被动打开（`LISTEN → SYN_RCVD → ESTABLISHED`）、≤1,440 B 多 MSS 分片发送与对端 `ACK` 确认、以及主动关闭（`FIN_WAIT_1 → FIN_WAIT_2 → CLOSED`），开放 69–70 号锁外系统调用；Ring-3 `/bin/httpd`（`os/userland/src/bin/httpd.rs`）同时提供动态 JSON 接口 `/api/status`、`/api/files` 与锁外 QianFS v2 静态文件读取。`httpd-test` 验证单核静态服务与 404；`smp-httpd-test` 在 2-CPU SMP 模式下由 CPU 1 跑 `/bin/httpd`（12 次锁外网络/存储调用）并发响应宿主机 4 个实时 HTTP 请求，同时 CPU 0 跑 `/bin/worker`（34 次锁外 QianFS 写/读调用）持续更新 `/www/live.txt`，精确恢复全部 7,643 个物理页。
-- **交互式内核可视化实验台（8 大视图）**：运行 `python os/export_kernel_traces.py` 将真实 QEMU 轨迹与磁盘快照导出至 `web/kernel-lab/data/traces.json`，打开 `/web/kernel-lab/` 即可交互式探索 SMP 泳道（含 R22 双核 HTTP+QianFS 场景）、虚拟内存/COW/换页、QianFS 256 扇区热力图、VirtIO-Blk DMA、VirtIO-Net 封包解剖、QianOS 2.0 全栈流水线、RFC 793 TCP 客户端与 `/bin/httpd` 单核/双核服务端状态机。
+- **R23 Order 0–8 Buddy + 256B Slab 分配器与 POSIX 信号**：`os/src/buddy.rs` 实现 256 页二进制伙伴分裂/合并与 256B 对象 Slab 缓存（含整页归还 Buddy），独立单测 2/2 通过；`os/src/user.rs` + `os/src/interrupts.rs` 实现 `SYS_KILL`（71）、`SYS_SIGACTION`（72）、`SYS_SIGRETURN`（73）用户态信号跳板帧（保存/恢复全部 GPR）与 PS/2 `Ctrl-C` `SIGINT`。`buddy-signal-test` 验证 `splits=12, coalesces=12, slabs_reclaimed=2`、`SIGUSR1 + sigreturn` 零破坏返回、`SIGTERM (143)` 与真实 QMP `Ctrl-C SIGINT (130)`（物理页 `7648/7648`）。
+- **R24 PCI IRQ 异步 VirtIO 与多连接 `poll()` Socket Reactor**：解除 8259 PIC IRQ 9–11 屏蔽并挂载向量 41–43 的真实 PCI 硬件中断处理；`os/src/net.rs` 扩展为 6 槽位并发 TCP 连接池并接入统一文件描述符 `OpenBacking::TcpSocket`（`SYS_SOCK_LISTEN=75`、`SYS_SOCK_ACCEPT=76`、`SYS_NET_IRQ_COUNT=77`）与 `poll()` 阻塞唤醒。`reactor-test` 验证单进程 `/bin/reactor` 经 `poll()` 同时服务 3 路宿主机并发 TCP 客户端并记录 20+ 次真实 PCI 硬件中断（物理页 `7648/7648`）。
+- **R25 ELF64 动态链接器与共享只读代码物理帧**：`os/src/elf.rs`（8/8 独立单测）解析 `ET_DYN` 共享库、`PT_DYNAMIC`、`DT_SYMTAB`/`DT_STRTAB`/`DT_RELA` 与 `R_X86_64_RELATIVE`/`GLOB_DAT`/`JUMP_SLOT`；`SYS_DLOPEN`（78）与 `SYS_DLSYM`（79）装载真实 `rust-lld -flavor gnu -shared` 链接的 `libqian.so`，多个独立 CR3 进程共享同一批只读代码物理帧并各自隔离私有可写 `.data`/`.got` 页（`dynlink-test`，物理页 `7648/7648`）。
+- **R26 机内自托管编译器 `/bin/qianc` 与 `qian native --opt`**：将 `crates/qian-frontend` 与 `crates/qian-vm` 字节码编码器彻底 `no_std + alloc` 化，新增 Ring-3 机内编译器 `/bin/qianc`（`os/userland/src/bin/qianc.rs`）；`selfhost-test` 在 QianOS 内将 4,113 B 现代 Qian 源码 `examples/comet.qian` 现场编译为 `/disk/bin/comet.qbc` 并交由 Ring-3 `/bin/vm` 渲染 16 帧（`hash=d24ada7e`，`7645/7645`）。`crates/qian-cli/src/native.rs` 新增 `--opt` 优化流水线（SSA 基本块常量折叠、代数化简、DCE、基本块预算合并 `52→10` 与线性扫描寄存器分配 `rbx`/`r15`）；`native-opt-test` 实测裸机 QEMU RDTSC `33,957,475 → 10,463,955` 周期（**3.25× 提速**，输出 `2204327` 逐位一致，`7648/7648`）。
+- **R27 Kernel Lab 2.0（10 大视图 + SSE 实时 QEMU 遥测桥）**：运行 `python os/export_kernel_traces.py` 导出全部 R1–R26 真实 QEMU Release 数据至 `web/kernel-lab/data/traces.json`，打开 `/web/kernel-lab/` 即可交互体验全部 10 大视图（含 View 9 Buddy/Slab/断电/TCP 丢包/LRU 交互沙盒，与 View 10 R11–R26 TSC 火焰图及 `EventSource("/api/qemu/stream")` 实时串口遥测桥）。
