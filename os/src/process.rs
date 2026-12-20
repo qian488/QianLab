@@ -3,9 +3,9 @@ use core::fmt::Write;
 use crate::ata::{Disk, Read, ReadMode};
 use crate::files::OpenFiles;
 use crate::initramfs::Archive;
+use crate::memory::{BackingId, Memory, ReclaimPolicy, OUT_OF_FRAMES};
 #[cfg(smp_scheduler_lab)]
 use crate::memory::{CopiedDiskFilePage, CopiedSwapPage, PAGE_SIZE};
-use crate::memory::{Memory, ReclaimPolicy, OUT_OF_FRAMES};
 use crate::pipe::{Pipes, Request};
 #[cfg(smp_performance_lab)]
 use crate::smp::performance;
@@ -199,12 +199,20 @@ impl SignalState {
     }
 }
 
+#[derive(Clone, Copy)]
+struct LoadedLib {
+    base: u64,
+    bytes: &'static [u8],
+    backing: BackingId,
+}
+
 struct Process {
     pid: u64,
     parent: u64,
     state: State,
     task: Option<Task>,
     signals: SignalState,
+    loaded_libs: [Option<LoadedLib>; 2],
     file_page_retries: u8,
     scheduling: sync::Scheduling,
     #[cfg(smp_performance_lab)]
@@ -403,6 +411,9 @@ impl Processes {
                     writeln!(Serial, "process: cleanup pid={}", process.pid).ok();
                 }
             }
+            for lib in process.loaded_libs.into_iter().flatten() {
+                memory.release_backing(lib.backing);
+            }
         }
         let task_slots_after = self.slots.iter().flatten().count();
         let wait_records_after = self
@@ -503,6 +514,7 @@ impl Process {
             state: State::Ready,
             task: Some(task),
             signals: SignalState::new(),
+            loaded_libs: [None; 2],
             file_page_retries: 0,
             scheduling: sync::Scheduling::default(),
             #[cfg(smp_performance_lab)]
@@ -1126,6 +1138,19 @@ impl Processes {
             FileCall::RecoverDisk => journal::recover(&mut self.disk),
             FileCall::SockListen(port) => self.files.open_tcp_listen(task.files_mut(), port),
             FileCall::SockAccept(fd) => self.files.open_tcp_accept(task.files_mut(), fd),
+            FileCall::DlOpen { path, base } => {
+                let res = self.dlopen(memory, index, path.as_str(), base);
+                self.slots[index]
+                    .as_mut()
+                    .expect("dlopen caller")
+                    .reply(res);
+                return;
+            }
+            FileCall::DlSym { base, name } => {
+                let res = self.dlsym(index, base, name.as_str());
+                self.slots[index].as_mut().expect("dlsym caller").reply(res);
+                return;
+            }
         };
         process.reply(result);
     }
@@ -1159,6 +1184,151 @@ impl Processes {
             })
             .min()
             .map(|(_, index)| index)
+    }
+
+    fn dlopen(&mut self, memory: &mut Memory, index: usize, path: &str, base: u64) -> i64 {
+        use crate::elf::{SharedObject, R_X86_64_GLOB_DAT, R_X86_64_JUMP_SLOT, R_X86_64_RELATIVE};
+        if !base.is_multiple_of(4096) || !(0x4000_0000..0x7000_0000).contains(&base) {
+            return EINVAL;
+        }
+        let Ok(file) = self.archive.find(path) else {
+            return ENOENT;
+        };
+        let bytes = file.data;
+        let Ok(so) = SharedObject::parse(bytes) else {
+            return ENOEXEC;
+        };
+        let lib_slot = match self.slots[index]
+            .as_ref()
+            .expect("dlopen caller")
+            .loaded_libs
+            .iter()
+            .position(Option::is_none)
+        {
+            Some(s) => s,
+            None => return ENFILE,
+        };
+        let Some(backing) = memory.reserve_file_backing(bytes) else {
+            return ENOMEM;
+        };
+        let pid = self.slots[index].as_ref().expect("dlopen caller").pid;
+        let root = self.slots[index]
+            .as_ref()
+            .expect("dlopen caller")
+            .task
+            .as_ref()
+            .expect("live task")
+            .user_root();
+
+        for seg in so.segments() {
+            let first_page = seg.vaddr & !0xfff;
+            let end = (seg.vaddr + seg.memory_size).next_multiple_of(4096);
+            let mut page = first_page;
+            while page < end {
+                let target_va = base + page;
+                if !seg.writable {
+                    let file_page = (seg.file_offset + (page - first_page) as usize) / 4096;
+                    match memory.map_shared_code_page(
+                        root,
+                        target_va,
+                        backing,
+                        file_page,
+                        seg.executable,
+                    ) {
+                        Ok((frame, fresh)) => {
+                            writeln!(
+                                Serial,
+                                "dynlink: map-rx pid={pid} base={base:#x} vaddr={target_va:#x} frame={frame:#x} shared={}",
+                                u8::from(!fresh)
+                            )
+                            .ok();
+                        }
+                        Err(_) => {
+                            memory.release_backing(backing);
+                            return ENOMEM;
+                        }
+                    }
+                } else {
+                    let Ok(ptr) = memory.map_user_page(root, target_va, true, false) else {
+                        memory.release_backing(backing);
+                        return ENOMEM;
+                    };
+                    let seg_start = page.max(seg.vaddr);
+                    let file_end = seg.vaddr + seg.bytes.len() as u64;
+                    let copy_end = (page + 4096).min(file_end);
+                    if seg_start < copy_end {
+                        let first = (seg_start - seg.vaddr) as usize;
+                        let last = (copy_end - seg.vaddr) as usize;
+                        let src = &seg.bytes[first..last];
+                        unsafe {
+                            core::ptr::copy_nonoverlapping(
+                                src.as_ptr(),
+                                ptr.add((seg_start - page) as usize),
+                                src.len(),
+                            );
+                        }
+                    }
+                }
+                page += 4096;
+            }
+        }
+
+        let mut rela_count = 0usize;
+        for rela in so.relocations() {
+            let val = match rela.r_type {
+                R_X86_64_RELATIVE => base.wrapping_add_signed(rela.addend),
+                R_X86_64_GLOB_DAT | R_X86_64_JUMP_SLOT => {
+                    let Some(sym_va) = so.sym_value(rela.sym_index) else {
+                        continue;
+                    };
+                    base.wrapping_add(sym_va).wrapping_add_signed(rela.addend)
+                }
+                _ => continue,
+            };
+            let target_va = base + rela.offset;
+            if memory
+                .copy_to_task(root, target_va, &val.to_le_bytes(), pid)
+                .is_err()
+            {
+                memory.release_backing(backing);
+                return EFAULT;
+            }
+            rela_count += 1;
+        }
+        writeln!(
+            Serial,
+            "dynlink: relocate pid={pid} path={path} base={base:#x} relas={rela_count}"
+        )
+        .ok();
+        self.slots[index]
+            .as_mut()
+            .expect("dlopen caller")
+            .loaded_libs[lib_slot] = Some(LoadedLib {
+            base,
+            bytes,
+            backing,
+        });
+        base as i64
+    }
+
+    fn dlsym(&self, index: usize, base: u64, name: &str) -> i64 {
+        use crate::elf::SharedObject;
+        let process = self.slots[index].as_ref().expect("dlsym caller");
+        let Some(lib) = process
+            .loaded_libs
+            .iter()
+            .flatten()
+            .find(|lib| lib.base == base)
+        else {
+            return ENOENT;
+        };
+        let Ok(so) = SharedObject::parse(lib.bytes) else {
+            return ENOEXEC;
+        };
+        match so.lookup_symbol(name) {
+            Some(off) => (base + off) as i64,
+            None => ENOENT,
+        }
     }
 
     fn wake_readers(&mut self) {

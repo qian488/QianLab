@@ -85,8 +85,13 @@ impl Processes {
         }
         let parent_pid = parent.pid;
         let parent_handlers = parent.signals.handlers;
+        let parent_libs = parent.loaded_libs;
+        for lib in parent_libs.into_iter().flatten() {
+            memory.retain_backing(lib.backing);
+        }
         let mut child_proc = Process::new(pid as u64, parent_pid, child);
         child_proc.signals.handlers = parent_handlers;
+        child_proc.loaded_libs = parent_libs;
         self.slots[index] = Some(child_proc);
         self.next_pid += 1;
         writeln!(Serial, "process: fork parent={parent_pid} pid={pid} shared={shared} pages-before={before} pages-after={}", memory.available_pages()).ok();
@@ -137,6 +142,11 @@ impl Processes {
         match result {
             Ok(()) => {
                 process.signals.reset_handlers();
+                for lib in process.loaded_libs.iter_mut() {
+                    if let Some(l) = lib.take() {
+                        memory.release_backing(l.backing);
+                    }
+                }
                 writeln!(
                     Serial,
                     "process: exec pid={pid} path={path} argc={} old-root={old_root:#x} new-root={:#x} pages-before={before} pages-after={after}",
@@ -202,6 +212,11 @@ impl Processes {
         };
         let task = child.task.take().expect("exiting task");
         release_task(&mut self.pipes, &mut self.files, memory, task, pid);
+        for lib in child.loaded_libs.iter_mut() {
+            if let Some(l) = lib.take() {
+                memory.release_backing(l.backing);
+            }
+        }
         child.state = State::Exited(status);
 
         for process in self.slots.iter_mut().flatten() {

@@ -72,7 +72,7 @@ impl Memory {
             None if self.disk_page_cached(id) => BackingPageSource::CachedOrInMemory,
             None => return Err("disk page has not completed"),
         };
-        self.map_backing_page(root, address, id, 0, 0, source)
+        self.map_backing_page(root, address, id, 0, 0, false, source)
             .map(|(frame, _)| frame)
     }
 
@@ -183,6 +183,7 @@ impl Memory {
             copied.backing,
             copied.offset,
             flags,
+            false,
             BackingPageSource::Prepared(&mut frame),
         );
         // A cache hit or preflight error leaves the staging frame untouched.
@@ -220,6 +221,7 @@ impl Memory {
             id,
             offset,
             SHARED | if writable { WRITABLE } else { 0 },
+            false,
             BackingPageSource::CachedOrInMemory,
         )
     }
@@ -238,10 +240,31 @@ impl Memory {
             id,
             offset,
             if writable { COW } else { 0 },
+            false,
             BackingPageSource::CachedOrInMemory,
         )
     }
 
+    pub(crate) fn map_shared_code_page(
+        &mut self,
+        root: &UserRoot,
+        address: u64,
+        id: BackingId,
+        offset: usize,
+        executable: bool,
+    ) -> Result<(u64, bool), &'static str> {
+        self.map_backing_page(
+            root,
+            address,
+            id,
+            offset,
+            0,
+            executable,
+            BackingPageSource::CachedOrInMemory,
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
     fn map_backing_page(
         &mut self,
         root: &UserRoot,
@@ -249,6 +272,7 @@ impl Memory {
         id: BackingId,
         offset: usize,
         flags: u64,
+        executable: bool,
         input: BackingPageSource<'_>,
     ) -> Result<(u64, bool), &'static str> {
         assert!((ALIAS_A..USER_END).contains(&address) && address.is_multiple_of(PAGE_SIZE));
@@ -304,12 +328,12 @@ impl Memory {
             }
             return Err(error);
         }
-        if let Err(error) = self.map(
-            root.physical_address(),
-            address,
-            physical,
-            USER | NX | flags,
-        ) {
+        let pte_flags = if executable {
+            USER | flags
+        } else {
+            USER | NX | flags
+        };
+        if let Err(error) = self.map(root.physical_address(), address, physical, pte_flags) {
             self.release_user_frame(Frame(physical));
             if existing.is_none() {
                 self.frames.release(Frame(physical));

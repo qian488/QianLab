@@ -158,6 +158,8 @@ pub(crate) enum FileCall {
     RecoverDisk,
     SockListen(u16),
     SockAccept(u64),
+    DlOpen { path: ProgramPath, base: u64 },
+    DlSym { base: u64, name: ProgramPath },
 }
 
 pub(crate) const MAX_POLL_FDS: usize = 8;
@@ -702,6 +704,47 @@ pub(super) fn dispatch_syscall(frame: &mut Context, state: &mut RunState) -> boo
             );
         }
         77 if state.process_calls => virtio_net::irq_count() as i64,
+        78 if state.process_calls => {
+            let memory = unsafe { &*state.memory };
+            match ProgramPath::read(memory, state.root, argument, frame.registers[SAVED_RSI]) {
+                Ok(path) => {
+                    return state.stop_at_syscall(
+                        frame,
+                        Slice::File(
+                            FileCall::DlOpen {
+                                path,
+                                base: frame.registers[SAVED_RDX],
+                            },
+                            state.ticks_left,
+                        ),
+                    );
+                }
+                Err(error) => error,
+            }
+        }
+        79 if state.process_calls => {
+            let memory = unsafe { &*state.memory };
+            match ProgramPath::read(
+                memory,
+                state.root,
+                frame.registers[SAVED_RSI],
+                frame.registers[SAVED_RDX],
+            ) {
+                Ok(name) => {
+                    return state.stop_at_syscall(
+                        frame,
+                        Slice::File(
+                            FileCall::DlSym {
+                                base: argument,
+                                name,
+                            },
+                            state.ticks_left,
+                        ),
+                    );
+                }
+                Err(error) => error,
+            }
+        }
         _ => -38,
     };
     frame.registers[SAVED_RAX] = result as u64;

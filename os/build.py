@@ -22,6 +22,7 @@ import advanced_test
 import buddy_signal_test
 import computer_test
 import descriptor_test
+import dynlink_test
 import elf_test
 import exec_test
 import execution_test
@@ -740,6 +741,7 @@ def main():
         "smp-httpd-test": smp_httpd_test,
         "buddy-signal-test": buddy_signal_test,
         "reactor-test": reactor_test,
+        "dynlink-test": dynlink_test,
         "qfs-test": qfs_test,
         "smp-qfs-test": smp_qfs_test,
     }
@@ -752,7 +754,7 @@ def main():
                            "smp-performance-test", "smp-scaling-test", "smp-scaling-bench",
                            "smp-locality-test", "smp-locality-bench", "smp-r12-test",
                            "virtio-blk-test", "virtio-net-test", "net-boot-test", "tcp-http-test",
-                           "httpd-test", "smp-httpd-test", "reactor-test", "qfs-test", "smp-qfs-test"}
+                           "httpd-test", "smp-httpd-test", "reactor-test", "dynlink-test", "qfs-test", "smp-qfs-test"}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["check", "build", "run", "computer", "smoke", "replay", "memory-test",
                                            "native-test", "scheduler-test", "advanced-test", "keyboard-test", "elf-test", "smp-test",
