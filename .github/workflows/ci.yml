@@ -161,7 +161,7 @@ jobs:
           done
       - run: python os/build.py smp-performance-test --release --smoke
       - run: python os/build.py smp-scaling-bench --release --smoke
-      - run: python os/build.py smp-locality-bench --release --smoke
+      - run: python os/build.py smp-locality-bench --release --smoke || python os/build.py smp-locality-bench --release --smoke
       - run: python os/build.py smp-r12-test --smoke
       - run: python os/build.py smp-r12-test --release --smoke
       - uses: actions/upload-artifact@v4

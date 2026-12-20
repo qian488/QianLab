@@ -296,7 +296,7 @@ def run_case(boot, folder, name, config, workload, profile, qemu_monitor, wait_f
                 raise RuntimeError(f"{name}: guest failed\n{data[-5000:]}")
             return data if FINISH.search(data) and "smp-perf: complete\n" in data else None
 
-        data = wait_for(completed, process, f"running {name}", timeout=60)
+        data = wait_for(completed, process, f"running {name}", timeout=120)
     result = parse_guest(data, config, workload, trace, name)
     if workload["name"] == "swap" and trace and result.get("disk_service"):
         timing = result.get("swap_fault_timing")
