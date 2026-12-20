@@ -7,7 +7,7 @@ use crate::files::{FileRead, EBADF};
 use crate::memory::Memory;
 use crate::pipe::{self, End, Operation, Request};
 use crate::vmem;
-use crate::{interrupts, net, qfs, screen, speaker, virtio_blk, Serial};
+use crate::{buddy, interrupts, net, qfs, screen, speaker, virtio_blk, Serial};
 
 use super::{
     Context, Outcome, RunState, MAX_PROGRAM_PATH, SAVED_R10, SAVED_R8, SAVED_R9, SAVED_RAX,
@@ -106,6 +106,7 @@ pub(crate) enum Slice {
         limit: u32,
     },
     Sync(SyncCall),
+    Signal(SignalCall),
     Poll(PollRequest),
     Dup2 {
         old: u64,
@@ -127,6 +128,19 @@ pub(crate) enum Slice {
 pub(crate) struct SyncCall {
     pub(crate) number: u64,
     pub(crate) arguments: [u64; 5],
+}
+
+pub(crate) enum SignalCall {
+    Kill {
+        pid: u64,
+        signo: u64,
+    },
+    SigAction {
+        signo: u64,
+        handler: u64,
+        trampoline: u64,
+    },
+    SigReturn,
 }
 
 // Keep path staging inline across the interrupt and scheduler boundary.
@@ -650,6 +664,29 @@ pub(super) fn dispatch_syscall(frame: &mut Context, state: &mut RunState) -> boo
                 },
             );
         }
+        71 if state.process_calls => {
+            return state.stop_at_syscall(
+                frame,
+                Slice::Signal(SignalCall::Kill {
+                    pid: argument,
+                    signo: frame.registers[SAVED_RSI],
+                }),
+            );
+        }
+        72 if state.process_calls => {
+            return state.stop_at_syscall(
+                frame,
+                Slice::Signal(SignalCall::SigAction {
+                    signo: argument,
+                    handler: frame.registers[SAVED_RSI],
+                    trampoline: frame.registers[SAVED_RDX],
+                }),
+            );
+        }
+        73 if state.process_calls => {
+            return state.stop_at_syscall(frame, Slice::Signal(SignalCall::SigReturn));
+        }
+        74 if state.process_calls => buddy::run_kernel_lab().unwrap_or_else(|error| error),
         _ => -38,
     };
     frame.registers[SAVED_RAX] = result as u64;

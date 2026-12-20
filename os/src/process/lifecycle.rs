@@ -84,7 +84,10 @@ impl Processes {
             self.pipes.duplicate(end);
         }
         let parent_pid = parent.pid;
-        self.slots[index] = Some(Process::new(pid as u64, parent_pid, child));
+        let parent_handlers = parent.signals.handlers;
+        let mut child_proc = Process::new(pid as u64, parent_pid, child);
+        child_proc.signals.handlers = parent_handlers;
+        self.slots[index] = Some(child_proc);
         self.next_pid += 1;
         writeln!(Serial, "process: fork parent={parent_pid} pid={pid} shared={shared} pages-before={before} pages-after={}", memory.available_pages()).ok();
         Ok(pid)
@@ -133,6 +136,7 @@ impl Processes {
         let path = path.escape_default();
         match result {
             Ok(()) => {
+                process.signals.reset_handlers();
                 writeln!(
                     Serial,
                     "process: exec pid={pid} path={path} argc={} old-root={old_root:#x} new-root={:#x} pages-before={before} pages-after={after}",

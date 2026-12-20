@@ -19,6 +19,7 @@ import time
 import async_disk_test
 import atomic_lock_test
 import advanced_test
+import buddy_signal_test
 import computer_test
 import descriptor_test
 import elf_test
@@ -736,6 +737,7 @@ def main():
         "tcp-http-test": tcp_http_test,
         "httpd-test": httpd_test,
         "smp-httpd-test": smp_httpd_test,
+        "buddy-signal-test": buddy_signal_test,
         "qfs-test": qfs_test,
         "smp-qfs-test": smp_qfs_test,
     }

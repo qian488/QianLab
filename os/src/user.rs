@@ -20,7 +20,7 @@ use crate::{interrupts, Serial};
 
 mod abi;
 use abi::dispatch_syscall;
-pub(crate) use abi::{FileCall, PollRequest, Slice, SyncCall, MAX_POLL_FDS};
+pub(crate) use abi::{FileCall, PollRequest, SignalCall, Slice, SyncCall, MAX_POLL_FDS};
 
 global_asm!(
     include_str!("user.S"),
@@ -798,6 +798,54 @@ impl Task {
         self.image.context.registers[SAVED_RAX] = value as u64;
     }
 
+    /// Push a saved user register frame + return trampoline onto the user stack
+    /// (below the 128-byte System V red zone) and redirect RIP to the Ring-3 signal handler.
+    pub(crate) fn deliver_signal(
+        &mut self,
+        memory: &mut Memory,
+        pid: u64,
+        signo: u8,
+        handler: u64,
+        trampoline: u64,
+    ) -> Result<u64, ()> {
+        let old_rip = self.image.context.rip;
+        let old_rsp = self.image.context.rsp;
+        // 128-byte red zone + 144-byte saved frame + 8-byte return trampoline address.
+        let frame_base = old_rsp.checked_sub(128 + 144).ok_or(())? & !0xf;
+        let new_rsp = frame_base.checked_sub(8).ok_or(())?;
+        let mut buf = [0u8; 152];
+        buf[0..8].copy_from_slice(&trampoline.to_le_bytes());
+        for (i, &reg) in self.image.context.registers.iter().enumerate() {
+            buf[8 + i * 8..16 + i * 8].copy_from_slice(&reg.to_le_bytes());
+        }
+        buf[128..136].copy_from_slice(&old_rip.to_le_bytes());
+        buf[136..144].copy_from_slice(&old_rsp.to_le_bytes());
+        buf[144..152].copy_from_slice(&self.image.context.rflags.to_le_bytes());
+        memory.copy_to_task(self.user_root(), new_rsp, &buf, pid)?;
+        self.image.context.rip = handler;
+        self.image.context.rsp = new_rsp;
+        self.image.context.registers[SAVED_RDI] = u64::from(signo);
+        Ok(old_rip)
+    }
+
+    /// Restore the saved user register frame from the user stack on `SYS_SIGRETURN`.
+    pub(crate) fn restore_signal_frame(&mut self, memory: &Memory) -> Result<u64, ()> {
+        let frame_base = self.image.context.rsp;
+        let mut buf = [0u8; 144];
+        memory.copy_from_task(self.user_root(), frame_base, &mut buf)?;
+        for (i, slot) in self.image.context.registers.iter_mut().enumerate() {
+            *slot = u64::from_le_bytes(buf[i * 8..(i + 1) * 8].try_into().expect("u64"));
+        }
+        let saved_rip = u64::from_le_bytes(buf[120..128].try_into().expect("rip"));
+        let saved_rsp = u64::from_le_bytes(buf[128..136].try_into().expect("rsp"));
+        let saved_rflags = u64::from_le_bytes(buf[136..144].try_into().expect("rflags"));
+        self.image.context.rip = saved_rip;
+        self.image.context.rsp = saved_rsp;
+        // Preserve user arithmetic/direction flags while enforcing IF=1 and IOPL=0.
+        self.image.context.rflags = (saved_rflags & 0x0000_0dd5) | 0x202;
+        Ok(saved_rip)
+    }
+
     pub(crate) fn disk_page_failure(&self, address: u64) -> Outcome {
         let context = &self.image.context;
         Outcome::Fault {
@@ -995,6 +1043,7 @@ pub(crate) fn run(memory: &Memory, root: &UserRoot) -> Result<Outcome, &'static 
         | Slice::FutexWait { .. }
         | Slice::FutexWake { .. }
         | Slice::Sync(_)
+        | Slice::Signal(_)
         | Slice::Poll(_)
         | Slice::Dup2 { .. }
         | Slice::ReadDiskAsync(..)

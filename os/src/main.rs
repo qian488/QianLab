@@ -10,6 +10,7 @@ use core::panic::PanicInfo;
 mod advanced_lab;
 mod allocator;
 mod ata;
+mod buddy;
 mod console;
 mod demo;
 mod elf;

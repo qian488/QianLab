@@ -22,6 +22,8 @@ static KEY_HEAD: AtomicUsize = AtomicUsize::new(0);
 static KEY_TAIL: AtomicUsize = AtomicUsize::new(0);
 static KEY_EXTENDED: AtomicBool = AtomicBool::new(false);
 static KEYS_HELD: AtomicU16 = AtomicU16::new(0);
+static CTRL_HELD: AtomicBool = AtomicBool::new(false);
+static CTRL_C_PENDING: AtomicBool = AtomicBool::new(false);
 
 extern "C" {
     static qian_interrupt_handlers: [usize; 256];
@@ -145,12 +147,23 @@ pub fn buttons() -> u8 {
     ((keys | (keys >> 5)) & 0x1f) as u8
 }
 
-fn track_key(code: u8) {
+fn track_key(code: u8) -> bool {
     if code == 0xe0 {
         KEY_EXTENDED.store(true, Ordering::Relaxed);
-        return;
+        return false;
     }
-    let held = match (KEY_EXTENDED.swap(false, Ordering::Relaxed), code & 0x7f) {
+    let extended = KEY_EXTENDED.swap(false, Ordering::Relaxed);
+    let scancode = code & 0x7f;
+    let released = code & 0x80 != 0;
+    if scancode == 0x1d {
+        CTRL_HELD.store(!released, Ordering::Relaxed);
+        return false;
+    }
+    if !extended && !released && scancode == 0x2e && CTRL_HELD.load(Ordering::Relaxed) {
+        CTRL_C_PENDING.store(true, Ordering::Release);
+        return true;
+    }
+    let held = match (extended, scancode) {
         (true, 0x48) => 1,
         (true, 0x50) => 2,
         (true, 0x4b) => 4,
@@ -160,13 +173,22 @@ fn track_key(code: u8) {
         (false, 0x1f) => 2 << 5,
         (false, 0x1e) => 4 << 5,
         (false, 0x20) => 8 << 5,
-        _ => return,
+        _ => return false,
     };
-    if code & 0x80 == 0 {
+    if !released {
         KEYS_HELD.fetch_or(held, Ordering::Relaxed);
     } else {
         KEYS_HELD.fetch_and(!held, Ordering::Relaxed);
     }
+    false
+}
+
+pub(crate) fn take_ctrl_c() -> bool {
+    CTRL_C_PENDING.swap(false, Ordering::AcqRel)
+}
+
+pub(crate) fn ctrl_c_pending() -> bool {
+    CTRL_C_PENDING.load(Ordering::Acquire)
 }
 
 pub fn key() -> Option<u8> {
@@ -201,6 +223,7 @@ pub(crate) fn idle_until_io(
     // before any IRQ that became pending while interrupts were masked.
     unsafe { asm!("cli", options(nostack)) };
     if (waiting_for_key && key_pending())
+        || ctrl_c_pending()
         || timer_sample.is_some_and(|tick| tick != ticks())
         || (waiting_for_disk && ata::irq_pending())
     {
@@ -279,10 +302,10 @@ extern "C" fn qian_interrupt_dispatch(
         }
         33 => {
             let code = inb(0x60);
-            track_key(code);
+            let consumed = track_key(code);
             // Set-1 releases and extended prefixes have the high bit set.
             // Movement accepts the make byte shared by arrows and the keypad.
-            if code & 0x80 == 0 {
+            if !consumed && code & 0x80 == 0 {
                 enqueue_key(code);
             }
         }

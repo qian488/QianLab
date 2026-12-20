@@ -13,7 +13,7 @@ use crate::smp::performance;
 use crate::smp::Scheduler;
 #[cfg(smp_scheduler_lab)]
 use crate::user::RemoteSlice;
-use crate::user::{FileCall, Outcome, PollRequest, Slice, Task};
+use crate::user::{FileCall, Outcome, PollRequest, SignalCall, Slice, Task};
 use crate::vmem::{self, FutexKey};
 use crate::{interrupts, journal, Serial};
 
@@ -165,11 +165,46 @@ impl FilePageWait {
     }
 }
 
+#[derive(Clone, Copy)]
+struct SignalState {
+    pending: u32,
+    handlers: [(u64, u64); 32],
+}
+
+impl SignalState {
+    const fn new() -> Self {
+        Self {
+            pending: 0,
+            handlers: [(0, 0); 32],
+        }
+    }
+
+    fn raise(&mut self, signo: u8) {
+        if (1..32).contains(&signo) {
+            self.pending |= 1u32 << signo;
+        }
+    }
+
+    fn pop_pending(&mut self) -> Option<u8> {
+        if self.pending == 0 {
+            return None;
+        }
+        let bit = self.pending.trailing_zeros() as u8;
+        self.pending &= !(1u32 << bit);
+        Some(bit)
+    }
+
+    fn reset_handlers(&mut self) {
+        self.handlers = [(0, 0); 32];
+    }
+}
+
 struct Process {
     pid: u64,
     parent: u64,
     state: State,
     task: Option<Task>,
+    signals: SignalState,
     file_page_retries: u8,
     scheduling: sync::Scheduling,
     #[cfg(smp_performance_lab)]
@@ -466,6 +501,7 @@ impl Process {
             parent,
             state: State::Ready,
             task: Some(task),
+            signals: SignalState::new(),
             file_page_retries: 0,
             scheduling: sync::Scheduling::default(),
             #[cfg(smp_performance_lab)]
@@ -531,6 +567,7 @@ impl Processes {
             self.wake_futex_timeouts(tick);
             self.wake_mutex_timeouts(tick);
             self.wake_readers();
+            self.service_ctrl_c();
             self.wake_pipe_waiters(memory);
             self.wake_poll_waiters(memory, interrupts::ticks());
             let older_reader = self.oldest_reader().is_some();
@@ -552,6 +589,11 @@ impl Processes {
                     return Ok(outcome);
                 }
                 continue;
+            }
+            match self.deliver_pending_signal(memory, index) {
+                SignalDelivery::Terminated(Some(outcome)) => return Ok(outcome),
+                SignalDelivery::Terminated(None) => continue,
+                SignalDelivery::Continue => {}
             }
             let event = self.run_task(memory, index, older_reader)?;
             if let Some(outcome) = self.handle_slice(memory, index, event) {
@@ -716,6 +758,7 @@ impl Processes {
             }
             Slice::FutexWake { address, limit } => self.futex_wake(index, address, limit),
             Slice::Sync(call) => self.sync_call(memory, index, call),
+            Slice::Signal(call) => self.signal_call(memory, index, call),
             Slice::Poll(request) => self.poll_call(memory, index, request),
             Slice::Dup2 { old, new } => self.duplicate_descriptor(index, old, new),
             Slice::ReadDiskAsync(read, mode) => {
@@ -1124,4 +1167,150 @@ impl Processes {
             writeln!(Serial, "process: wake pid={} key={code:#x}", reader.pid).ok();
         }
     }
+
+    fn service_ctrl_c(&mut self) {
+        if !interrupts::take_ctrl_c() {
+            return;
+        }
+        // Deliver SIGINT (2) to the highest-PID live foreground process.
+        let target_idx = self
+            .slots
+            .iter()
+            .enumerate()
+            .filter_map(|(i, slot)| {
+                let p = slot.as_ref()?;
+                (p.task.is_some() && !matches!(p.state, State::Exited(_))).then_some((p.pid, i))
+            })
+            .max_by_key(|&(pid, _)| pid)
+            .map(|(_, i)| i);
+        if let Some(idx) = target_idx {
+            let p = self.slots[idx].as_mut().expect("ctrl-c target");
+            let pid = p.pid;
+            p.signals.raise(2);
+            if matches!(p.state, State::WaitingKey(_) | State::WaitingPoll(_)) {
+                p.reply(-4); // EINTR
+            }
+            writeln!(Serial, "signal: ctrl-c target_pid={pid} signo=2").ok();
+        }
+    }
+
+    fn signal_call(&mut self, memory: &Memory, index: usize, call: SignalCall) {
+        match call {
+            SignalCall::Kill { pid, signo } => {
+                if !(1..32).contains(&signo) {
+                    self.slots[index].as_mut().expect("caller").reply(EINVAL);
+                    return;
+                }
+                let sender_pid = self.slots[index].as_ref().expect("caller").pid;
+                let target_idx = self.slots.iter().position(|slot| {
+                    slot.as_ref()
+                        .is_some_and(|p| p.pid == pid && p.task.is_some())
+                });
+                let Some(tidx) = target_idx else {
+                    self.slots[index].as_mut().expect("caller").reply(-3); // ESRCH
+                    return;
+                };
+                let target = self.slots[tidx].as_mut().expect("signal target");
+                target.signals.raise(signo as u8);
+                if matches!(target.state, State::WaitingKey(_) | State::WaitingPoll(_)) {
+                    target.reply(-4); // EINTR
+                }
+                writeln!(
+                    Serial,
+                    "signal: send from={sender_pid} to={pid} signo={signo}"
+                )
+                .ok();
+                self.slots[index].as_mut().expect("caller").reply(0);
+            }
+            SignalCall::SigAction {
+                signo,
+                handler,
+                trampoline,
+            } => {
+                if !(1..32).contains(&signo) || signo == 9 {
+                    self.slots[index].as_mut().expect("caller").reply(EINVAL);
+                    return;
+                }
+                let p = self.slots[index].as_mut().expect("caller");
+                p.signals.handlers[signo as usize] = (handler, trampoline);
+                writeln!(
+                    Serial,
+                    "signal: action pid={} signo={signo} handler={handler:#x}",
+                    p.pid
+                )
+                .ok();
+                p.reply(0);
+            }
+            SignalCall::SigReturn => {
+                let p = self.slots[index].as_mut().expect("caller");
+                let pid = p.pid;
+                let task = p.task.as_mut().expect("live task");
+                match task.restore_signal_frame(memory) {
+                    Ok(rip) => {
+                        writeln!(Serial, "signal: return pid={pid} rip={rip:#x}").ok();
+                    }
+                    Err(()) => {
+                        writeln!(Serial, "signal: bad-frame pid={pid}").ok();
+                        p.reply(EFAULT);
+                    }
+                }
+            }
+        }
+    }
+
+    fn deliver_pending_signal(&mut self, memory: &mut Memory, index: usize) -> SignalDelivery {
+        let Some(signo) = self.slots[index]
+            .as_mut()
+            .and_then(|p| p.signals.pop_pending())
+        else {
+            return SignalDelivery::Continue;
+        };
+        let (pid, handler, trampoline) = {
+            let p = self.slots[index].as_ref().expect("signal target");
+            let (h, t) = p.signals.handlers[signo as usize];
+            (p.pid, h, t)
+        };
+        if signo == 9 || handler == 0 {
+            let status = 128 + u64::from(signo);
+            writeln!(
+                Serial,
+                "signal: terminate pid={pid} signo={signo} status={status}"
+            )
+            .ok();
+            let outcome = Outcome::Exit {
+                status,
+                output: None,
+            };
+            return SignalDelivery::Terminated(self.finish_process(memory, index, outcome));
+        }
+        let task = self.slots[index]
+            .as_mut()
+            .expect("signal target")
+            .task
+            .as_mut()
+            .expect("live task");
+        match task.deliver_signal(memory, pid, signo, handler, trampoline) {
+            Ok(old_rip) => {
+                writeln!(
+                    Serial,
+                    "signal: deliver pid={pid} signo={signo} handler={handler:#x} rip={old_rip:#x}"
+                )
+                .ok();
+                SignalDelivery::Continue
+            }
+            Err(()) => {
+                writeln!(Serial, "signal: stack-fault pid={pid} signo={signo}").ok();
+                let outcome = Outcome::Exit {
+                    status: 128 + u64::from(signo),
+                    output: None,
+                };
+                SignalDelivery::Terminated(self.finish_process(memory, index, outcome))
+            }
+        }
+    }
+}
+
+enum SignalDelivery {
+    Continue,
+    Terminated(Option<Outcome>),
 }

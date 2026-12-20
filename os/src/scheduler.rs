@@ -41,6 +41,7 @@ pub(crate) fn run_elf(memory: &mut Memory, mut task: Task) -> Result<Outcome, &'
                 | Slice::FutexWait { .. }
                 | Slice::FutexWake { .. }
                 | Slice::Sync(_)
+                | Slice::Signal(_)
                 | Slice::Poll(_)
                 | Slice::Dup2 { .. },
             ) => break Err("unexpected process request"),
@@ -272,6 +273,7 @@ fn round_robin<const N: usize>(
                 | Slice::FutexWait { .. }
                 | Slice::FutexWake { .. }
                 | Slice::Sync(_)
+                | Slice::Signal(_)
                 | Slice::Poll(_)
                 | Slice::Dup2 { .. }
                 | Slice::ReadDiskAsync(..)
