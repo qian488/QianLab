@@ -239,6 +239,45 @@ impl Processes {
         .ok();
     }
 
+    pub(super) fn epoll_wait_call(
+        &mut self,
+        memory: &mut Memory,
+        index: usize,
+        epfd: u64,
+        address: u64,
+        max_events: usize,
+        deadline: Option<u64>,
+    ) {
+        let task = self.slots[index]
+            .as_ref()
+            .expect("epoll caller")
+            .task
+            .as_ref()
+            .expect("live task");
+        let interests = match self.files.epoll_interests(task.files(), epfd) {
+            Ok(list) => list,
+            Err(err) => {
+                self.slots[index].as_mut().expect("epoll caller").reply(err);
+                return;
+            }
+        };
+        let mut fds = [crate::user::PollFd { fd: 0, events: 0 }; MAX_POLL_FDS];
+        let count = interests.len().min(MAX_POLL_FDS);
+        for (dst, &(fd, ev)) in fds[..count].iter_mut().zip(&interests[..count]) {
+            dst.fd = fd as i32;
+            dst.events = ev;
+        }
+        let req = PollRequest {
+            address,
+            count,
+            max_out: max_events.min(MAX_POLL_FDS),
+            is_epoll: true,
+            deadline,
+            fds,
+        };
+        self.poll_call(memory, index, req);
+    }
+
     pub(super) fn poll_ready(
         pipes: &Pipes,
         files: &crate::files::OpenFiles,
@@ -268,6 +307,32 @@ impl Processes {
         }
         if request.count == 0 {
             return Some(0);
+        }
+        if request.is_epoll {
+            // Write compact Linux-like epoll_event array: [{ events: u32, fd: u32 }; written]
+            let mut bytes = [0u8; MAX_POLL_FDS * 8];
+            let mut written = 0usize;
+            for (fd, &revents) in request.fds[..request.count].iter().zip(&results) {
+                if revents != 0 && written < request.max_out {
+                    let off = written * 8;
+                    bytes[off..off + 4].copy_from_slice(&u32::from(revents).to_le_bytes());
+                    bytes[off + 4..off + 8].copy_from_slice(&(fd.fd as u32).to_le_bytes());
+                    written += 1;
+                }
+            }
+            if written > 0
+                && memory
+                    .copy_to_task(
+                        task.user_root(),
+                        request.address,
+                        &bytes[..written * 8],
+                        process.pid,
+                    )
+                    .is_err()
+            {
+                return Some(EFAULT);
+            }
+            return Some(written as i64);
         }
         // Preserve the input fields even when another process shares the array.
         let mut bytes = [0; MAX_POLL_FDS * 8];

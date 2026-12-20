@@ -38,13 +38,15 @@ pub(crate) use user_io::{CopiedCowPage, PreparedCowCopy};
 const HANDOFF_ADDRESS: usize = 0x5000;
 const BOOT_ROOT: u64 = 0x1000;
 const DIRECT_BASE: u64 = 0xffff_8000_0000_0000;
+pub(crate) const HW_IOAPIC_VADDR: u64 = 0xffff_8080_0000_0000;
+pub(crate) const HW_LAPIC_VADDR: u64 = 0xffff_8080_0000_1000;
+pub(crate) const HW_LFB_VADDR: u64 = 0xffff_8080_0020_0000;
 const DIRECT_LIMIT: u64 = 1 << 47;
 const LARGE_SIZE: u64 = 0x20_0000;
 const PAGE_ADDRESS: u64 = 0x000f_ffff_ffff_f000;
 const PRESENT: u64 = 1;
 const WRITABLE: u64 = 1 << 1;
 const USER: u64 = 1 << 2;
-#[cfg(smp_lab)]
 const UNCACHED: u64 = (1 << 4) | (1 << 3);
 const HUGE: u64 = 1 << 7;
 const COW: u64 = 1 << 9; // Available to software in a present 4 KiB PTE.
@@ -64,6 +66,9 @@ pub(crate) const OUT_OF_FRAMES: &str = "physical pages exhausted";
 struct Table([u64; 512]);
 
 static mut BOOTSTRAP_TABLES: [Table; TABLE_COUNT] = [Table([0; 512]); TABLE_COUNT];
+static mut HW_MMIO_PDPT: Table = Table([0; 512]);
+static mut HW_MMIO_PD: Table = Table([0; 512]);
+static mut HW_MMIO_PT: Table = Table([0; 512]);
 
 pub struct Memory {
     frames: FrameAllocator,
@@ -426,6 +431,41 @@ impl Memory {
 
     pub fn root(&self) -> u64 {
         self.root
+    }
+
+    /// Map IOAPIC (0xFEC0_0000), LAPIC (0xFEE0_0000), and optional 2 MiB linear framebuffer BAR0
+    /// into PML4 slot 257 (`0xffff_8080_0000_0000`) using static `.bss` page tables so zero
+    /// physical frames are consumed from `FrameAllocator`.
+    pub(crate) fn map_hw_mmio(&mut self, lfb_phys: Option<u64>) {
+        let pdpt_phys = (&raw const HW_MMIO_PDPT) as u64;
+        let pd_phys = (&raw const HW_MMIO_PD) as u64;
+        let pt_phys = (&raw const HW_MMIO_PT) as u64;
+        unsafe {
+            let pt = (&raw mut HW_MMIO_PT).cast::<u64>();
+            pt.add(0)
+                .write_volatile(0xfec0_0000 | PRESENT | WRITABLE | UNCACHED);
+            pt.add(1)
+                .write_volatile(0xfee0_0000 | PRESENT | WRITABLE | UNCACHED);
+
+            let pd = (&raw mut HW_MMIO_PD).cast::<u64>();
+            pd.add(0).write_volatile(pt_phys | PRESENT | WRITABLE);
+            if let Some(fb) = lfb_phys {
+                let aligned = fb & !(LARGE_SIZE - 1);
+                pd.add(1)
+                    .write_volatile(aligned | PRESENT | WRITABLE | HUGE | (1 << 3));
+            }
+
+            let pdpt = (&raw mut HW_MMIO_PDPT).cast::<u64>();
+            pdpt.add(0).write_volatile(pd_phys | PRESENT | WRITABLE);
+
+            let entry = pdpt_phys | PRESENT | WRITABLE;
+            self.table(self.root).add(257).write_volatile(entry);
+            let cur = read_cr3();
+            if cur != self.root {
+                self.table(cur).add(257).write_volatile(entry);
+            }
+            write_cr3(cur);
+        }
     }
 
     pub fn verify_aliases(&mut self) -> Result<(), &'static str> {

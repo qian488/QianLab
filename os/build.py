@@ -33,6 +33,7 @@ import fork_test
 import fs_test
 import futex_test
 import httpd_test
+import hw_modern_test
 import io_scheduling_test
 import keyboard_test
 import memory_pressure_test
@@ -748,6 +749,7 @@ def main():
         "selfhost-test": selfhost_test,
         "native-opt-test": native_opt_test,
         "distro-test": distro_test,
+        "hw-modern-test": hw_modern_test,
         "qfs-test": qfs_test,
         "smp-qfs-test": smp_qfs_test,
     }

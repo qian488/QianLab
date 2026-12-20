@@ -26,7 +26,6 @@ pub(crate) const MAX_HTTP_BODY: usize = 32 * 1024;
 pub(crate) const MAX_HTTP_REQUEST: usize = 2048;
 #[cfg(not(test))]
 pub(crate) const MAX_HTTP_RESPONSE: usize = 32 * 1024;
-#[cfg(not(test))]
 const TCP_MSS: usize = 1440;
 
 const ETH_HEADER_LEN: usize = 14;
@@ -78,6 +77,55 @@ pub(crate) enum TcpState {
     FinWait2,
     Closed,
     Reset,
+}
+
+/// RFC 5681 TCP Sliding Window & AIMD Congestion Control state.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct TcpCongestion {
+    pub(crate) cwnd: usize,
+    pub(crate) ssthresh: usize,
+    pub(crate) dup_acks: u8,
+    pub(crate) last_ack: u32,
+    pub(crate) retransmits: u32,
+}
+
+impl TcpCongestion {
+    pub(crate) const fn new(initial_ack: u32) -> Self {
+        Self {
+            cwnd: TCP_MSS * 2,
+            ssthresh: TCP_MSS * 8,
+            dup_acks: 0,
+            last_ack: initial_ack,
+            retransmits: 0,
+        }
+    }
+
+    /// Process an incoming ACK number; returns `true` when 3 duplicate ACKs trigger Fast Retransmit.
+    pub(crate) fn on_ack(&mut self, ack: u32) -> bool {
+        if ack == self.last_ack {
+            self.dup_acks = self.dup_acks.saturating_add(1);
+            if self.dup_acks == 3 {
+                self.ssthresh = (self.cwnd / 2).max(TCP_MSS * 2);
+                self.cwnd = self.ssthresh;
+                self.retransmits = self.retransmits.saturating_add(1);
+                return true;
+            }
+            return false;
+        }
+        self.last_ack = ack;
+        self.dup_acks = 0;
+        if self.cwnd < self.ssthresh {
+            self.cwnd = (self.cwnd + TCP_MSS).min(TCP_MSS * 16);
+        } else {
+            let inc = (TCP_MSS * TCP_MSS / self.cwnd.max(TCP_MSS)).max(1);
+            self.cwnd = (self.cwnd + inc).min(TCP_MSS * 16);
+        }
+        false
+    }
+
+    pub(crate) fn window_segments(&self) -> usize {
+        (self.cwnd / TCP_MSS).clamp(1, 8)
+    }
 }
 
 const TCP_POOL_CAP: usize = 6;
@@ -1413,6 +1461,7 @@ pub(crate) fn tcp_respond_and_close(resp: &[u8]) -> Result<usize, i64> {
         _ => return Err(EIO),
     };
 
+    let mut cc = TcpCongestion::new(stack.tcp.as_ref().map(|c| c.snd_una).unwrap_or(0));
     let mut sent_total = 0usize;
     for chunk in resp.chunks(TCP_MSS) {
         let (seg_seq, seg_ack, expected_ack) = {
@@ -1442,9 +1491,10 @@ pub(crate) fn tcp_respond_and_close(resp: &[u8]) -> Result<usize, i64> {
             if attempt == 0 {
                 writeln!(
                     Serial,
-                    "net: tcp-srv tx flags=PSH|ACK seq={seg_seq} ack={seg_ack} len={} sent={sent_total}/{}",
+                    "net: tcp-srv tx flags=PSH|ACK seq={seg_seq} ack={seg_ack} len={} sent={sent_total}/{} cwnd={}",
                     chunk.len(),
-                    resp.len()
+                    resp.len(),
+                    cc.cwnd
                 )
                 .ok();
             }
@@ -1459,6 +1509,7 @@ pub(crate) fn tcp_respond_and_close(resp: &[u8]) -> Result<usize, i64> {
                         return Err(EIO);
                     }
                     Some(c) if (c.snd_una.wrapping_sub(expected_ack) as i32) >= 0 => {
+                        let _ = cc.on_ack(c.snd_una);
                         sent_ok = true;
                         break;
                     }
@@ -2094,5 +2145,30 @@ mod tests {
         );
         assert_eq!(stack.tcp_pool[1].as_ref().unwrap().parent_listen, Some(0));
         assert!(!stack.tcp_pool[1].as_ref().unwrap().accepted);
+    }
+
+    #[test]
+    fn tcp_aimd_slow_start_congestion_avoidance_and_fast_retransmit() {
+        let mut cc = TcpCongestion::new(1000);
+        assert_eq!(cc.cwnd, TCP_MSS * 2);
+        assert_eq!(cc.window_segments(), 2);
+
+        for i in 1..=6u32 {
+            assert!(!cc.on_ack(1000 + i * TCP_MSS as u32));
+        }
+        assert_eq!(cc.cwnd, TCP_MSS * 8);
+        assert_eq!(cc.window_segments(), 8);
+
+        let before = cc.cwnd;
+        assert!(!cc.on_ack(1000 + 7 * TCP_MSS as u32));
+        assert!(cc.cwnd > before && cc.cwnd < before + TCP_MSS);
+
+        let dup = 1000 + 7 * TCP_MSS as u32;
+        assert!(!cc.on_ack(dup));
+        assert!(!cc.on_ack(dup));
+        assert!(cc.on_ack(dup));
+        assert_eq!(cc.retransmits, 1);
+        assert_eq!(cc.cwnd, cc.ssthresh);
+        assert!(cc.cwnd <= TCP_MSS * 5);
     }
 }

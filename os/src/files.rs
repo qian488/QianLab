@@ -30,6 +30,7 @@ enum OpenBacking {
         dirty: bool,
     },
     TcpSocket(usize),
+    Epoll(Vec<(u32, u16)>),
 }
 
 struct OpenFile {
@@ -168,6 +169,84 @@ impl OpenFiles {
         match &self.0[id].as_ref().expect("open file description").backing {
             OpenBacking::Initramfs(_) | OpenBacking::QianFs { .. } => 1, // POLLIN
             OpenBacking::TcpSocket(sock_id) => net::tcp_sock_poll_events(*sock_id),
+            OpenBacking::Epoll(_) => 0,
+        }
+    }
+
+    pub(crate) fn open_epoll(&mut self, files: &mut Files) -> i64 {
+        let Some(fd) = files.descriptors.iter().position(Option::is_none) else {
+            return EMFILE;
+        };
+        let Some(id) = self.0.iter().position(Option::is_none) else {
+            return ENFILE;
+        };
+        self.0[id] = Some(OpenFile {
+            backing: OpenBacking::Epoll(Vec::new()),
+            offset: 0,
+            refs: 1,
+        });
+        files.descriptors[fd] = Some(Descriptor::File(id));
+        fd as i64
+    }
+
+    pub(crate) fn epoll_ctl(
+        &mut self,
+        files: &Files,
+        epfd: u64,
+        op: u64,
+        target_fd: u32,
+        events: u16,
+    ) -> i64 {
+        const EPOLL_CTL_ADD: u64 = 1;
+        const EPOLL_CTL_DEL: u64 = 2;
+        const EPOLL_CTL_MOD: u64 = 3;
+        let Some(Descriptor::File(id)) = files.descriptor(epfd) else {
+            return EBADF;
+        };
+        if files.descriptor(u64::from(target_fd)).is_none() && op != EPOLL_CTL_DEL {
+            return EBADF;
+        }
+        let OpenBacking::Epoll(list) =
+            &mut self.0[id].as_mut().expect("open file description").backing
+        else {
+            return EINVAL;
+        };
+        match op {
+            EPOLL_CTL_ADD => {
+                if list.iter().any(|(f, _)| *f == target_fd) {
+                    return -17; // EEXIST
+                }
+                if list.len() >= crate::user::MAX_POLL_FDS {
+                    return ENOSPC;
+                }
+                list.push((target_fd, events));
+                0
+            }
+            EPOLL_CTL_DEL => {
+                let Some(pos) = list.iter().position(|(f, _)| *f == target_fd) else {
+                    return ENOENT;
+                };
+                list.remove(pos);
+                0
+            }
+            EPOLL_CTL_MOD => {
+                let Some((_, ev)) = list.iter_mut().find(|(f, _)| *f == target_fd) else {
+                    return ENOENT;
+                };
+                *ev = events;
+                0
+            }
+            _ => EINVAL,
+        }
+    }
+
+    pub(crate) fn epoll_interests(&self, files: &Files, epfd: u64) -> Result<&[(u32, u16)], i64> {
+        let Some(Descriptor::File(id)) = files.descriptor(epfd) else {
+            return Err(EBADF);
+        };
+        match &self.0[id].as_ref().expect("open file description").backing {
+            OpenBacking::Epoll(list) => Ok(list.as_slice()),
+            _ => Err(EINVAL),
         }
     }
 
@@ -216,6 +295,7 @@ impl OpenFiles {
         let bytes: &[u8] = match &file.backing {
             OpenBacking::Initramfs(data) => data,
             OpenBacking::QianFs { data, .. } => data.as_slice(),
+            OpenBacking::Epoll(_) => return EINVAL,
             OpenBacking::TcpSocket(_) => unreachable!(),
         };
         let remaining = &bytes[file.offset.min(bytes.len())..];
@@ -316,7 +396,7 @@ impl OpenFiles {
         };
         match &self.0[id].as_ref().expect("open file description").backing {
             OpenBacking::Initramfs(bytes) => Some(bytes),
-            OpenBacking::QianFs { .. } | OpenBacking::TcpSocket(_) => None,
+            OpenBacking::QianFs { .. } | OpenBacking::TcpSocket(_) | OpenBacking::Epoll(_) => None,
         }
     }
 

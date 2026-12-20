@@ -78,6 +78,17 @@ impl BuddyAllocator {
     }
 
     /// Allocate `2^order` contiguous 4 KiB pages, splitting larger blocks as needed.
+    /// Allocate `2^order` contiguous physical pages aligned to `2^order * 4096` for DMA / kernel buffers.
+    pub(crate) fn alloc_contiguous(&mut self, order: usize) -> Option<(u64, usize)> {
+        let phys = self.alloc(order)?;
+        Some((phys, (1usize << order) * PAGE_SIZE))
+    }
+
+    /// Free a previously allocated contiguous DMA block back into the buddy allocator.
+    pub(crate) fn free_contiguous(&mut self, phys: u64, order: usize) -> Result<(), &'static str> {
+        self.free(phys, order)
+    }
+
     pub(crate) fn alloc(&mut self, order: usize) -> Option<u64> {
         if order > MAX_ORDER {
             return None;
@@ -391,6 +402,18 @@ mod tests {
         }
         assert_eq!(cache.active_objects, 0);
         assert_eq!(cache.slabs_reclaimed, 2);
+        assert_eq!(buddy.free_pages, 256);
+        assert_eq!(buddy.free_counts()[MAX_ORDER], 1);
+    }
+
+    #[test]
+    fn contiguous_dma_alloc_aligns_and_coalesces() {
+        let mut buddy = BuddyAllocator::new(0x0040_0000);
+        let (phys, bytes) = buddy.alloc_contiguous(3).expect("order 3 = 32 KiB DMA");
+        assert_eq!(bytes, 32 * 1024);
+        assert_eq!(phys % (32 * 1024), 0);
+        assert_eq!(buddy.free_pages, 248);
+        buddy.free_contiguous(phys, 3).unwrap();
         assert_eq!(buddy.free_pages, 256);
         assert_eq!(buddy.free_counts()[MAX_ORDER], 1);
     }

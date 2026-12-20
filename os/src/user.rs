@@ -20,7 +20,7 @@ use crate::{interrupts, Serial};
 
 mod abi;
 use abi::dispatch_syscall;
-pub(crate) use abi::{FileCall, PollRequest, SignalCall, Slice, SyncCall, MAX_POLL_FDS};
+pub(crate) use abi::{FileCall, PollFd, PollRequest, SignalCall, Slice, SyncCall, MAX_POLL_FDS};
 
 global_asm!(
     include_str!("user.S"),
@@ -1045,6 +1045,7 @@ pub(crate) fn run(memory: &Memory, root: &UserRoot) -> Result<Outcome, &'static 
         | Slice::Sync(_)
         | Slice::Signal(_)
         | Slice::Poll(_)
+        | Slice::EpollWait { .. }
         | Slice::Dup2 { .. }
         | Slice::ReadDiskAsync(..)
         | Slice::ReleaseDiskGate => Err("a synchronous user program requested process work"),

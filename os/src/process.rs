@@ -774,6 +774,12 @@ impl Processes {
             Slice::Sync(call) => self.sync_call(memory, index, call),
             Slice::Signal(call) => self.signal_call(memory, index, call),
             Slice::Poll(request) => self.poll_call(memory, index, request),
+            Slice::EpollWait {
+                epfd,
+                address,
+                max_events,
+                deadline,
+            } => self.epoll_wait_call(memory, index, epfd, address, max_events, deadline),
             Slice::Dup2 { old, new } => self.duplicate_descriptor(index, old, new),
             Slice::ReadDiskAsync(read, mode) => {
                 let ticket = Self::take_disk_ticket(&mut self.next_disk);
@@ -1150,6 +1156,50 @@ impl Processes {
                 let res = self.dlsym(index, base, name.as_str());
                 self.slots[index].as_mut().expect("dlsym caller").reply(res);
                 return;
+            }
+            FileCall::EpollCreate => self.files.open_epoll(task.files_mut()),
+            FileCall::EpollCtl {
+                epfd,
+                op,
+                target_fd,
+                events,
+            } => self
+                .files
+                .epoll_ctl(task.files(), epfd, op, target_fd, events),
+            FileCall::HwIoapicLab => crate::ioapic::run_lab(memory),
+            FileCall::GfxComposite { address, count } => {
+                let sz = core::mem::size_of::<crate::lfb::WindowSpec>();
+                let mut raw = alloc::vec![0u8; count * sz];
+                if memory
+                    .copy_from_task(task.user_root(), address, &mut raw)
+                    .is_err()
+                {
+                    EFAULT
+                } else {
+                    let mut specs = alloc::vec::Vec::with_capacity(count);
+                    for chunk in raw.chunks_exact(sz) {
+                        specs.push(crate::lfb::WindowSpec {
+                            x: u16::from_le_bytes([chunk[0], chunk[1]]),
+                            y: u16::from_le_bytes([chunk[2], chunk[3]]),
+                            w: u16::from_le_bytes([chunk[4], chunk[5]]),
+                            h: u16::from_le_bytes([chunk[6], chunk[7]]),
+                            bg_rgb: u32::from_le_bytes([chunk[8], chunk[9], chunk[10], chunk[11]]),
+                            title_rgb: u32::from_le_bytes([
+                                chunk[12], chunk[13], chunk[14], chunk[15],
+                            ]),
+                            border_rgb: u32::from_le_bytes([
+                                chunk[16], chunk[17], chunk[18], chunk[19],
+                            ]),
+                            accent_rgb: u32::from_le_bytes([
+                                chunk[20], chunk[21], chunk[22], chunk[23],
+                            ]),
+                        });
+                    }
+                    match crate::lfb::composite_windows(memory, &specs) {
+                        Ok(hash) => i64::from(hash),
+                        Err(err) => err,
+                    }
+                }
             }
         };
         process.reply(result);

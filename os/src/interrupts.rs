@@ -297,6 +297,10 @@ extern "C" fn qian_interrupt_dispatch(
             crate::smp::on_ipi();
             return false;
         }
+        0x50 => {
+            crate::ioapic::on_irq();
+            return false;
+        }
         0xff => return false,
         32 => {
             let tick = TICKS.fetch_add(1, Ordering::Relaxed).wrapping_add(1);

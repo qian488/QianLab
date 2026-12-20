@@ -108,6 +108,12 @@ pub(crate) enum Slice {
     Sync(SyncCall),
     Signal(SignalCall),
     Poll(PollRequest),
+    EpollWait {
+        epfd: u64,
+        address: u64,
+        max_events: usize,
+        deadline: Option<u64>,
+    },
     Dup2 {
         old: u64,
         new: u64,
@@ -158,8 +164,26 @@ pub(crate) enum FileCall {
     RecoverDisk,
     SockListen(u16),
     SockAccept(u64),
-    DlOpen { path: ProgramPath, base: u64 },
-    DlSym { base: u64, name: ProgramPath },
+    DlOpen {
+        path: ProgramPath,
+        base: u64,
+    },
+    DlSym {
+        base: u64,
+        name: ProgramPath,
+    },
+    EpollCreate,
+    EpollCtl {
+        epfd: u64,
+        op: u64,
+        target_fd: u32,
+        events: u16,
+    },
+    HwIoapicLab,
+    GfxComposite {
+        address: u64,
+        count: usize,
+    },
 }
 
 pub(crate) const MAX_POLL_FDS: usize = 8;
@@ -178,6 +202,8 @@ impl PollFd {
 pub(crate) struct PollRequest {
     pub(crate) address: u64,
     pub(crate) count: usize,
+    pub(crate) max_out: usize,
+    pub(crate) is_epoll: bool,
     pub(crate) deadline: Option<u64>,
     pub(crate) fds: [PollFd; MAX_POLL_FDS],
 }
@@ -202,6 +228,8 @@ impl PollRequest {
         let mut request = Self {
             address,
             count,
+            max_out: count,
+            is_epoll: false,
             deadline,
             fds: [PollFd::EMPTY; MAX_POLL_FDS],
         };
@@ -743,6 +771,70 @@ pub(super) fn dispatch_syscall(frame: &mut Context, state: &mut RunState) -> boo
                     );
                 }
                 Err(error) => error,
+            }
+        }
+        80 if state.process_calls => {
+            return state
+                .stop_at_syscall(frame, Slice::File(FileCall::EpollCreate, state.ticks_left));
+        }
+        81 if state.process_calls => {
+            return state.stop_at_syscall(
+                frame,
+                Slice::File(
+                    FileCall::EpollCtl {
+                        epfd: argument,
+                        op: frame.registers[SAVED_RSI],
+                        target_fd: frame.registers[SAVED_RDX] as u32,
+                        events: frame.registers[SAVED_R10] as u16,
+                    },
+                    state.ticks_left,
+                ),
+            );
+        }
+        82 if state.process_calls => {
+            let max_events = usize::try_from(frame.registers[SAVED_RDX]).unwrap_or(0);
+            let timeout = frame.registers[SAVED_R10] as i64;
+            if max_events == 0 || max_events > MAX_POLL_FDS || timeout < -1 {
+                -22
+            } else {
+                let deadline = if timeout == -1 {
+                    None
+                } else {
+                    match interrupts::ticks().checked_add(timeout as u64) {
+                        Some(d) => Some(d),
+                        None => return false,
+                    }
+                };
+                return state.stop_at_syscall(
+                    frame,
+                    Slice::EpollWait {
+                        epfd: argument,
+                        address: frame.registers[SAVED_RSI],
+                        max_events,
+                        deadline,
+                    },
+                );
+            }
+        }
+        83 if state.process_calls => {
+            return state
+                .stop_at_syscall(frame, Slice::File(FileCall::HwIoapicLab, state.ticks_left));
+        }
+        84 if state.process_calls => {
+            let count = usize::try_from(frame.registers[SAVED_RSI]).unwrap_or(0);
+            if count == 0 || count > 8 {
+                -22
+            } else {
+                return state.stop_at_syscall(
+                    frame,
+                    Slice::File(
+                        FileCall::GfxComposite {
+                            address: argument,
+                            count,
+                        },
+                        state.ticks_left,
+                    ),
+                );
             }
         }
         _ => -38,
