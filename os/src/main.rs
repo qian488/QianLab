@@ -24,6 +24,7 @@ mod ioapic;
 mod journal;
 mod lfb;
 mod memory;
+mod mouse;
 mod net;
 mod pipe;
 mod process;

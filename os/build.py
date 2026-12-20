@@ -23,6 +23,7 @@ import bootstrap_test
 import buddy_signal_test
 import computer_test
 import descriptor_test
+import desktop_test
 import distro_test
 import dynlink_test
 import elf_test
@@ -755,6 +756,7 @@ def main():
         "hw-modern-test": hw_modern_test,
         "bootstrap-test": bootstrap_test,
         "security-net-test": security_net_test,
+        "desktop-test": desktop_test,
         "qfs-test": qfs_test,
         "smp-qfs-test": smp_qfs_test,
     }
@@ -770,7 +772,7 @@ def main():
                            "httpd-test", "smp-httpd-test", "reactor-test", "dynlink-test",
                            "selfhost-test", "native-opt-test", "distro-test", "bootstrap-test", "security-net-test", "qfs-test", "smp-qfs-test"}
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("action", choices=["check", "build", "run", "computer", "distro", "smoke", "replay", "memory-test",
+    parser.add_argument("action", choices=["check", "build", "run", "computer", "distro", "desktop", "smoke", "replay", "memory-test",
                                            "native-test", "scheduler-test", "advanced-test", "keyboard-test", "elf-test", "smp-test", "uefi-test",
                                            *archive_tests, "clean"],
                         nargs="?", default="check")
@@ -833,12 +835,16 @@ def main():
                 shutil.rmtree(TARGET_DIR)
             return 0
         objcopy = check(args.action in archive_tests or args.action in (
-            "run", "computer", "distro", "smoke", "replay", "memory-test", "native-test", "scheduler-test", "advanced-test", "keyboard-test", "elf-test",
+            "run", "computer", "distro", "desktop", "smoke", "replay", "memory-test", "native-test", "scheduler-test", "advanced-test", "keyboard-test", "elf-test",
             "smp-test", "uefi-test",
         ))
         if args.action == "check":
             print(f"Build tools ready for {TARGET}")
             return 0
+        if args.action == "desktop":
+            image_builder = lambda archive: build(args.release, objcopy, initramfs=archive)
+            boot_img = desktop_test.prepare_interactive(image_builder, args.release, TARGET_DIR)
+            return subprocess.call(qemu_args(boot_img) + ["-serial", "stdio", "-monitor", "none"])
         if args.action == "uefi-test":
             linker = objcopy.with_name("rust-lld.exe" if os.name == "nt" else "rust-lld")
             if not linker.is_file():

@@ -200,6 +200,19 @@ pub fn speaker(freq: u16, duration_ms: u16) -> i64 {
     unsafe { syscall2(50, u64::from(freq), u64::from(duration_ms)) }
 }
 
+pub fn mouse_state() -> (u16, u16, u8, u16) {
+    let raw = unsafe { syscall0(88) } as u64;
+    let x = (raw & 0xffff) as u16;
+    let y = ((raw >> 16) & 0xffff) as u16;
+    let buttons = ((raw >> 32) & 0xff) as u8;
+    let packets = ((raw >> 48) & 0x7fff) as u16;
+    (x, y, buttons, packets)
+}
+
+pub fn gfx_desktop(scene_ptr: *const u8) -> i64 {
+    unsafe { syscall1(89, scene_ptr as u64) }
+}
+
 pub fn serial_write(text: &str) {
     let bytes = text.as_bytes();
     let mut offset = 0;

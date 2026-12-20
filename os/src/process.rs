@@ -1239,6 +1239,24 @@ impl Processes {
                     }
                 }
             }
+            FileCall::GfxDesktop { address } => {
+                let sz = core::mem::size_of::<crate::lfb::DesktopScene>();
+                let mut raw = alloc::vec![0u8; sz];
+                if memory
+                    .copy_from_task(task.user_root(), address, &mut raw)
+                    .is_err()
+                {
+                    EFAULT
+                } else {
+                    let scene = unsafe {
+                        core::ptr::read_unaligned(raw.as_ptr() as *const crate::lfb::DesktopScene)
+                    };
+                    match crate::lfb::composite_desktop(memory, &scene) {
+                        Ok(hash) => i64::from(hash),
+                        Err(err) => err,
+                    }
+                }
+            }
         };
         process.reply(result);
     }

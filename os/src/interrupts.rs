@@ -319,6 +319,11 @@ extern "C" fn qian_interrupt_dispatch(
             outb(PIC_SLAVE_COMMAND, 0x20);
             outb(PIC_MASTER_COMMAND, 0x20);
         }
+        44 => {
+            crate::mouse::on_irq();
+            outb(PIC_SLAVE_COMMAND, 0x20);
+            outb(PIC_MASTER_COMMAND, 0x20);
+        }
         47 => {
             ata::on_irq();
             outb(PIC_SLAVE_COMMAND, 0x20);

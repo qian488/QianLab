@@ -193,6 +193,9 @@ pub(crate) enum FileCall {
         address: u64,
         count: usize,
     },
+    GfxDesktop {
+        address: u64,
+    },
 }
 
 pub(crate) const MAX_POLL_FDS: usize = 8;
@@ -882,6 +885,13 @@ pub(super) fn dispatch_syscall(frame: &mut Context, state: &mut RunState) -> boo
                 }
                 Err(error) => error,
             }
+        }
+        88 if state.process_calls => crate::mouse::packed_state(),
+        89 if state.process_calls => {
+            return state.stop_at_syscall(
+                frame,
+                Slice::File(FileCall::GfxDesktop { address: argument }, state.ticks_left),
+            );
         }
         _ => -38,
     };
