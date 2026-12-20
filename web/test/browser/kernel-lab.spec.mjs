@@ -104,4 +104,18 @@ test("renders real QEMU traces across all four Kernel Lab views and supports log
   await expect(page.locator("#tcpKpis")).toContainText("hash=d24ada7e");
   await page.locator("#tcpLadder .tcp-row").last().click();
   await expect(page.locator("#tcpStateBadge")).toContainText("CLOSED");
+
+  // View 8: QianOS 2.0 Passive-Open TCP Server & Ring-3 /bin/httpd (R21)
+  await page.locator('#viewTabs button[data-view="httpd"]').click();
+  await expect(page.locator("#httpdKpis")).toContainText("status=200");
+  await expect(page.locator("#httpdStateBadge")).toContainText("LISTEN");
+  await page.locator("#httpdNextBtn").click();
+  await expect(page.locator("#httpdStateBadge")).toContainText("SYN_RCVD");
+  await page.locator("#httpdConnSelect").selectOption("1");
+  await expect(page.locator("#httpdKpis")).toContainText("body=5012 B");
+  await expect(page.locator("#httpdKpis")).toContainText("4 片");
+  await page.locator("#httpdConnSelect").selectOption("2");
+  await expect(page.locator("#httpdKpis")).toContainText("status=404");
+  await page.locator("#httpdLadder .tcp-row").last().click();
+  await expect(page.locator("#httpdStateBadge")).toContainText("CLOSED");
 });

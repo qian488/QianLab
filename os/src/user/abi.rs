@@ -624,7 +624,7 @@ pub(super) fn dispatch_syscall(frame: &mut Context, state: &mut RunState) -> boo
             }
         }
         52 if state.process_calls => interrupts::key().map_or(-11, i64::from),
-        53..=62 | 64..=68 if state.process_calls => {
+        53..=62 | 64..=70 if state.process_calls => {
             let memory = unsafe { &*state.memory };
             dispatch_storage_syscall(
                 number,
@@ -656,7 +656,7 @@ pub(super) fn dispatch_syscall(frame: &mut Context, state: &mut RunState) -> boo
     false
 }
 
-/// Execute VirtIO-Blk (53..=56), QianFS (57..=62), and VirtIO-Net/TCP/HTTP (64..=68)
+/// Execute VirtIO-Blk (53..=56), QianFS (57..=62), and VirtIO-Net/TCP/HTTP (64..=70)
 /// syscalls without needing `&Memory` or the global `RUNTIME` lock. Caller must keep
 /// `user_root` pinned and quiesced.
 pub(super) fn dispatch_storage_syscall(
@@ -884,6 +884,53 @@ pub(super) fn dispatch_storage_syscall(
                     }
                 }
                 Err(error) => error,
+            }
+        }
+        69 => {
+            let listen_port = arg0 as u16;
+            let out_ptr = arg1;
+            let out_len = (arg2 as usize).min(net::MAX_HTTP_REQUEST);
+            let timeout = arg3;
+            let mut data = alloc::vec![0u8; out_len];
+            match net::tcp_accept_request(listen_port, &mut data, timeout) {
+                Ok(n) => {
+                    if n == 0
+                        || unsafe {
+                            Memory::copy_to_pinned_root_writable(
+                                kernel_root,
+                                user_root,
+                                out_ptr,
+                                &data[..n],
+                            )
+                        }
+                        .is_ok()
+                    {
+                        n as i64
+                    } else {
+                        -14
+                    }
+                }
+                Err(error) => error,
+            }
+        }
+        70 => {
+            let resp_ptr = arg0;
+            let resp_len = arg1 as usize;
+            if resp_len == 0 || resp_len > net::MAX_HTTP_RESPONSE {
+                -22
+            } else {
+                let mut data = alloc::vec![0u8; resp_len];
+                if unsafe {
+                    Memory::copy_from_pinned_root(kernel_root, user_root, resp_ptr, &mut data)
+                }
+                .is_err()
+                {
+                    -14
+                } else {
+                    net::tcp_respond_and_close(&data)
+                        .map(|n| n as i64)
+                        .unwrap_or_else(|error| error)
+                }
             }
         }
         _ => -38,

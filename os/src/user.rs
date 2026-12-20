@@ -245,7 +245,7 @@ impl RemoteSlice {
 
     pub(crate) fn is_off_lock_storage_syscall(&self) -> bool {
         self.syscall()
-            .is_some_and(|(number, _)| matches!(number, 53..=62 | 64..=68))
+            .is_some_and(|(number, _)| matches!(number, 53..=62 | 64..=70))
     }
 
     /// Execute a VirtIO-Blk, QianFS, or VirtIO-Net syscall completely outside the global

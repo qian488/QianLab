@@ -270,3 +270,11 @@ R12 在提交 `be0f9ba` 完成阶段复验。本地 Debug 和 Release 短矩阵�
 - **内核 TCP / HTTP/1.0（[net.rs](../os/src/net.rs) / [abi.rs](../os/src/user/abi.rs)）**：实现 `SynSent → Established → Closed` 状态机、TCP 伪首部校验和、多 MSS `PSH|ACK` 按序流重组、累计确认与 `FIN|ACK` 挥手，以及 HTTP/1.0 状态码与响应体解析；开放 68 号锁外系统调用 `SYS_NET_HTTP_GET`（5 参寄存器传递），独立单测 `rustc --test os/src/net.rs` 3/3 零警告通过。
 - **`/bin/sh` `http` 命令与 QEMU `tcp-http-test`（[tcp_http_test.py](../os/tcp_http_test.py)）**：在 QEMU SLIRP 下对接宿主机真实 Python `ThreadingHTTPServer`，单轮完成 2 次完整 RFC 793 三次握手、8 个多 MSS `PSH|ACK` 分片重组与两次 `FIN|ACK` 挥手，拉取 `/hello.txt`（2,048 B）与 `/comet.qbc`（5,012 B）经统一 VFS 写入 QianFS v2 并由 Ring-3 `/bin/vm` 渲染 16 帧（终帧哈希 `d24ada7e`，物理页 `7645/7645` 零泄漏），Debug 与 Release 双配置均通过。
 - **Kernel Lab 第 7 视图 & 并行 CI**：[web/kernel-lab/](../web/kernel-lab/index.html) 新增「7 · TCP 状态机与 HTTP/1.0」交互视图（支持双连接切换、RFC 793 状态节点高亮与逐报文串口定位，Playwright 全部 7 视图 E2E 通过）；同时将 `.github/workflows/ci.yml` 中的 QEMU 测试拆分为 `qemu-core` / `qemu-smp` / `qemu-modern-os` 三路并行作业。
+
+## R21 内核被动打开 TCP 服务端与 Ring-3 `/bin/httpd`（Phase 6）
+
+使 QianOS 正式具备对外提供标准 TCP/HTTP 服务的能力，真实宿主机客户端可直接经由 QEMU SLIRP `hostfwd` 访问运行在 QianOS Ring-3 的静态 Web 服务器：
+
+- **RFC 793 服务端状态机与多 MSS 发送（[net.rs](../os/src/net.rs) / [abi.rs](../os/src/user/abi.rs)）**：扩展 `TcpState` 支持 `Listen`、`SynRcvd`、`FinWait1`、`FinWait2`，记录帧源 MAC 与发送未确认窗口 `snd_una`，支持 ≤1,440 B MSS 分片发送、对端 `ACK` 确认等待/重传与完整主动关闭；开放 69–70 号锁外系统调用（`SYS_NET_TCP_ACCEPT` / `SYS_NET_TCP_RESPOND`），独立单测 `rustc --test os/src/net.rs` 4/4 通过。
+- **Ring-3 `/bin/httpd` 静态 Web 服务器（[httpd.rs](../os/userland/src/bin/httpd.rs)）**：零依赖 `no_std` ELF64，解析 HTTP/1.0 `GET`、防路径穿越、直接通过统一 VFS 从 QianFS v2 `/disk/www/...` 读取静态文件（含一级间接块大文件）并返回 `200 OK` / `404 Not Found` / `405`。
+- **宿主机实测与 Kernel Lab 第 8 视图（[httpd_test.py](../os/httpd_test.py)）**：`python os/build.py httpd-test`（Debug/Release）由宿主机 Python `urllib.request` 经真实 host TCP 连接 `127.0.0.1:<port> → QianOS:8080`，验证 `GET /`（200, 243 B）、`GET /comet.qbc`（200, 5,012 B 跨 4 片 MSS 从 QianFS v2 一级间接块逐字节无损下载）与 `GET /missing.txt`（404，真实触发 `FIN_WAIT_1 → FIN_WAIT_2 → CLOSED`），物理页 `7645/7645` 精确守恒；[web/kernel-lab/](../web/kernel-lab/index.html) 新增「8 · QianOS HTTP 服务端」交互视图并纳入 Playwright 全 8 视图 E2E 验收。

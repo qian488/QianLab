@@ -33,6 +33,10 @@ let pipeStep = 0;
 let tcpConnIndex = 0;
 let tcpStep = 0;
 
+// QianOS /bin/httpd Server state
+let httpdConnIndex = 0;
+let httpdStep = 0;
+
 function showError(msg = "") {
   const el = $("loadError");
   el.hidden = !msg;
@@ -46,7 +50,7 @@ function switchView(view) {
     btn.classList.toggle("active", on);
     btn.setAttribute("aria-selected", String(on));
   }
-  for (const id of ["smp", "vm", "qfs", "virtio", "net", "pipeline", "tcp"]) {
+  for (const id of ["smp", "vm", "qfs", "virtio", "net", "pipeline", "tcp", "httpd"]) {
     $(`view-${id}`).hidden = id !== view;
   }
   if (view !== "smp") stopSmpPlay();
@@ -733,6 +737,101 @@ function renderTcp() {
     .join("\n");
 }
 
+/* ==================== VIEW 8: QIANOS /BIN/HTTPD SERVER ==================== */
+
+const HTTPD_STATES = [
+  ["LISTEN", "端口 8080 等待 SYN"],
+  ["SYN_RCVD", "收到 SYN · 已发 SYN|ACK"],
+  ["ESTABLISHED", "解析请求 · MSS 分片发送"],
+  ["FIN_WAIT_1", "已发 FIN|ACK 主动关闭"],
+  ["FIN_WAIT_2", "对端 ACK · 等对端 FIN"],
+  ["CLOSED", "挥手完毕 · 归还连接"],
+];
+
+function populateHttpdSelect() {
+  const hd = data.httpd;
+  if (!hd || !hd.connections.length) return;
+  const sel = $("httpdConnSelect");
+  sel.replaceChildren();
+  hd.connections.forEach((c, idx) => {
+    const opt = document.createElement("option");
+    opt.value = String(idx);
+    opt.textContent = `请求 #${c.id}: ${c.method} ${c.path} → ${c.status} (${c.body_bytes} B)`;
+    sel.append(opt);
+  });
+  sel.value = String(httpdConnIndex);
+}
+
+function renderHttpd() {
+  const hd = data.httpd;
+  if (!hd || !hd.connections.length) return;
+  const conn = hd.connections[httpdConnIndex];
+  if (httpdStep >= conn.segments.length) httpdStep = 0;
+  const seg = conn.segments[httpdStep];
+
+  const kpis = [
+    ["宿主机 → QianOS", `${conn.src} → ${conn.dst}`, "accent"],
+    ["HTTP/1.0 响应", `status=${conn.status} · body=${conn.body_bytes} B`, conn.status === 200 ? "ok" : ""],
+    ["TX MSS 分片 / 校验", `${conn.mss_segments} 片 (${conn.total_tx_bytes} B) · ${conn.hash}`, ""],
+    ["物理页守恒", hd.pages, "ok"],
+  ];
+  $("httpdKpis").replaceChildren(...kpis.map(([label, val, cls]) => {
+    const box = document.createElement("div");
+    box.className = "kpi";
+    box.innerHTML = `<div class="kpi-label"></div><div class="kpi-val ${cls}"></div>`;
+    box.children[0].textContent = label;
+    box.children[1].textContent = String(val);
+    return box;
+  }));
+
+  const stateOrder = HTTPD_STATES.map((s) => s[0]);
+  const activeIdx = stateOrder.indexOf(seg.state);
+  const fsm = $("httpdFsm");
+  fsm.replaceChildren();
+  HTTPD_STATES.forEach(([key, desc], idx) => {
+    const div = document.createElement("div");
+    const cls = idx === activeIdx ? " active" : (idx < activeIdx ? " visited" : "");
+    div.className = `tcp-state-node${cls}`;
+    div.innerHTML = `<strong class="mono"></strong><span></span>`;
+    div.children[0].textContent = key;
+    div.children[1].textContent = desc;
+    fsm.append(div);
+  });
+
+  const tot = seg.total || conn.total_tx_bytes || 1;
+  const pct = Math.min(100, Math.round((seg.sent / tot) * 100));
+  $("httpdTxLabel").textContent = `${seg.sent} / ${conn.total_tx_bytes} B (${pct}%)`;
+  $("httpdTxFill").style.width = `${pct}%`;
+
+  $("httpdPrevBtn").disabled = httpdStep === 0;
+  $("httpdNextBtn").disabled = httpdStep === conn.segments.length - 1;
+  $("httpdSegTitle").textContent = `报文 ${seg.step} / ${conn.segments.length} · ${seg.label}`;
+  const badge = $("httpdStateBadge");
+  badge.textContent = `${seg.dir} · ${seg.flags} · ${seg.state}`;
+  badge.className = `lock-pill ${seg.dir === "TX" ? "pill-shootdown" : (seg.dir === "RX" ? "pill-storage" : "pill-root")}`;
+
+  const ladder = $("httpdLadder");
+  ladder.replaceChildren();
+  conn.segments.forEach((item, idx) => {
+    const row = document.createElement("div");
+    row.className = "tcp-row mono" + (idx === httpdStep ? " active" : "");
+    row.setAttribute("role", "listitem");
+    const dirCls = item.dir === "TX" ? "tcp-dir-tx" : (item.dir === "RX" ? "tcp-dir-rx" : "tcp-dir-sys");
+    row.innerHTML = `<span>#${item.step}</span><span class="${dirCls}">${item.dir}</span><span></span><span></span>`;
+    row.children[2].textContent = item.flags;
+    row.children[3].textContent = item.label;
+    row.addEventListener("click", () => {
+      httpdStep = idx;
+      renderHttpd();
+    });
+    ladder.append(row);
+  });
+
+  $("httpdLogBox").textContent = hd.log
+    .map((l, i) => (i + 1 === seg.line ? `>> ${l}` : `   ${l}`))
+    .join("\n");
+}
+
 /* ==================== WIRING & INIT ==================== */
 
 $("viewTabs").addEventListener("click", (event) => {
@@ -836,6 +935,18 @@ $("tcpNextBtn").addEventListener("click", () => {
 });
 $("tcpResetBtn").addEventListener("click", () => { tcpStep = 0; renderTcp(); });
 
+$("httpdConnSelect").addEventListener("change", (event) => {
+  httpdConnIndex = Number(event.target.value);
+  httpdStep = 0;
+  renderHttpd();
+});
+$("httpdPrevBtn").addEventListener("click", () => { if (httpdStep > 0) { httpdStep -= 1; renderHttpd(); } });
+$("httpdNextBtn").addEventListener("click", () => {
+  const conn = data.httpd.connections[httpdConnIndex];
+  if (httpdStep < conn.segments.length - 1) { httpdStep += 1; renderHttpd(); }
+});
+$("httpdResetBtn").addEventListener("click", () => { httpdStep = 0; renderHttpd(); });
+
 $("logFileInput").addEventListener("change", async (event) => {
   const file = event.target.files?.[0];
   event.target.value = "";
@@ -867,6 +978,8 @@ async function init() {
     renderPipeline();
     populateTcpSelect();
     renderTcp();
+    populateHttpdSelect();
+    renderHttpd();
   } catch (error) {
     showError(error.message);
   }

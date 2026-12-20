@@ -1114,6 +1114,167 @@ def build_tcp_http_trace():
     }
 
 
+def build_httpd_trace():
+    log_path = OS_TARGET / "httpd" / "release" / "serial.log"
+    lines = log_path.read_text(encoding="utf-8").splitlines() if log_path.is_file() else []
+    connections = []
+    cur = None
+
+    for line_no, raw in enumerate(lines, 1):
+        kv = kv_pairs(raw)
+        if raw.startswith("net: tcp-srv listen "):
+            cur = {
+                "id": len(connections) + 1,
+                "port": int(kv.get("port", 8080)),
+                "src": "(listening)",
+                "dst": f"10.0.2.15:{kv.get('port', 8080)}",
+                "method": "GET",
+                "path": "/",
+                "status": 0,
+                "body_bytes": 0,
+                "total_tx_bytes": 0,
+                "mss_segments": 0,
+                "hash": "",
+                "segments": [],
+            }
+            connections.append(cur)
+            cur["segments"].append({
+                "step": len(cur["segments"]) + 1,
+                "line": line_no,
+                "dir": "SYS",
+                "flags": "LISTEN",
+                "state": "LISTEN",
+                "sent": 0,
+                "total": 0,
+                "label": f"SYS_NET_TCP_ACCEPT (69) 监听端口 {kv.get('port', 8080)} → LISTEN",
+                "raw": raw,
+            })
+        elif cur is not None and raw.startswith("net: tcp-srv rx flags=SYN "):
+            cur["src"] = kv.get("src", "10.0.2.2")
+            cur["dst"] = kv.get("dst", cur["dst"])
+            cur["segments"].append({
+                "step": len(cur["segments"]) + 1,
+                "line": line_no,
+                "dir": "RX",
+                "flags": "SYN",
+                "state": "SYN_RCVD",
+                "sent": 0,
+                "total": 0,
+                "label": f"收到宿主机客户端 SYN ({cur['src']} seq={kv.get('seq')}) → SYN_RCVD",
+                "raw": raw,
+            })
+        elif cur is not None and raw.startswith("net: tcp-srv tx flags=SYN|ACK "):
+            cur["segments"].append({
+                "step": len(cur["segments"]) + 1,
+                "line": line_no,
+                "dir": "TX",
+                "flags": "SYN|ACK",
+                "state": "SYN_RCVD",
+                "sent": 0,
+                "total": 0,
+                "label": f"被动打开回发 SYN|ACK (seq={kv.get('seq')}, ack={kv.get('ack')})",
+                "raw": raw,
+            })
+        elif cur is not None and raw.startswith("net: tcp-srv rx flags=ACK "):
+            st = kv.get("state", "ESTABLISHED")
+            cur["segments"].append({
+                "step": len(cur["segments"]) + 1,
+                "line": line_no,
+                "dir": "RX",
+                "flags": "ACK",
+                "state": st,
+                "sent": cur["total_tx_bytes"],
+                "total": cur["total_tx_bytes"],
+                "label": f"收到对端 ACK (ack={kv.get('ack')}) → {st}",
+                "raw": raw,
+            })
+        elif cur is not None and raw.startswith("net: tcp-srv rx flags=PSH|ACK "):
+            cur["segments"].append({
+                "step": len(cur["segments"]) + 1,
+                "line": line_no,
+                "dir": "RX",
+                "flags": "PSH|ACK",
+                "state": "ESTABLISHED",
+                "sent": 0,
+                "total": 0,
+                "label": f"接收 HTTP 请求头 ({kv.get('len')} B) 交由 Ring-3 /bin/httpd 解析",
+                "raw": raw,
+            })
+        elif cur is not None and raw.startswith("net: tcp-srv tx flags=ACK "):
+            st = kv.get("state", "ESTABLISHED")
+            cur["segments"].append({
+                "step": len(cur["segments"]) + 1,
+                "line": line_no,
+                "dir": "TX",
+                "flags": "ACK",
+                "state": st,
+                "sent": cur["total_tx_bytes"] if st == "CLOSED" else 0,
+                "total": cur["total_tx_bytes"] if st == "CLOSED" else 0,
+                "label": f"发送确认 ACK (ack={kv.get('ack')}) → {st}",
+                "raw": raw,
+            })
+        elif cur is not None and raw.startswith("net: tcp-srv tx flags=PSH|ACK "):
+            sent_pair = kv.get("sent", "0/0").split("/")
+            sent_b = int(sent_pair[0]) if len(sent_pair) == 2 else 0
+            tot_b = int(sent_pair[1]) if len(sent_pair) == 2 else sent_b
+            cur["total_tx_bytes"] = tot_b
+            cur["mss_segments"] += 1
+            cur["segments"].append({
+                "step": len(cur["segments"]) + 1,
+                "line": line_no,
+                "dir": "TX",
+                "flags": "PSH|ACK",
+                "state": "ESTABLISHED",
+                "sent": sent_b,
+                "total": tot_b,
+                "label": f"MSS 分片发送 +{kv.get('len')} B（累计 {sent_b}/{tot_b} B，等待对端 ACK）",
+                "raw": raw,
+            })
+        elif cur is not None and raw.startswith("net: tcp-srv tx flags=FIN|ACK "):
+            cur["segments"].append({
+                "step": len(cur["segments"]) + 1,
+                "line": line_no,
+                "dir": "TX",
+                "flags": "FIN|ACK",
+                "state": "FIN_WAIT_1",
+                "sent": cur["total_tx_bytes"],
+                "total": cur["total_tx_bytes"],
+                "label": f"响应完毕主动关闭 · 发送 FIN|ACK (seq={kv.get('seq')}) → FIN_WAIT_1",
+                "raw": raw,
+            })
+        elif cur is not None and raw.startswith("net: tcp-srv rx flags=FIN|ACK "):
+            cur["segments"].append({
+                "step": len(cur["segments"]) + 1,
+                "line": line_no,
+                "dir": "RX",
+                "flags": "FIN|ACK",
+                "state": "CLOSED",
+                "sent": cur["total_tx_bytes"],
+                "total": cur["total_tx_bytes"],
+                "label": f"收到对端 FIN|ACK (seq={kv.get('seq')}) → CLOSED",
+                "raw": raw,
+            })
+        elif cur is not None and raw.startswith("httpd: served "):
+            cur["method"] = kv.get("method", "GET")
+            cur["path"] = kv.get("path", "/")
+            cur["status"] = int(kv.get("status", 0))
+            cur["body_bytes"] = int(kv.get("body", 0))
+            cur["hash"] = kv.get("hash", "")
+
+    pages = "7645 → 7645"
+    for raw in lines:
+        if raw.startswith("fs: complete "):
+            p = kv_pairs(raw).get("pages", "7645")
+            pages = f"{p} → {p}"
+
+    return {
+        "source_log": str(log_path.relative_to(ROOT)).replace("\\", "/") if log_path.is_file() else "",
+        "connections": connections,
+        "pages": pages,
+        "log": lines,
+    }
+
+
 def main():
     smp_scenarios = []
     for path, sid, title, subtitle in (
@@ -1215,6 +1376,7 @@ def main():
         "net": build_net_trace(),
         "pipeline": build_pipeline_trace(),
         "tcp_http": build_tcp_http_trace(),
+        "httpd": build_httpd_trace(),
     }
 
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)

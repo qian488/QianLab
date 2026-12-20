@@ -290,6 +290,22 @@ pub fn net_http_get(dst_ip_be: u32, dst_port: u16, path: &str, out: &mut [u8]) -
     }
 }
 
+pub fn net_tcp_accept(listen_port: u16, out: &mut [u8], timeout_ticks: u64) -> i64 {
+    unsafe {
+        syscall4(
+            69,
+            u64::from(listen_port),
+            out.as_mut_ptr() as u64,
+            out.len() as u64,
+            timeout_ticks,
+        )
+    }
+}
+
+pub fn net_tcp_respond(resp: &[u8]) -> i64 {
+    unsafe { syscall2(70, resp.as_ptr() as u64, resp.len() as u64) }
+}
+
 pub fn sleep_ticks(delta: u64) {
     let start = ticks();
     while ticks().wrapping_sub(start) < delta {

@@ -204,11 +204,19 @@ select { background: #1b243c; color: inherit; border: 1px solid var(--line); bor
 .tcp-row.active { border-color: var(--accent); background: #202b46; }
 .tcp-dir-tx { color: var(--orange); font-weight: 700; }
 .tcp-dir-rx { color: var(--green); font-weight: 700; }
+.tcp-dir-sys { color: var(--cyan); font-weight: 700; }
+
+.httpd-fsm { display: grid; grid-template-columns: repeat(6, minmax(0, 1fr)); gap: 8px; margin: 12px 0; }
+.tx-progress-wrap { margin: 10px 0 4px; padding: 10px 12px; border-radius: 9px; background: #0e1526; border: 1px solid var(--line); }
+.tx-progress-head { display: flex; justify-content: space-between; gap: 10px; font-size: 12px; color: var(--muted); margin-bottom: 7px; }
+.tx-progress-track { height: 8px; border-radius: 999px; background: #18233a; overflow: hidden; }
+.tx-progress-fill { height: 100%; width: 0%; background: linear-gradient(90deg, #38bdf8, #4ade80); transition: width .2s ease; }
 
 .footer { margin-top: 18px; display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; color: var(--muted); font-size: 12px; }
 
 @media (max-width: 900px) {
   .cpu-board, .qfs-grid, .virtio-diagram, .net-grid { grid-template-columns: minmax(0, 1fr); }
+  .httpd-fsm, .tcp-fsm { grid-template-columns: repeat(2, minmax(0, 1fr)); }
   .swimlane-header, .swimlane-row { grid-template-columns: 44px minmax(0, 1fr) minmax(0, 1fr); }
   .swimlane-header span:nth-child(4), .swimlane-row > div:nth-child(4) { display: none; }
 }

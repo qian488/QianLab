@@ -29,6 +29,7 @@ import file_mapping_test
 import fork_test
 import fs_test
 import futex_test
+import httpd_test
 import io_scheduling_test
 import keyboard_test
 import memory_pressure_test
@@ -235,7 +236,8 @@ def build(release, objcopy, cartridge=None, replay=None, memory_lab=False, nativ
 
 
 def qemu_args(image, memory_mib=32, *, data_drive=None, virtio_drive=None, virtio_net=False,
-              persistent_data=False, cpus=1, threaded_tcg=False, explicit_topology=False):
+              net_hostfwd=None, persistent_data=False, cpus=1, threaded_tcg=False,
+              explicit_topology=False):
     # QEMU treats a comma inside a -drive value as a separator unless doubled.
     image = str(image).replace(",", ",,")
     boot_drive = f"format=raw,file={image}" + (",snapshot=on" if persistent_data else "")
@@ -261,8 +263,11 @@ def qemu_args(image, memory_mib=32, *, data_drive=None, virtio_drive=None, virti
             "-device", "virtio-blk-pci,drive=qian-vblk,disable-modern=on",
         ]
     if virtio_net:
+        netdev = "user,id=qian-net"
+        if net_hostfwd:
+            netdev += f",hostfwd={net_hostfwd}"
         command += [
-            "-netdev", "user,id=qian-net",
+            "-netdev", netdev,
             "-device", "virtio-net-pci,netdev=qian-net,disable-modern=on,mac=52:54:00:12:34:56",
         ]
     return command
@@ -315,14 +320,16 @@ def image_pixels(file):
 
 @contextmanager
 def qemu_monitor(image, serial, errors, memory_mib=32, *, deterministic=False,
-                 data_drive=None, virtio_drive=None, virtio_net=False, persistent_data=False, cpus=1,
-                 record_profile=None, threaded_tcg=False, explicit_topology=False):
+                 data_drive=None, virtio_drive=None, virtio_net=False, net_hostfwd=None,
+                 persistent_data=False, cpus=1, record_profile=None, threaded_tcg=False,
+                 explicit_topology=False):
     with socket.socket() as reserved:
         reserved.bind(("127.0.0.1", 0))
         port = reserved.getsockname()[1]
     serial.write_text("", encoding="utf-8")
     command = qemu_args(image, memory_mib, data_drive=data_drive, virtio_drive=virtio_drive,
-                        virtio_net=virtio_net, persistent_data=persistent_data, cpus=cpus,
+                        virtio_net=virtio_net, net_hostfwd=net_hostfwd,
+                        persistent_data=persistent_data, cpus=cpus,
                         threaded_tcg=threaded_tcg, explicit_topology=explicit_topology) + [
         "-display", "none", "-serial", "file:" + str(serial), "-monitor", "none",
         "-qmp", f"tcp:127.0.0.1:{port},server=on,wait=off",
@@ -726,6 +733,7 @@ def main():
         "virtio-net-test": virtio_net_test,
         "net-boot-test": net_boot_test,
         "tcp-http-test": tcp_http_test,
+        "httpd-test": httpd_test,
         "qfs-test": qfs_test,
         "smp-qfs-test": smp_qfs_test,
     }
@@ -737,7 +745,7 @@ def main():
                            "pressure-scheduling-test", "swap-in-scheduling-test", "smp-concurrency-test",
                            "smp-performance-test", "smp-scaling-test", "smp-scaling-bench",
                            "smp-locality-test", "smp-locality-bench", "smp-r12-test",
-                           "virtio-blk-test", "virtio-net-test", "net-boot-test", "tcp-http-test", "qfs-test", "smp-qfs-test"}
+                           "virtio-blk-test", "virtio-net-test", "net-boot-test", "tcp-http-test", "httpd-test", "qfs-test", "smp-qfs-test"}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["check", "build", "run", "computer", "smoke", "replay", "memory-test",
                                            "native-test", "scheduler-test", "advanced-test", "keyboard-test", "elf-test", "smp-test",

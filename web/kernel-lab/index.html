@@ -10,7 +10,7 @@
     <main class="shell">
       <header class="topbar">
         <div>
-          <div class="eyebrow">QIANOS R1–R20 · REAL QEMU TELEMETRY</div>
+          <div class="eyebrow">QIANOS R1–R21 · REAL QEMU TELEMETRY</div>
           <h1>QianOS Kernel Lab</h1>
           <p class="lede">全部轨迹与磁盘快照直接采自真实 QEMU 内核运行，支持单步回放、状态反查与导入本地串口日志。</p>
         </div>
@@ -31,6 +31,7 @@
         <button role="tab" aria-selected="false" data-view="net">5 · VirtIO-Net 与网络协议栈</button>
         <button role="tab" aria-selected="false" data-view="pipeline">6 · 全栈端到端流水线</button>
         <button role="tab" aria-selected="false" data-view="tcp">7 · TCP 状态机与 HTTP/1.0</button>
+        <button role="tab" aria-selected="false" data-view="httpd">8 · QianOS HTTP 服务端</button>
       </nav>
 
       <div id="loadError" class="error-banner" role="alert" hidden></div>
@@ -352,6 +353,48 @@
           <div class="subcard">
             <div class="subcard-head"><strong>真实 QEMU TCP/HTTP 串口轨迹</strong></div>
             <pre id="tcpLogBox" class="raw-log"></pre>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 8: QianOS 2.0 Passive-Open TCP Server & Ring-3 /bin/httpd (R21) -->
+      <section id="view-httpd" class="panel view-section" aria-label="QianOS HTTP 服务端" hidden>
+        <div class="section-head">
+          <div>
+            <h2>内核被动打开 TCP 服务端与 Ring-3 /bin/httpd（R21）</h2>
+            <p class="muted">宿主机真实 TCP 客户端经 QEMU SLIRP hostfwd 访问 QianOS：LISTEN → SYN_RCVD → ESTABLISHED → 多 MSS 分片发送 QianFS v2 文件 → FIN_WAIT_1/2 → CLOSED。</p>
+          </div>
+          <div class="controls-inline">
+            <select id="httpdConnSelect" aria-label="选择宿主机请求"></select>
+            <button id="httpdPrevBtn">上一报文</button>
+            <button id="httpdNextBtn" class="primary">下一报文</button>
+            <button id="httpdResetBtn">重置</button>
+          </div>
+        </div>
+
+        <div class="kpi-strip" id="httpdKpis"></div>
+
+        <div class="httpd-fsm" id="httpdFsm" aria-label="RFC 793 服务端 TCP 状态机"></div>
+
+        <div class="tx-progress-wrap">
+          <div class="tx-progress-head mono">
+            <span>TCP TX MSS 分片发送进度（MSS = 1440 B · 每片等待对端 ACK）</span>
+            <span id="httpdTxLabel">0 / 0 B</span>
+          </div>
+          <div class="tx-progress-track"><div id="httpdTxFill" class="tx-progress-fill"></div></div>
+        </div>
+
+        <div class="net-grid">
+          <div class="subcard">
+            <div class="subcard-head">
+              <strong id="httpdSegTitle">服务端 TCP 报文时序</strong>
+              <span class="lock-pill" id="httpdStateBadge">LISTEN</span>
+            </div>
+            <div id="httpdLadder" class="tcp-ladder" role="list"></div>
+          </div>
+          <div class="subcard">
+            <div class="subcard-head"><strong>真实 QEMU /bin/httpd 串口轨迹</strong></div>
+            <pre id="httpdLogBox" class="raw-log"></pre>
           </div>
         </div>
       </section>

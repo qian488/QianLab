@@ -11,10 +11,10 @@
       "pages_before": 7643,
       "pages_after": 7643,
       "summary": {
-        "events": 143,
+        "events": 144,
         "dispatches": 43,
         "off_lock_storage": 35,
-        "cow_copies": 2,
+        "cow_copies": 3,
         "shootdowns": 0
       },
       "events": [
@@ -261,48 +261,6 @@
         {
           "kind": "stop",
           "lane": "cpu",
-          "cpu": 0,
-          "pid": 1,
-          "root": null,
-          "seq": 5,
-          "lock": "runtime",
-          "label": "陷入 #PF 缺页",
-          "detail": "PID 1 seq=5 ticks=0 local_queries=0",
-          "step": 18,
-          "line": 25,
-          "raw": "smp-concurrent: process stop cpu=0 pid=1 seq=5 ticks=0 vector=0xe local-queries=0"
-        },
-        {
-          "kind": "page-fault",
-          "lane": "cpu",
-          "cpu": 0,
-          "pid": 1,
-          "root": null,
-          "seq": null,
-          "lock": "runtime",
-          "label": "#PF 0x40009000 (err=0x7)",
-          "detail": "CPU 0 PID 1 访问 0x40009000 错误码 0x7",
-          "step": 19,
-          "line": 26,
-          "raw": "smp-concurrent: process page-fault cpu=0 pid=1 address=0x40009000 error=0x7"
-        },
-        {
-          "kind": "cow-prepare",
-          "lane": "cpu",
-          "cpu": 0,
-          "pid": 1,
-          "root": "0x202000",
-          "seq": 5,
-          "lock": "runtime",
-          "label": "准备锁外 COW（钉住源帧）",
-          "detail": "addr=0x40009000 root=0x202000 ver=1",
-          "step": 20,
-          "line": 27,
-          "raw": "smp-cow: prepare seq=5 cpu=0 pid=1 root=0x202000 incarnation=1 version=1 address=0x40009000"
-        },
-        {
-          "kind": "stop",
-          "lane": "cpu",
           "cpu": 1,
           "pid": 2,
           "root": null,
@@ -310,8 +268,8 @@
           "lock": "runtime",
           "label": "陷入 #PF 缺页",
           "detail": "PID 2 seq=6 ticks=0 local_queries=0",
-          "step": 21,
-          "line": 28,
+          "step": 18,
+          "line": 25,
           "raw": "smp-concurrent: process stop cpu=1 pid=2 seq=6 ticks=0 vector=0xe local-queries=0"
         },
         {
@@ -324,8 +282,8 @@
           "lock": "runtime",
           "label": "#PF 0x40009000 (err=0x7)",
           "detail": "CPU 1 PID 2 访问 0x40009000 错误码 0x7",
-          "step": 22,
-          "line": 29,
+          "step": 19,
+          "line": 26,
           "raw": "smp-concurrent: process page-fault cpu=1 pid=2 address=0x40009000 error=0x7"
         },
         {
@@ -338,23 +296,65 @@
           "lock": "runtime",
           "label": "准备锁外 COW（钉住源帧）",
           "detail": "addr=0x40009000 root=0x20b000 ver=0",
-          "step": 23,
-          "line": 30,
+          "step": 20,
+          "line": 27,
           "raw": "smp-cow: prepare seq=6 cpu=1 pid=2 root=0x20b000 incarnation=2 version=0 address=0x40009000"
         },
         {
-          "kind": "cow-cancel",
+          "kind": "stop",
+          "lane": "cpu",
+          "cpu": 0,
+          "pid": 1,
+          "root": null,
+          "seq": 5,
+          "lock": "runtime",
+          "label": "陷入 #PF 缺页",
+          "detail": "PID 1 seq=5 ticks=0 local_queries=0",
+          "step": 21,
+          "line": 28,
+          "raw": "smp-concurrent: process stop cpu=0 pid=1 seq=5 ticks=0 vector=0xe local-queries=0"
+        },
+        {
+          "kind": "page-fault",
+          "lane": "cpu",
+          "cpu": 0,
+          "pid": 1,
+          "root": null,
+          "seq": null,
+          "lock": "runtime",
+          "label": "#PF 0x40009000 (err=0x7)",
+          "detail": "CPU 0 PID 1 访问 0x40009000 错误码 0x7",
+          "step": 22,
+          "line": 29,
+          "raw": "smp-concurrent: process page-fault cpu=0 pid=1 address=0x40009000 error=0x7"
+        },
+        {
+          "kind": "cow-prepare",
           "lane": "cpu",
           "cpu": 0,
           "pid": 1,
           "root": "0x202000",
           "seq": 5,
           "lock": "runtime",
-          "label": "取消锁外 COW (frame-unavailable)",
+          "label": "准备锁外 COW（钉住源帧）",
+          "detail": "addr=0x40009000 root=0x202000 ver=1",
+          "step": 23,
+          "line": 30,
+          "raw": "smp-cow: prepare seq=5 cpu=0 pid=1 root=0x202000 incarnation=1 version=1 address=0x40009000"
+        },
+        {
+          "kind": "cow-copied",
+          "lane": "cpu",
+          "cpu": 0,
+          "pid": 1,
+          "root": "0x202000",
+          "seq": 5,
+          "lock": "off-lock-cow",
+          "label": "锁外复制 4 KiB 物理帧",
           "detail": "addr=0x40009000 root=0x202000 ver=-",
           "step": 24,
           "line": 31,
-          "raw": "smp-cow: cancel seq=5 cpu=0 pid=1 root=0x202000 address=0x40009000 reason=frame-unavailable"
+          "raw": "smp-cow: copied seq=5 cpu=0 pid=1 root=0x202000 address=0x40009000"
         },
         {
           "kind": "cow-copied",
@@ -386,6 +386,34 @@
           "raw": "smp-transaction: local-update root=0x202000 version=2 op=cow"
         },
         {
+          "kind": "cow-publish",
+          "lane": "cpu",
+          "cpu": 0,
+          "pid": 1,
+          "root": "0x202000",
+          "seq": 5,
+          "lock": "runtime",
+          "label": "复核根版本并发布新 PTE",
+          "detail": "addr=0x40009000 root=0x202000 ver=2",
+          "step": 27,
+          "line": 36,
+          "raw": "smp-cow: publish seq=5 cpu=0 pid=1 root=0x202000 address=0x40009000 version=2"
+        },
+        {
+          "kind": "dispatch",
+          "lane": "cpu",
+          "cpu": 0,
+          "pid": 1,
+          "root": "0x202000",
+          "seq": 7,
+          "lock": "user",
+          "label": "派发 PID 1 (seq=7)",
+          "detail": "CPU 0 切换 CR3=0x202000 进入 Ring-3",
+          "step": 28,
+          "line": 37,
+          "raw": "smp-concurrent: process dispatch cpu=0 pid=1 seq=7 root=0x202000"
+        },
+        {
           "kind": "tx-local",
           "lane": "root",
           "cpu": 0,
@@ -396,8 +424,8 @@
           "lock": "runtime",
           "label": "页表根 0x20b000 → v1 (cow)",
           "detail": "smp-transaction: local-update root=0x20b000 version=1 op=cow",
-          "step": 27,
-          "line": 38,
+          "step": 29,
+          "line": 40,
           "raw": "smp-transaction: local-update root=0x20b000 version=1 op=cow"
         },
         {
@@ -410,8 +438,8 @@
           "lock": "runtime",
           "label": "复核根版本并发布新 PTE",
           "detail": "addr=0x40009000 root=0x20b000 ver=1",
-          "step": 28,
-          "line": 39,
+          "step": 30,
+          "line": 41,
           "raw": "smp-cow: publish seq=6 cpu=1 pid=2 root=0x20b000 address=0x40009000 version=1"
         },
         {
@@ -420,27 +448,13 @@
           "cpu": 1,
           "pid": 2,
           "root": "0x20b000",
-          "seq": 7,
-          "lock": "user",
-          "label": "派发 PID 2 (seq=7)",
-          "detail": "CPU 1 切换 CR3=0x20b000 进入 Ring-3",
-          "step": 29,
-          "line": 40,
-          "raw": "smp-concurrent: process dispatch cpu=1 pid=2 seq=7 root=0x20b000"
-        },
-        {
-          "kind": "dispatch",
-          "lane": "cpu",
-          "cpu": 0,
-          "pid": 1,
-          "root": "0x202000",
           "seq": 8,
           "lock": "user",
-          "label": "派发 PID 1 (seq=8)",
-          "detail": "CPU 0 切换 CR3=0x202000 进入 Ring-3",
-          "step": 30,
-          "line": 41,
-          "raw": "smp-concurrent: process dispatch cpu=0 pid=1 seq=8 root=0x202000"
+          "label": "派发 PID 2 (seq=8)",
+          "detail": "CPU 1 切换 CR3=0x20b000 进入 Ring-3",
+          "step": 31,
+          "line": 42,
+          "raw": "smp-concurrent: process dispatch cpu=1 pid=2 seq=8 root=0x20b000"
         },
         {
           "kind": "stop",
@@ -448,13 +462,13 @@
           "cpu": 0,
           "pid": 1,
           "root": null,
-          "seq": 8,
+          "seq": 7,
           "lock": "runtime",
           "label": "陷入 #PF 缺页",
-          "detail": "PID 1 seq=8 ticks=0 local_queries=0",
-          "step": 31,
-          "line": 42,
-          "raw": "smp-concurrent: process stop cpu=0 pid=1 seq=8 ticks=0 vector=0xe local-queries=0"
+          "detail": "PID 1 seq=7 ticks=0 local_queries=0",
+          "step": 32,
+          "line": 43,
+          "raw": "smp-concurrent: process stop cpu=0 pid=1 seq=7 ticks=0 vector=0xe local-queries=0"
         },
         {
           "kind": "page-fault",
@@ -466,8 +480,8 @@
           "lock": "runtime",
           "label": "#PF 0x40008010 (err=0x7)",
           "detail": "CPU 0 PID 1 访问 0x40008010 错误码 0x7",
-          "step": 32,
-          "line": 43,
+          "step": 33,
+          "line": 44,
           "raw": "smp-concurrent: process page-fault cpu=0 pid=1 address=0x40008010 error=0x7"
         },
         {
@@ -476,13 +490,13 @@
           "cpu": 0,
           "pid": 1,
           "root": "0x202000",
-          "seq": 8,
+          "seq": 7,
           "lock": "runtime",
           "label": "准备锁外 COW（钉住源帧）",
           "detail": "addr=0x40008000 root=0x202000 ver=2",
-          "step": 33,
-          "line": 44,
-          "raw": "smp-cow: prepare seq=8 cpu=0 pid=1 root=0x202000 incarnation=1 version=2 address=0x40008000"
+          "step": 34,
+          "line": 45,
+          "raw": "smp-cow: prepare seq=7 cpu=0 pid=1 root=0x202000 incarnation=1 version=2 address=0x40008000"
         },
         {
           "kind": "stop",
@@ -490,13 +504,13 @@
           "cpu": 1,
           "pid": 2,
           "root": null,
-          "seq": 7,
+          "seq": 8,
           "lock": "runtime",
           "label": "陷入 INT 0x80",
-          "detail": "PID 2 seq=7 ticks=0 local_queries=1",
-          "step": 34,
-          "line": 45,
-          "raw": "smp-concurrent: process stop cpu=1 pid=2 seq=7 ticks=0 vector=0x80 local-queries=1"
+          "detail": "PID 2 seq=8 ticks=0 local_queries=1",
+          "step": 35,
+          "line": 46,
+          "raw": "smp-concurrent: process stop cpu=1 pid=2 seq=8 ticks=0 vector=0x80 local-queries=1"
         },
         {
           "kind": "cow-copied",
@@ -504,13 +518,13 @@
           "cpu": 0,
           "pid": 1,
           "root": "0x202000",
-          "seq": 8,
+          "seq": 7,
           "lock": "off-lock-cow",
           "label": "锁外复制 4 KiB 物理帧",
           "detail": "addr=0x40008000 root=0x202000 ver=-",
-          "step": 35,
-          "line": 46,
-          "raw": "smp-cow: copied seq=8 cpu=0 pid=1 root=0x202000 address=0x40008000"
+          "step": 36,
+          "line": 47,
+          "raw": "smp-cow: copied seq=7 cpu=0 pid=1 root=0x202000 address=0x40008000"
         },
         {
           "kind": "tx-local",
@@ -523,8 +537,8 @@
           "lock": "runtime",
           "label": "页表根 0x202000 → v3 (cow)",
           "detail": "smp-transaction: local-update root=0x202000 version=3 op=cow",
-          "step": 36,
-          "line": 49,
+          "step": 37,
+          "line": 50,
           "raw": "smp-transaction: local-update root=0x202000 version=3 op=cow"
         },
         {
@@ -533,13 +547,13 @@
           "cpu": 0,
           "pid": 1,
           "root": "0x202000",
-          "seq": 8,
+          "seq": 7,
           "lock": "runtime",
           "label": "复核根版本并发布新 PTE",
           "detail": "addr=0x40008000 root=0x202000 ver=3",
-          "step": 37,
-          "line": 50,
-          "raw": "smp-cow: publish seq=8 cpu=0 pid=1 root=0x202000 address=0x40008000 version=3"
+          "step": 38,
+          "line": 51,
+          "raw": "smp-cow: publish seq=7 cpu=0 pid=1 root=0x202000 address=0x40008000 version=3"
         },
         {
           "kind": "dispatch",
@@ -551,8 +565,8 @@
           "lock": "user",
           "label": "派发 PID 1 (seq=9)",
           "detail": "CPU 0 切换 CR3=0x202000 进入 Ring-3",
-          "step": 38,
-          "line": 51,
+          "step": 39,
+          "line": 52,
           "raw": "smp-concurrent: process dispatch cpu=0 pid=1 seq=9 root=0x202000"
         },
         {
@@ -561,13 +575,13 @@
           "cpu": 1,
           "pid": 2,
           "root": null,
-          "seq": 7,
+          "seq": 8,
           "lock": "off-lock-storage",
           "label": "锁外存储 I/O (reply=8)",
-          "detail": "R15：CPU 1 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=7",
-          "step": 39,
-          "line": 52,
-          "raw": "smp-concurrent: off-lock storage cpu=1 pid=2 seq=7 reply=8"
+          "detail": "R15：CPU 1 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=8",
+          "step": 40,
+          "line": 53,
+          "raw": "smp-concurrent: off-lock storage cpu=1 pid=2 seq=8 reply=8"
         },
         {
           "kind": "stop",
@@ -579,8 +593,8 @@
           "lock": "runtime",
           "label": "陷入 INT 0x80",
           "detail": "PID 1 seq=9 ticks=0 local_queries=0",
-          "step": 40,
-          "line": 53,
+          "step": 41,
+          "line": 54,
           "raw": "smp-concurrent: process stop cpu=0 pid=1 seq=9 ticks=0 vector=0x80 local-queries=0"
         },
         {
@@ -593,8 +607,8 @@
           "lock": "user",
           "label": "派发 PID 2 (seq=10)",
           "detail": "CPU 1 切换 CR3=0x20b000 进入 Ring-3",
-          "step": 41,
-          "line": 54,
+          "step": 42,
+          "line": 55,
           "raw": "smp-concurrent: process dispatch cpu=1 pid=2 seq=10 root=0x20b000"
         },
         {
@@ -607,8 +621,8 @@
           "lock": "runtime",
           "label": "陷入 INT 0x80",
           "detail": "PID 2 seq=10 ticks=0 local_queries=0",
-          "step": 42,
-          "line": 55,
+          "step": 43,
+          "line": 56,
           "raw": "smp-concurrent: process stop cpu=1 pid=2 seq=10 ticks=0 vector=0x80 local-queries=0"
         },
         {
@@ -621,8 +635,8 @@
           "lock": "off-lock-storage",
           "label": "锁外存储 I/O (reply=8)",
           "detail": "R15：CPU 0 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=9",
-          "step": 43,
-          "line": 56,
+          "step": 44,
+          "line": 57,
           "raw": "smp-concurrent: off-lock storage cpu=0 pid=1 seq=9 reply=8"
         },
         {
@@ -635,8 +649,8 @@
           "lock": "user",
           "label": "派发 PID 1 (seq=11)",
           "detail": "CPU 0 切换 CR3=0x202000 进入 Ring-3",
-          "step": 44,
-          "line": 57,
+          "step": 45,
+          "line": 58,
           "raw": "smp-concurrent: process dispatch cpu=0 pid=1 seq=11 root=0x202000"
         },
         {
@@ -649,8 +663,8 @@
           "lock": "off-lock-storage",
           "label": "锁外存储 I/O (reply=8)",
           "detail": "R15：CPU 1 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=10",
-          "step": 45,
-          "line": 58,
+          "step": 46,
+          "line": 59,
           "raw": "smp-concurrent: off-lock storage cpu=1 pid=2 seq=10 reply=8"
         },
         {
@@ -663,8 +677,8 @@
           "lock": "user",
           "label": "派发 PID 2 (seq=12)",
           "detail": "CPU 1 切换 CR3=0x20b000 进入 Ring-3",
-          "step": 46,
-          "line": 59,
+          "step": 47,
+          "line": 60,
           "raw": "smp-concurrent: process dispatch cpu=1 pid=2 seq=12 root=0x20b000"
         },
         {
@@ -677,23 +691,9 @@
           "lock": "runtime",
           "label": "陷入 INT 0x80",
           "detail": "PID 1 seq=11 ticks=0 local_queries=0",
-          "step": 47,
-          "line": 60,
-          "raw": "smp-concurrent: process stop cpu=0 pid=1 seq=11 ticks=0 vector=0x80 local-queries=0"
-        },
-        {
-          "kind": "stop",
-          "lane": "cpu",
-          "cpu": 1,
-          "pid": 2,
-          "root": null,
-          "seq": 12,
-          "lock": "runtime",
-          "label": "陷入 INT 0x80",
-          "detail": "PID 2 seq=12 ticks=0 local_queries=1",
           "step": 48,
           "line": 61,
-          "raw": "smp-concurrent: process stop cpu=1 pid=2 seq=12 ticks=0 vector=0x80 local-queries=1"
+          "raw": "smp-concurrent: process stop cpu=0 pid=1 seq=11 ticks=0 vector=0x80 local-queries=0"
         },
         {
           "kind": "off-lock-storage",
@@ -724,6 +724,20 @@
           "raw": "smp-concurrent: process dispatch cpu=0 pid=1 seq=13 root=0x202000"
         },
         {
+          "kind": "stop",
+          "lane": "cpu",
+          "cpu": 1,
+          "pid": 2,
+          "root": null,
+          "seq": 12,
+          "lock": "runtime",
+          "label": "陷入 INT 0x80",
+          "detail": "PID 2 seq=12 ticks=0 local_queries=1",
+          "step": 51,
+          "line": 64,
+          "raw": "smp-concurrent: process stop cpu=1 pid=2 seq=12 ticks=0 vector=0x80 local-queries=1"
+        },
+        {
           "kind": "off-lock-storage",
           "lane": "cpu",
           "cpu": 1,
@@ -733,8 +747,8 @@
           "lock": "off-lock-storage",
           "label": "锁外存储 I/O (reply=8)",
           "detail": "R15：CPU 1 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=12",
-          "step": 51,
-          "line": 64,
+          "step": 52,
+          "line": 65,
           "raw": "smp-concurrent: off-lock storage cpu=1 pid=2 seq=12 reply=8"
         },
         {
@@ -747,8 +761,8 @@
           "lock": "user",
           "label": "派发 PID 2 (seq=14)",
           "detail": "CPU 1 切换 CR3=0x20b000 进入 Ring-3",
-          "step": 52,
-          "line": 65,
+          "step": 53,
+          "line": 66,
           "raw": "smp-concurrent: process dispatch cpu=1 pid=2 seq=14 root=0x20b000"
         },
         {
@@ -761,8 +775,8 @@
           "lock": "runtime",
           "label": "陷入 INT 0x80",
           "detail": "PID 1 seq=13 ticks=0 local_queries=0",
-          "step": 53,
-          "line": 66,
+          "step": 54,
+          "line": 67,
           "raw": "smp-concurrent: process stop cpu=0 pid=1 seq=13 ticks=0 vector=0x80 local-queries=0"
         },
         {
@@ -775,51 +789,9 @@
           "lock": "runtime",
           "label": "陷入 INT 0x80",
           "detail": "PID 2 seq=14 ticks=0 local_queries=0",
-          "step": 54,
-          "line": 67,
-          "raw": "smp-concurrent: process stop cpu=1 pid=2 seq=14 ticks=0 vector=0x80 local-queries=0"
-        },
-        {
-          "kind": "off-lock-storage",
-          "lane": "cpu",
-          "cpu": 1,
-          "pid": 2,
-          "root": null,
-          "seq": 14,
-          "lock": "off-lock-storage",
-          "label": "锁外存储 I/O (reply=8)",
-          "detail": "R15：CPU 1 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=14",
           "step": 55,
           "line": 68,
-          "raw": "smp-concurrent: off-lock storage cpu=1 pid=2 seq=14 reply=8"
-        },
-        {
-          "kind": "dispatch",
-          "lane": "cpu",
-          "cpu": 1,
-          "pid": 2,
-          "root": "0x20b000",
-          "seq": 15,
-          "lock": "user",
-          "label": "派发 PID 2 (seq=15)",
-          "detail": "CPU 1 切换 CR3=0x20b000 进入 Ring-3",
-          "step": 56,
-          "line": 69,
-          "raw": "smp-concurrent: process dispatch cpu=1 pid=2 seq=15 root=0x20b000"
-        },
-        {
-          "kind": "stop",
-          "lane": "cpu",
-          "cpu": 1,
-          "pid": 2,
-          "root": null,
-          "seq": 15,
-          "lock": "runtime",
-          "label": "陷入 INT 0x80",
-          "detail": "PID 2 seq=15 ticks=0 local_queries=1",
-          "step": 57,
-          "line": 70,
-          "raw": "smp-concurrent: process stop cpu=1 pid=2 seq=15 ticks=0 vector=0x80 local-queries=1"
+          "raw": "smp-concurrent: process stop cpu=1 pid=2 seq=14 ticks=0 vector=0x80 local-queries=0"
         },
         {
           "kind": "off-lock-storage",
@@ -831,8 +803,8 @@
           "lock": "off-lock-storage",
           "label": "锁外存储 I/O (reply=8)",
           "detail": "R15：CPU 0 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=13",
-          "step": 58,
-          "line": 71,
+          "step": 56,
+          "line": 69,
           "raw": "smp-concurrent: off-lock storage cpu=0 pid=1 seq=13 reply=8"
         },
         {
@@ -841,13 +813,13 @@
           "cpu": 0,
           "pid": 1,
           "root": "0x202000",
-          "seq": 16,
+          "seq": 15,
           "lock": "user",
-          "label": "派发 PID 1 (seq=16)",
+          "label": "派发 PID 1 (seq=15)",
           "detail": "CPU 0 切换 CR3=0x202000 进入 Ring-3",
-          "step": 59,
-          "line": 72,
-          "raw": "smp-concurrent: process dispatch cpu=0 pid=1 seq=16 root=0x202000"
+          "step": 57,
+          "line": 70,
+          "raw": "smp-concurrent: process dispatch cpu=0 pid=1 seq=15 root=0x202000"
         },
         {
           "kind": "off-lock-storage",
@@ -855,13 +827,83 @@
           "cpu": 1,
           "pid": 2,
           "root": null,
+          "seq": 14,
+          "lock": "off-lock-storage",
+          "label": "锁外存储 I/O (reply=8)",
+          "detail": "R15：CPU 1 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=14",
+          "step": 58,
+          "line": 71,
+          "raw": "smp-concurrent: off-lock storage cpu=1 pid=2 seq=14 reply=8"
+        },
+        {
+          "kind": "dispatch",
+          "lane": "cpu",
+          "cpu": 1,
+          "pid": 2,
+          "root": "0x20b000",
+          "seq": 16,
+          "lock": "user",
+          "label": "派发 PID 2 (seq=16)",
+          "detail": "CPU 1 切换 CR3=0x20b000 进入 Ring-3",
+          "step": 59,
+          "line": 72,
+          "raw": "smp-concurrent: process dispatch cpu=1 pid=2 seq=16 root=0x20b000"
+        },
+        {
+          "kind": "stop",
+          "lane": "cpu",
+          "cpu": 0,
+          "pid": 1,
+          "root": null,
+          "seq": 15,
+          "lock": "runtime",
+          "label": "陷入 INT 0x80",
+          "detail": "PID 1 seq=15 ticks=0 local_queries=0",
+          "step": 60,
+          "line": 73,
+          "raw": "smp-concurrent: process stop cpu=0 pid=1 seq=15 ticks=0 vector=0x80 local-queries=0"
+        },
+        {
+          "kind": "stop",
+          "lane": "cpu",
+          "cpu": 1,
+          "pid": 2,
+          "root": null,
+          "seq": 16,
+          "lock": "runtime",
+          "label": "陷入 INT 0x80",
+          "detail": "PID 2 seq=16 ticks=0 local_queries=1",
+          "step": 61,
+          "line": 74,
+          "raw": "smp-concurrent: process stop cpu=1 pid=2 seq=16 ticks=0 vector=0x80 local-queries=1"
+        },
+        {
+          "kind": "off-lock-storage",
+          "lane": "cpu",
+          "cpu": 0,
+          "pid": 1,
+          "root": null,
           "seq": 15,
           "lock": "off-lock-storage",
           "label": "锁外存储 I/O (reply=8)",
-          "detail": "R15：CPU 1 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=15",
-          "step": 60,
-          "line": 73,
-          "raw": "smp-concurrent: off-lock storage cpu=1 pid=2 seq=15 reply=8"
+          "detail": "R15：CPU 0 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=15",
+          "step": 62,
+          "line": 75,
+          "raw": "smp-concurrent: off-lock storage cpu=0 pid=1 seq=15 reply=8"
+        },
+        {
+          "kind": "off-lock-storage",
+          "lane": "cpu",
+          "cpu": 1,
+          "pid": 2,
+          "root": null,
+          "seq": 16,
+          "lock": "off-lock-storage",
+          "label": "锁外存储 I/O (reply=8)",
+          "detail": "R15：CPU 1 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=16",
+          "step": 63,
+          "line": 76,
+          "raw": "smp-concurrent: off-lock storage cpu=1 pid=2 seq=16 reply=8"
         },
         {
           "kind": "dispatch",
@@ -873,9 +915,23 @@
           "lock": "user",
           "label": "派发 PID 2 (seq=17)",
           "detail": "CPU 1 切换 CR3=0x20b000 进入 Ring-3",
-          "step": 61,
-          "line": 74,
+          "step": 64,
+          "line": 77,
           "raw": "smp-concurrent: process dispatch cpu=1 pid=2 seq=17 root=0x20b000"
+        },
+        {
+          "kind": "dispatch",
+          "lane": "cpu",
+          "cpu": 0,
+          "pid": 1,
+          "root": "0x202000",
+          "seq": 18,
+          "lock": "user",
+          "label": "派发 PID 1 (seq=18)",
+          "detail": "CPU 0 切换 CR3=0x202000 进入 Ring-3",
+          "step": 65,
+          "line": 78,
+          "raw": "smp-concurrent: process dispatch cpu=0 pid=1 seq=18 root=0x202000"
         },
         {
           "kind": "stop",
@@ -887,23 +943,9 @@
           "lock": "runtime",
           "label": "陷入 INT 0x80",
           "detail": "PID 2 seq=17 ticks=0 local_queries=0",
-          "step": 62,
-          "line": 75,
+          "step": 66,
+          "line": 79,
           "raw": "smp-concurrent: process stop cpu=1 pid=2 seq=17 ticks=0 vector=0x80 local-queries=0"
-        },
-        {
-          "kind": "stop",
-          "lane": "cpu",
-          "cpu": 0,
-          "pid": 1,
-          "root": null,
-          "seq": 16,
-          "lock": "runtime",
-          "label": "陷入 INT 0x80",
-          "detail": "PID 1 seq=16 ticks=0 local_queries=0",
-          "step": 63,
-          "line": 76,
-          "raw": "smp-concurrent: process stop cpu=0 pid=1 seq=16 ticks=0 vector=0x80 local-queries=0"
         },
         {
           "kind": "off-lock-storage",
@@ -915,9 +957,23 @@
           "lock": "off-lock-storage",
           "label": "锁外存储 I/O (reply=8)",
           "detail": "R15：CPU 1 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=17",
-          "step": 64,
-          "line": 77,
+          "step": 67,
+          "line": 80,
           "raw": "smp-concurrent: off-lock storage cpu=1 pid=2 seq=17 reply=8"
+        },
+        {
+          "kind": "stop",
+          "lane": "cpu",
+          "cpu": 0,
+          "pid": 1,
+          "root": null,
+          "seq": 18,
+          "lock": "runtime",
+          "label": "陷入 INT 0x80",
+          "detail": "PID 1 seq=18 ticks=0 local_queries=0",
+          "step": 68,
+          "line": 81,
+          "raw": "smp-concurrent: process stop cpu=0 pid=1 seq=18 ticks=0 vector=0x80 local-queries=0"
         },
         {
           "kind": "dispatch",
@@ -925,41 +981,13 @@
           "cpu": 1,
           "pid": 2,
           "root": "0x20b000",
-          "seq": 18,
-          "lock": "user",
-          "label": "派发 PID 2 (seq=18)",
-          "detail": "CPU 1 切换 CR3=0x20b000 进入 Ring-3",
-          "step": 65,
-          "line": 78,
-          "raw": "smp-concurrent: process dispatch cpu=1 pid=2 seq=18 root=0x20b000"
-        },
-        {
-          "kind": "off-lock-storage",
-          "lane": "cpu",
-          "cpu": 0,
-          "pid": 1,
-          "root": null,
-          "seq": 16,
-          "lock": "off-lock-storage",
-          "label": "锁外存储 I/O (reply=8)",
-          "detail": "R15：CPU 0 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=16",
-          "step": 66,
-          "line": 79,
-          "raw": "smp-concurrent: off-lock storage cpu=0 pid=1 seq=16 reply=8"
-        },
-        {
-          "kind": "dispatch",
-          "lane": "cpu",
-          "cpu": 0,
-          "pid": 1,
-          "root": "0x202000",
           "seq": 19,
           "lock": "user",
-          "label": "派发 PID 1 (seq=19)",
-          "detail": "CPU 0 切换 CR3=0x202000 进入 Ring-3",
-          "step": 67,
-          "line": 80,
-          "raw": "smp-concurrent: process dispatch cpu=0 pid=1 seq=19 root=0x202000"
+          "label": "派发 PID 2 (seq=19)",
+          "detail": "CPU 1 切换 CR3=0x20b000 进入 Ring-3",
+          "step": 69,
+          "line": 82,
+          "raw": "smp-concurrent: process dispatch cpu=1 pid=2 seq=19 root=0x20b000"
         },
         {
           "kind": "stop",
@@ -967,13 +995,27 @@
           "cpu": 1,
           "pid": 2,
           "root": null,
-          "seq": 18,
+          "seq": 19,
           "lock": "runtime",
           "label": "陷入 INT 0x80",
-          "detail": "PID 2 seq=18 ticks=0 local_queries=1",
-          "step": 68,
-          "line": 81,
-          "raw": "smp-concurrent: process stop cpu=1 pid=2 seq=18 ticks=0 vector=0x80 local-queries=1"
+          "detail": "PID 2 seq=19 ticks=0 local_queries=1",
+          "step": 70,
+          "line": 83,
+          "raw": "smp-concurrent: process stop cpu=1 pid=2 seq=19 ticks=0 vector=0x80 local-queries=1"
+        },
+        {
+          "kind": "off-lock-storage",
+          "lane": "cpu",
+          "cpu": 0,
+          "pid": 1,
+          "root": null,
+          "seq": 18,
+          "lock": "off-lock-storage",
+          "label": "锁外存储 I/O (reply=8)",
+          "detail": "R15：CPU 0 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=18",
+          "step": 71,
+          "line": 84,
+          "raw": "smp-concurrent: off-lock storage cpu=0 pid=1 seq=18 reply=8"
         },
         {
           "kind": "off-lock-storage",
@@ -981,13 +1023,13 @@
           "cpu": 1,
           "pid": 2,
           "root": null,
-          "seq": 18,
+          "seq": 19,
           "lock": "off-lock-storage",
           "label": "锁外存储 I/O (reply=8)",
-          "detail": "R15：CPU 1 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=18",
-          "step": 69,
-          "line": 82,
-          "raw": "smp-concurrent: off-lock storage cpu=1 pid=2 seq=18 reply=8"
+          "detail": "R15：CPU 1 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=19",
+          "step": 72,
+          "line": 85,
+          "raw": "smp-concurrent: off-lock storage cpu=1 pid=2 seq=19 reply=8"
         },
         {
           "kind": "dispatch",
@@ -999,23 +1041,9 @@
           "lock": "user",
           "label": "派发 PID 2 (seq=20)",
           "detail": "CPU 1 切换 CR3=0x20b000 进入 Ring-3",
-          "step": 70,
-          "line": 83,
+          "step": 73,
+          "line": 86,
           "raw": "smp-concurrent: process dispatch cpu=1 pid=2 seq=20 root=0x20b000"
-        },
-        {
-          "kind": "stop",
-          "lane": "cpu",
-          "cpu": 0,
-          "pid": 1,
-          "root": null,
-          "seq": 19,
-          "lock": "runtime",
-          "label": "陷入 INT 0x80",
-          "detail": "PID 1 seq=19 ticks=0 local_queries=0",
-          "step": 71,
-          "line": 84,
-          "raw": "smp-concurrent: process stop cpu=0 pid=1 seq=19 ticks=0 vector=0x80 local-queries=0"
         },
         {
           "kind": "stop",
@@ -1027,23 +1055,9 @@
           "lock": "runtime",
           "label": "陷入 INT 0x80",
           "detail": "PID 2 seq=20 ticks=0 local_queries=0",
-          "step": 72,
-          "line": 85,
+          "step": 74,
+          "line": 87,
           "raw": "smp-concurrent: process stop cpu=1 pid=2 seq=20 ticks=0 vector=0x80 local-queries=0"
-        },
-        {
-          "kind": "off-lock-storage",
-          "lane": "cpu",
-          "cpu": 0,
-          "pid": 1,
-          "root": null,
-          "seq": 19,
-          "lock": "off-lock-storage",
-          "label": "锁外存储 I/O (reply=8)",
-          "detail": "R15：CPU 0 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=19",
-          "step": 73,
-          "line": 86,
-          "raw": "smp-concurrent: off-lock storage cpu=0 pid=1 seq=19 reply=8"
         },
         {
           "kind": "dispatch",
@@ -1055,23 +1069,9 @@
           "lock": "user",
           "label": "派发 PID 1 (seq=21)",
           "detail": "CPU 0 切换 CR3=0x202000 进入 Ring-3",
-          "step": 74,
-          "line": 87,
-          "raw": "smp-concurrent: process dispatch cpu=0 pid=1 seq=21 root=0x202000"
-        },
-        {
-          "kind": "off-lock-storage",
-          "lane": "cpu",
-          "cpu": 1,
-          "pid": 2,
-          "root": null,
-          "seq": 20,
-          "lock": "off-lock-storage",
-          "label": "锁外存储 I/O (reply=8)",
-          "detail": "R15：CPU 1 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=20",
           "step": 75,
           "line": 88,
-          "raw": "smp-concurrent: off-lock storage cpu=1 pid=2 seq=20 reply=8"
+          "raw": "smp-concurrent: process dispatch cpu=0 pid=1 seq=21 root=0x202000"
         },
         {
           "kind": "stop",
@@ -1088,6 +1088,20 @@
           "raw": "smp-concurrent: process stop cpu=0 pid=1 seq=21 ticks=0 vector=0x80 local-queries=0"
         },
         {
+          "kind": "off-lock-storage",
+          "lane": "cpu",
+          "cpu": 1,
+          "pid": 2,
+          "root": null,
+          "seq": 20,
+          "lock": "off-lock-storage",
+          "label": "锁外存储 I/O (reply=8)",
+          "detail": "R15：CPU 1 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=20",
+          "step": 77,
+          "line": 90,
+          "raw": "smp-concurrent: off-lock storage cpu=1 pid=2 seq=20 reply=8"
+        },
+        {
           "kind": "dispatch",
           "lane": "cpu",
           "cpu": 1,
@@ -1097,8 +1111,8 @@
           "lock": "user",
           "label": "派发 PID 2 (seq=22)",
           "detail": "CPU 1 切换 CR3=0x20b000 进入 Ring-3",
-          "step": 77,
-          "line": 90,
+          "step": 78,
+          "line": 91,
           "raw": "smp-concurrent: process dispatch cpu=1 pid=2 seq=22 root=0x20b000"
         },
         {
@@ -1111,23 +1125,9 @@
           "lock": "off-lock-storage",
           "label": "锁外存储 I/O (reply=8)",
           "detail": "R15：CPU 0 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=21",
-          "step": 78,
-          "line": 91,
-          "raw": "smp-concurrent: off-lock storage cpu=0 pid=1 seq=21 reply=8"
-        },
-        {
-          "kind": "dispatch",
-          "lane": "cpu",
-          "cpu": 0,
-          "pid": 1,
-          "root": "0x202000",
-          "seq": 23,
-          "lock": "user",
-          "label": "派发 PID 1 (seq=23)",
-          "detail": "CPU 0 切换 CR3=0x202000 进入 Ring-3",
           "step": 79,
           "line": 92,
-          "raw": "smp-concurrent: process dispatch cpu=0 pid=1 seq=23 root=0x202000"
+          "raw": "smp-concurrent: off-lock storage cpu=0 pid=1 seq=21 reply=8"
         },
         {
           "kind": "stop",
@@ -1144,6 +1144,20 @@
           "raw": "smp-concurrent: process stop cpu=1 pid=2 seq=22 ticks=0 vector=0x80 local-queries=1"
         },
         {
+          "kind": "dispatch",
+          "lane": "cpu",
+          "cpu": 0,
+          "pid": 1,
+          "root": "0x202000",
+          "seq": 23,
+          "lock": "user",
+          "label": "派发 PID 1 (seq=23)",
+          "detail": "CPU 0 切换 CR3=0x202000 进入 Ring-3",
+          "step": 81,
+          "line": 94,
+          "raw": "smp-concurrent: process dispatch cpu=0 pid=1 seq=23 root=0x202000"
+        },
+        {
           "kind": "off-lock-storage",
           "lane": "cpu",
           "cpu": 1,
@@ -1153,8 +1167,8 @@
           "lock": "off-lock-storage",
           "label": "锁外存储 I/O (reply=8)",
           "detail": "R15：CPU 1 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=22",
-          "step": 81,
-          "line": 94,
+          "step": 82,
+          "line": 95,
           "raw": "smp-concurrent: off-lock storage cpu=1 pid=2 seq=22 reply=8"
         },
         {
@@ -1167,8 +1181,8 @@
           "lock": "user",
           "label": "派发 PID 2 (seq=24)",
           "detail": "CPU 1 切换 CR3=0x20b000 进入 Ring-3",
-          "step": 82,
-          "line": 95,
+          "step": 83,
+          "line": 96,
           "raw": "smp-concurrent: process dispatch cpu=1 pid=2 seq=24 root=0x20b000"
         },
         {
@@ -1181,8 +1195,8 @@
           "lock": "runtime",
           "label": "陷入 INT 0x80",
           "detail": "PID 1 seq=23 ticks=0 local_queries=0",
-          "step": 83,
-          "line": 96,
+          "step": 84,
+          "line": 97,
           "raw": "smp-concurrent: process stop cpu=0 pid=1 seq=23 ticks=0 vector=0x80 local-queries=0"
         },
         {
@@ -1195,8 +1209,8 @@
           "lock": "runtime",
           "label": "陷入 INT 0x80",
           "detail": "PID 2 seq=24 ticks=0 local_queries=0",
-          "step": 84,
-          "line": 97,
+          "step": 85,
+          "line": 98,
           "raw": "smp-concurrent: process stop cpu=1 pid=2 seq=24 ticks=0 vector=0x80 local-queries=0"
         },
         {
@@ -1209,23 +1223,9 @@
           "lock": "off-lock-storage",
           "label": "锁外存储 I/O (reply=8)",
           "detail": "R15：CPU 0 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=23",
-          "step": 85,
-          "line": 98,
-          "raw": "smp-concurrent: off-lock storage cpu=0 pid=1 seq=23 reply=8"
-        },
-        {
-          "kind": "off-lock-storage",
-          "lane": "cpu",
-          "cpu": 1,
-          "pid": 2,
-          "root": null,
-          "seq": 24,
-          "lock": "off-lock-storage",
-          "label": "锁外存储 I/O (reply=8)",
-          "detail": "R15：CPU 1 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=24",
           "step": 86,
           "line": 99,
-          "raw": "smp-concurrent: off-lock storage cpu=1 pid=2 seq=24 reply=8"
+          "raw": "smp-concurrent: off-lock storage cpu=0 pid=1 seq=23 reply=8"
         },
         {
           "kind": "dispatch",
@@ -1242,6 +1242,20 @@
           "raw": "smp-concurrent: process dispatch cpu=0 pid=1 seq=25 root=0x202000"
         },
         {
+          "kind": "off-lock-storage",
+          "lane": "cpu",
+          "cpu": 1,
+          "pid": 2,
+          "root": null,
+          "seq": 24,
+          "lock": "off-lock-storage",
+          "label": "锁外存储 I/O (reply=8)",
+          "detail": "R15：CPU 1 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=24",
+          "step": 88,
+          "line": 101,
+          "raw": "smp-concurrent: off-lock storage cpu=1 pid=2 seq=24 reply=8"
+        },
+        {
           "kind": "dispatch",
           "lane": "cpu",
           "cpu": 1,
@@ -1251,8 +1265,8 @@
           "lock": "user",
           "label": "派发 PID 2 (seq=26)",
           "detail": "CPU 1 切换 CR3=0x20b000 进入 Ring-3",
-          "step": 88,
-          "line": 101,
+          "step": 89,
+          "line": 102,
           "raw": "smp-concurrent: process dispatch cpu=1 pid=2 seq=26 root=0x20b000"
         },
         {
@@ -1265,8 +1279,8 @@
           "lock": "runtime",
           "label": "陷入 INT 0x80",
           "detail": "PID 1 seq=25 ticks=0 local_queries=0",
-          "step": 89,
-          "line": 102,
+          "step": 90,
+          "line": 103,
           "raw": "smp-concurrent: process stop cpu=0 pid=1 seq=25 ticks=0 vector=0x80 local-queries=0"
         },
         {
@@ -1279,8 +1293,8 @@
           "lock": "runtime",
           "label": "陷入 INT 0x80",
           "detail": "PID 2 seq=26 ticks=0 local_queries=1",
-          "step": 90,
-          "line": 103,
+          "step": 91,
+          "line": 104,
           "raw": "smp-concurrent: process stop cpu=1 pid=2 seq=26 ticks=0 vector=0x80 local-queries=1"
         },
         {
@@ -1293,23 +1307,9 @@
           "lock": "off-lock-storage",
           "label": "锁外存储 I/O (reply=8)",
           "detail": "R15：CPU 0 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=25",
-          "step": 91,
-          "line": 104,
-          "raw": "smp-concurrent: off-lock storage cpu=0 pid=1 seq=25 reply=8"
-        },
-        {
-          "kind": "off-lock-storage",
-          "lane": "cpu",
-          "cpu": 1,
-          "pid": 2,
-          "root": null,
-          "seq": 26,
-          "lock": "off-lock-storage",
-          "label": "锁外存储 I/O (reply=8)",
-          "detail": "R15：CPU 1 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=26",
           "step": 92,
           "line": 105,
-          "raw": "smp-concurrent: off-lock storage cpu=1 pid=2 seq=26 reply=8"
+          "raw": "smp-concurrent: off-lock storage cpu=0 pid=1 seq=25 reply=8"
         },
         {
           "kind": "dispatch",
@@ -1326,20 +1326,6 @@
           "raw": "smp-concurrent: process dispatch cpu=0 pid=1 seq=27 root=0x202000"
         },
         {
-          "kind": "dispatch",
-          "lane": "cpu",
-          "cpu": 1,
-          "pid": 2,
-          "root": "0x20b000",
-          "seq": 28,
-          "lock": "user",
-          "label": "派发 PID 2 (seq=28)",
-          "detail": "CPU 1 切换 CR3=0x20b000 进入 Ring-3",
-          "step": 94,
-          "line": 107,
-          "raw": "smp-concurrent: process dispatch cpu=1 pid=2 seq=28 root=0x20b000"
-        },
-        {
           "kind": "stop",
           "lane": "cpu",
           "cpu": 0,
@@ -1349,9 +1335,37 @@
           "lock": "runtime",
           "label": "陷入 INT 0x80",
           "detail": "PID 1 seq=27 ticks=0 local_queries=0",
+          "step": 94,
+          "line": 107,
+          "raw": "smp-concurrent: process stop cpu=0 pid=1 seq=27 ticks=0 vector=0x80 local-queries=0"
+        },
+        {
+          "kind": "off-lock-storage",
+          "lane": "cpu",
+          "cpu": 1,
+          "pid": 2,
+          "root": null,
+          "seq": 26,
+          "lock": "off-lock-storage",
+          "label": "锁外存储 I/O (reply=8)",
+          "detail": "R15：CPU 1 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=26",
           "step": 95,
           "line": 108,
-          "raw": "smp-concurrent: process stop cpu=0 pid=1 seq=27 ticks=0 vector=0x80 local-queries=0"
+          "raw": "smp-concurrent: off-lock storage cpu=1 pid=2 seq=26 reply=8"
+        },
+        {
+          "kind": "dispatch",
+          "lane": "cpu",
+          "cpu": 1,
+          "pid": 2,
+          "root": "0x20b000",
+          "seq": 28,
+          "lock": "user",
+          "label": "派发 PID 2 (seq=28)",
+          "detail": "CPU 1 切换 CR3=0x20b000 进入 Ring-3",
+          "step": 96,
+          "line": 109,
+          "raw": "smp-concurrent: process dispatch cpu=1 pid=2 seq=28 root=0x20b000"
         },
         {
           "kind": "stop",
@@ -1363,8 +1377,8 @@
           "lock": "runtime",
           "label": "陷入 INT 0x80",
           "detail": "PID 2 seq=28 ticks=0 local_queries=0",
-          "step": 96,
-          "line": 109,
+          "step": 97,
+          "line": 110,
           "raw": "smp-concurrent: process stop cpu=1 pid=2 seq=28 ticks=0 vector=0x80 local-queries=0"
         },
         {
@@ -1377,8 +1391,8 @@
           "lock": "off-lock-storage",
           "label": "锁外存储 I/O (reply=8)",
           "detail": "R15：CPU 0 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=27",
-          "step": 97,
-          "line": 110,
+          "step": 98,
+          "line": 111,
           "raw": "smp-concurrent: off-lock storage cpu=0 pid=1 seq=27 reply=8"
         },
         {
@@ -1391,8 +1405,8 @@
           "lock": "user",
           "label": "派发 PID 1 (seq=29)",
           "detail": "CPU 0 切换 CR3=0x202000 进入 Ring-3",
-          "step": 98,
-          "line": 111,
+          "step": 99,
+          "line": 112,
           "raw": "smp-concurrent: process dispatch cpu=0 pid=1 seq=29 root=0x202000"
         },
         {
@@ -1405,8 +1419,8 @@
           "lock": "off-lock-storage",
           "label": "锁外存储 I/O (reply=8)",
           "detail": "R15：CPU 1 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=28",
-          "step": 99,
-          "line": 112,
+          "step": 100,
+          "line": 113,
           "raw": "smp-concurrent: off-lock storage cpu=1 pid=2 seq=28 reply=8"
         },
         {
@@ -1419,8 +1433,8 @@
           "lock": "user",
           "label": "派发 PID 2 (seq=30)",
           "detail": "CPU 1 切换 CR3=0x20b000 进入 Ring-3",
-          "step": 100,
-          "line": 113,
+          "step": 101,
+          "line": 114,
           "raw": "smp-concurrent: process dispatch cpu=1 pid=2 seq=30 root=0x20b000"
         },
         {
@@ -1433,8 +1447,8 @@
           "lock": "runtime",
           "label": "陷入 INT 0x80",
           "detail": "PID 1 seq=29 ticks=0 local_queries=0",
-          "step": 101,
-          "line": 114,
+          "step": 102,
+          "line": 115,
           "raw": "smp-concurrent: process stop cpu=0 pid=1 seq=29 ticks=0 vector=0x80 local-queries=0"
         },
         {
@@ -1447,8 +1461,8 @@
           "lock": "runtime",
           "label": "陷入 INT 0x80",
           "detail": "PID 2 seq=30 ticks=0 local_queries=1",
-          "step": 102,
-          "line": 115,
+          "step": 103,
+          "line": 116,
           "raw": "smp-concurrent: process stop cpu=1 pid=2 seq=30 ticks=0 vector=0x80 local-queries=1"
         },
         {
@@ -1461,8 +1475,8 @@
           "lock": "off-lock-storage",
           "label": "锁外存储 I/O (reply=8)",
           "detail": "R15：CPU 0 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=29",
-          "step": 103,
-          "line": 116,
+          "step": 104,
+          "line": 117,
           "raw": "smp-concurrent: off-lock storage cpu=0 pid=1 seq=29 reply=8"
         },
         {
@@ -1475,23 +1489,9 @@
           "lock": "off-lock-storage",
           "label": "锁外存储 I/O (reply=8)",
           "detail": "R15：CPU 1 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=30",
-          "step": 104,
-          "line": 117,
-          "raw": "smp-concurrent: off-lock storage cpu=1 pid=2 seq=30 reply=8"
-        },
-        {
-          "kind": "dispatch",
-          "lane": "cpu",
-          "cpu": 1,
-          "pid": 2,
-          "root": "0x20b000",
-          "seq": 31,
-          "lock": "user",
-          "label": "派发 PID 2 (seq=31)",
-          "detail": "CPU 1 切换 CR3=0x20b000 进入 Ring-3",
           "step": 105,
           "line": 118,
-          "raw": "smp-concurrent: process dispatch cpu=1 pid=2 seq=31 root=0x20b000"
+          "raw": "smp-concurrent: off-lock storage cpu=1 pid=2 seq=30 reply=8"
         },
         {
           "kind": "dispatch",
@@ -1499,55 +1499,13 @@
           "cpu": 0,
           "pid": 1,
           "root": "0x202000",
-          "seq": 32,
+          "seq": 31,
           "lock": "user",
-          "label": "派发 PID 1 (seq=32)",
+          "label": "派发 PID 1 (seq=31)",
           "detail": "CPU 0 切换 CR3=0x202000 进入 Ring-3",
           "step": 106,
           "line": 119,
-          "raw": "smp-concurrent: process dispatch cpu=0 pid=1 seq=32 root=0x202000"
-        },
-        {
-          "kind": "stop",
-          "lane": "cpu",
-          "cpu": 1,
-          "pid": 2,
-          "root": null,
-          "seq": 31,
-          "lock": "runtime",
-          "label": "陷入 INT 0x80",
-          "detail": "PID 2 seq=31 ticks=0 local_queries=0",
-          "step": 107,
-          "line": 120,
-          "raw": "smp-concurrent: process stop cpu=1 pid=2 seq=31 ticks=0 vector=0x80 local-queries=0"
-        },
-        {
-          "kind": "stop",
-          "lane": "cpu",
-          "cpu": 0,
-          "pid": 1,
-          "root": null,
-          "seq": 32,
-          "lock": "runtime",
-          "label": "陷入 INT 0x80",
-          "detail": "PID 1 seq=32 ticks=0 local_queries=0",
-          "step": 108,
-          "line": 121,
-          "raw": "smp-concurrent: process stop cpu=0 pid=1 seq=32 ticks=0 vector=0x80 local-queries=0"
-        },
-        {
-          "kind": "off-lock-storage",
-          "lane": "cpu",
-          "cpu": 1,
-          "pid": 2,
-          "root": null,
-          "seq": 31,
-          "lock": "off-lock-storage",
-          "label": "锁外存储 I/O (reply=8)",
-          "detail": "R15：CPU 1 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=31",
-          "step": 109,
-          "line": 122,
-          "raw": "smp-concurrent: off-lock storage cpu=1 pid=2 seq=31 reply=8"
+          "raw": "smp-concurrent: process dispatch cpu=0 pid=1 seq=31 root=0x202000"
         },
         {
           "kind": "dispatch",
@@ -1555,13 +1513,27 @@
           "cpu": 1,
           "pid": 2,
           "root": "0x20b000",
-          "seq": 33,
+          "seq": 32,
           "lock": "user",
-          "label": "派发 PID 2 (seq=33)",
+          "label": "派发 PID 2 (seq=32)",
           "detail": "CPU 1 切换 CR3=0x20b000 进入 Ring-3",
-          "step": 110,
-          "line": 123,
-          "raw": "smp-concurrent: process dispatch cpu=1 pid=2 seq=33 root=0x20b000"
+          "step": 107,
+          "line": 120,
+          "raw": "smp-concurrent: process dispatch cpu=1 pid=2 seq=32 root=0x20b000"
+        },
+        {
+          "kind": "stop",
+          "lane": "cpu",
+          "cpu": 0,
+          "pid": 1,
+          "root": null,
+          "seq": 31,
+          "lock": "runtime",
+          "label": "陷入 INT 0x80",
+          "detail": "PID 1 seq=31 ticks=0 local_queries=0",
+          "step": 108,
+          "line": 121,
+          "raw": "smp-concurrent: process stop cpu=0 pid=1 seq=31 ticks=0 vector=0x80 local-queries=0"
         },
         {
           "kind": "stop",
@@ -1569,13 +1541,13 @@
           "cpu": 1,
           "pid": 2,
           "root": null,
-          "seq": 33,
+          "seq": 32,
           "lock": "runtime",
           "label": "陷入 INT 0x80",
-          "detail": "PID 2 seq=33 ticks=0 local_queries=1",
-          "step": 111,
-          "line": 124,
-          "raw": "smp-concurrent: process stop cpu=1 pid=2 seq=33 ticks=0 vector=0x80 local-queries=1"
+          "detail": "PID 2 seq=32 ticks=0 local_queries=0",
+          "step": 109,
+          "line": 122,
+          "raw": "smp-concurrent: process stop cpu=1 pid=2 seq=32 ticks=0 vector=0x80 local-queries=0"
         },
         {
           "kind": "off-lock-storage",
@@ -1583,27 +1555,55 @@
           "cpu": 0,
           "pid": 1,
           "root": null,
-          "seq": 32,
+          "seq": 31,
           "lock": "off-lock-storage",
           "label": "锁外存储 I/O (reply=8)",
-          "detail": "R15：CPU 0 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=32",
+          "detail": "R15：CPU 0 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=31",
+          "step": 110,
+          "line": 123,
+          "raw": "smp-concurrent: off-lock storage cpu=0 pid=1 seq=31 reply=8"
+        },
+        {
+          "kind": "dispatch",
+          "lane": "cpu",
+          "cpu": 0,
+          "pid": 1,
+          "root": "0x202000",
+          "seq": 33,
+          "lock": "user",
+          "label": "派发 PID 1 (seq=33)",
+          "detail": "CPU 0 切换 CR3=0x202000 进入 Ring-3",
+          "step": 111,
+          "line": 124,
+          "raw": "smp-concurrent: process dispatch cpu=0 pid=1 seq=33 root=0x202000"
+        },
+        {
+          "kind": "stop",
+          "lane": "cpu",
+          "cpu": 0,
+          "pid": 1,
+          "root": null,
+          "seq": 33,
+          "lock": "runtime",
+          "label": "陷入 INT 0x80",
+          "detail": "PID 1 seq=33 ticks=0 local_queries=0",
           "step": 112,
           "line": 125,
-          "raw": "smp-concurrent: off-lock storage cpu=0 pid=1 seq=32 reply=8"
+          "raw": "smp-concurrent: process stop cpu=0 pid=1 seq=33 ticks=0 vector=0x80 local-queries=0"
         },
         {
           "kind": "off-lock-storage",
           "lane": "cpu",
-          "cpu": 1,
-          "pid": 2,
+          "cpu": 0,
+          "pid": 1,
           "root": null,
           "seq": 33,
           "lock": "off-lock-storage",
           "label": "锁外存储 I/O (reply=8)",
-          "detail": "R15：CPU 1 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=33",
+          "detail": "R15：CPU 0 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=33",
           "step": 113,
           "line": 126,
-          "raw": "smp-concurrent: off-lock storage cpu=1 pid=2 seq=33 reply=8"
+          "raw": "smp-concurrent: off-lock storage cpu=0 pid=1 seq=33 reply=8"
         },
         {
           "kind": "dispatch",
@@ -1620,6 +1620,20 @@
           "raw": "smp-concurrent: process dispatch cpu=0 pid=1 seq=34 root=0x202000"
         },
         {
+          "kind": "off-lock-storage",
+          "lane": "cpu",
+          "cpu": 1,
+          "pid": 2,
+          "root": null,
+          "seq": 32,
+          "lock": "off-lock-storage",
+          "label": "锁外存储 I/O (reply=8)",
+          "detail": "R15：CPU 1 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=32",
+          "step": 115,
+          "line": 128,
+          "raw": "smp-concurrent: off-lock storage cpu=1 pid=2 seq=32 reply=8"
+        },
+        {
           "kind": "dispatch",
           "lane": "cpu",
           "cpu": 1,
@@ -1629,8 +1643,8 @@
           "lock": "user",
           "label": "派发 PID 2 (seq=35)",
           "detail": "CPU 1 切换 CR3=0x20b000 进入 Ring-3",
-          "step": 115,
-          "line": 128,
+          "step": 116,
+          "line": 129,
           "raw": "smp-concurrent: process dispatch cpu=1 pid=2 seq=35 root=0x20b000"
         },
         {
@@ -1643,8 +1657,8 @@
           "lock": "runtime",
           "label": "陷入 INT 0x80",
           "detail": "PID 1 seq=34 ticks=0 local_queries=0",
-          "step": 116,
-          "line": 129,
+          "step": 117,
+          "line": 130,
           "raw": "smp-concurrent: process stop cpu=0 pid=1 seq=34 ticks=0 vector=0x80 local-queries=0"
         },
         {
@@ -1656,10 +1670,24 @@
           "seq": 35,
           "lock": "runtime",
           "label": "陷入 INT 0x80",
-          "detail": "PID 2 seq=35 ticks=0 local_queries=0",
-          "step": 117,
-          "line": 130,
-          "raw": "smp-concurrent: process stop cpu=1 pid=2 seq=35 ticks=0 vector=0x80 local-queries=0"
+          "detail": "PID 2 seq=35 ticks=0 local_queries=1",
+          "step": 118,
+          "line": 131,
+          "raw": "smp-concurrent: process stop cpu=1 pid=2 seq=35 ticks=0 vector=0x80 local-queries=1"
+        },
+        {
+          "kind": "off-lock-storage",
+          "lane": "cpu",
+          "cpu": 0,
+          "pid": 1,
+          "root": null,
+          "seq": 34,
+          "lock": "off-lock-storage",
+          "label": "锁外存储 I/O (reply=8)",
+          "detail": "R15：CPU 0 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=34",
+          "step": 119,
+          "line": 132,
+          "raw": "smp-concurrent: off-lock storage cpu=0 pid=1 seq=34 reply=8"
         },
         {
           "kind": "off-lock-storage",
@@ -1671,9 +1699,23 @@
           "lock": "off-lock-storage",
           "label": "锁外存储 I/O (reply=8)",
           "detail": "R15：CPU 1 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=35",
-          "step": 118,
-          "line": 131,
+          "step": 120,
+          "line": 133,
           "raw": "smp-concurrent: off-lock storage cpu=1 pid=2 seq=35 reply=8"
+        },
+        {
+          "kind": "dispatch",
+          "lane": "cpu",
+          "cpu": 0,
+          "pid": 1,
+          "root": "0x202000",
+          "seq": 36,
+          "lock": "user",
+          "label": "派发 PID 1 (seq=36)",
+          "detail": "CPU 0 切换 CR3=0x202000 进入 Ring-3",
+          "step": 121,
+          "line": 134,
+          "raw": "smp-concurrent: process dispatch cpu=0 pid=1 seq=36 root=0x202000"
         },
         {
           "kind": "dispatch",
@@ -1681,13 +1723,27 @@
           "cpu": 1,
           "pid": 2,
           "root": "0x20b000",
-          "seq": 36,
+          "seq": 37,
           "lock": "user",
-          "label": "派发 PID 2 (seq=36)",
+          "label": "派发 PID 2 (seq=37)",
           "detail": "CPU 1 切换 CR3=0x20b000 进入 Ring-3",
-          "step": 119,
-          "line": 132,
-          "raw": "smp-concurrent: process dispatch cpu=1 pid=2 seq=36 root=0x20b000"
+          "step": 122,
+          "line": 135,
+          "raw": "smp-concurrent: process dispatch cpu=1 pid=2 seq=37 root=0x20b000"
+        },
+        {
+          "kind": "stop",
+          "lane": "cpu",
+          "cpu": 0,
+          "pid": 1,
+          "root": null,
+          "seq": 36,
+          "lock": "runtime",
+          "label": "陷入 INT 0x80",
+          "detail": "PID 1 seq=36 ticks=0 local_queries=0",
+          "step": 123,
+          "line": 136,
+          "raw": "smp-concurrent: process stop cpu=0 pid=1 seq=36 ticks=0 vector=0x80 local-queries=0"
         },
         {
           "kind": "stop",
@@ -1695,13 +1751,97 @@
           "cpu": 1,
           "pid": 2,
           "root": null,
-          "seq": 36,
+          "seq": 37,
           "lock": "runtime",
           "label": "陷入 INT 0x80",
-          "detail": "PID 2 seq=36 ticks=0 local_queries=0",
-          "step": 120,
-          "line": 133,
-          "raw": "smp-concurrent: process stop cpu=1 pid=2 seq=36 ticks=0 vector=0x80 local-queries=0"
+          "detail": "PID 2 seq=37 ticks=0 local_queries=0",
+          "step": 124,
+          "line": 137,
+          "raw": "smp-concurrent: process stop cpu=1 pid=2 seq=37 ticks=0 vector=0x80 local-queries=0"
+        },
+        {
+          "kind": "off-lock-storage",
+          "lane": "cpu",
+          "cpu": 0,
+          "pid": 1,
+          "root": null,
+          "seq": 36,
+          "lock": "off-lock-storage",
+          "label": "锁外存储 I/O (reply=8)",
+          "detail": "R15：CPU 0 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=36",
+          "step": 125,
+          "line": 138,
+          "raw": "smp-concurrent: off-lock storage cpu=0 pid=1 seq=36 reply=8"
+        },
+        {
+          "kind": "dispatch",
+          "lane": "cpu",
+          "cpu": 0,
+          "pid": 1,
+          "root": "0x202000",
+          "seq": 38,
+          "lock": "user",
+          "label": "派发 PID 1 (seq=38)",
+          "detail": "CPU 0 切换 CR3=0x202000 进入 Ring-3",
+          "step": 126,
+          "line": 139,
+          "raw": "smp-concurrent: process dispatch cpu=0 pid=1 seq=38 root=0x202000"
+        },
+        {
+          "kind": "off-lock-storage",
+          "lane": "cpu",
+          "cpu": 1,
+          "pid": 2,
+          "root": null,
+          "seq": 37,
+          "lock": "off-lock-storage",
+          "label": "锁外存储 I/O (reply=8)",
+          "detail": "R15：CPU 1 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=37",
+          "step": 127,
+          "line": 140,
+          "raw": "smp-concurrent: off-lock storage cpu=1 pid=2 seq=37 reply=8"
+        },
+        {
+          "kind": "dispatch",
+          "lane": "cpu",
+          "cpu": 1,
+          "pid": 2,
+          "root": "0x20b000",
+          "seq": 39,
+          "lock": "user",
+          "label": "派发 PID 2 (seq=39)",
+          "detail": "CPU 1 切换 CR3=0x20b000 进入 Ring-3",
+          "step": 128,
+          "line": 141,
+          "raw": "smp-concurrent: process dispatch cpu=1 pid=2 seq=39 root=0x20b000"
+        },
+        {
+          "kind": "stop",
+          "lane": "cpu",
+          "cpu": 0,
+          "pid": 1,
+          "root": null,
+          "seq": 38,
+          "lock": "runtime",
+          "label": "陷入 INT 0x80",
+          "detail": "PID 1 seq=38 ticks=0 local_queries=0",
+          "step": 129,
+          "line": 142,
+          "raw": "smp-concurrent: process stop cpu=0 pid=1 seq=38 ticks=0 vector=0x80 local-queries=0"
+        },
+        {
+          "kind": "stop",
+          "lane": "cpu",
+          "cpu": 1,
+          "pid": 2,
+          "root": null,
+          "seq": 39,
+          "lock": "runtime",
+          "label": "陷入 INT 0x80",
+          "detail": "PID 2 seq=39 ticks=0 local_queries=0",
+          "step": 130,
+          "line": 143,
+          "raw": "smp-concurrent: process stop cpu=1 pid=2 seq=39 ticks=0 vector=0x80 local-queries=0"
         },
         {
           "kind": "exit",
@@ -1713,8 +1853,8 @@
           "lock": "runtime",
           "label": "PID 2 退出 (status=0)",
           "detail": "process: exit pid=2 status=0",
-          "step": 121,
-          "line": 135,
+          "step": 131,
+          "line": 145,
           "raw": "process: exit pid=2 status=0"
         },
         {
@@ -1727,93 +1867,9 @@
           "lock": "runtime",
           "label": "退役页表根 0x20b000",
           "detail": "incarnation=2 version=1",
-          "step": 122,
-          "line": 136,
+          "step": 132,
+          "line": 146,
           "raw": "smp-root: retire root=0x20b000 incarnation=2 version=1"
-        },
-        {
-          "kind": "off-lock-storage",
-          "lane": "cpu",
-          "cpu": 0,
-          "pid": 1,
-          "root": null,
-          "seq": 34,
-          "lock": "off-lock-storage",
-          "label": "锁外存储 I/O (reply=8)",
-          "detail": "R15：CPU 0 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=34",
-          "step": 123,
-          "line": 137,
-          "raw": "smp-concurrent: off-lock storage cpu=0 pid=1 seq=34 reply=8"
-        },
-        {
-          "kind": "dispatch",
-          "lane": "cpu",
-          "cpu": 0,
-          "pid": 1,
-          "root": "0x202000",
-          "seq": 37,
-          "lock": "user",
-          "label": "派发 PID 1 (seq=37)",
-          "detail": "CPU 0 切换 CR3=0x202000 进入 Ring-3",
-          "step": 124,
-          "line": 138,
-          "raw": "smp-concurrent: process dispatch cpu=0 pid=1 seq=37 root=0x202000"
-        },
-        {
-          "kind": "stop",
-          "lane": "cpu",
-          "cpu": 0,
-          "pid": 1,
-          "root": null,
-          "seq": 37,
-          "lock": "runtime",
-          "label": "陷入 INT 0x80",
-          "detail": "PID 1 seq=37 ticks=0 local_queries=0",
-          "step": 125,
-          "line": 139,
-          "raw": "smp-concurrent: process stop cpu=0 pid=1 seq=37 ticks=0 vector=0x80 local-queries=0"
-        },
-        {
-          "kind": "off-lock-storage",
-          "lane": "cpu",
-          "cpu": 0,
-          "pid": 1,
-          "root": null,
-          "seq": 37,
-          "lock": "off-lock-storage",
-          "label": "锁外存储 I/O (reply=8)",
-          "detail": "R15：CPU 0 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=37",
-          "step": 126,
-          "line": 140,
-          "raw": "smp-concurrent: off-lock storage cpu=0 pid=1 seq=37 reply=8"
-        },
-        {
-          "kind": "dispatch",
-          "lane": "cpu",
-          "cpu": 0,
-          "pid": 1,
-          "root": "0x202000",
-          "seq": 38,
-          "lock": "user",
-          "label": "派发 PID 1 (seq=38)",
-          "detail": "CPU 0 切换 CR3=0x202000 进入 Ring-3",
-          "step": 127,
-          "line": 141,
-          "raw": "smp-concurrent: process dispatch cpu=0 pid=1 seq=38 root=0x202000"
-        },
-        {
-          "kind": "stop",
-          "lane": "cpu",
-          "cpu": 0,
-          "pid": 1,
-          "root": null,
-          "seq": 38,
-          "lock": "runtime",
-          "label": "陷入 INT 0x80",
-          "detail": "PID 1 seq=38 ticks=0 local_queries=0",
-          "step": 128,
-          "line": 142,
-          "raw": "smp-concurrent: process stop cpu=0 pid=1 seq=38 ticks=0 vector=0x80 local-queries=0"
         },
         {
           "kind": "off-lock-storage",
@@ -1825,51 +1881,9 @@
           "lock": "off-lock-storage",
           "label": "锁外存储 I/O (reply=8)",
           "detail": "R15：CPU 0 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=38",
-          "step": 129,
-          "line": 143,
+          "step": 133,
+          "line": 147,
           "raw": "smp-concurrent: off-lock storage cpu=0 pid=1 seq=38 reply=8"
-        },
-        {
-          "kind": "dispatch",
-          "lane": "cpu",
-          "cpu": 0,
-          "pid": 1,
-          "root": "0x202000",
-          "seq": 39,
-          "lock": "user",
-          "label": "派发 PID 1 (seq=39)",
-          "detail": "CPU 0 切换 CR3=0x202000 进入 Ring-3",
-          "step": 130,
-          "line": 144,
-          "raw": "smp-concurrent: process dispatch cpu=0 pid=1 seq=39 root=0x202000"
-        },
-        {
-          "kind": "stop",
-          "lane": "cpu",
-          "cpu": 0,
-          "pid": 1,
-          "root": null,
-          "seq": 39,
-          "lock": "runtime",
-          "label": "陷入 INT 0x80",
-          "detail": "PID 1 seq=39 ticks=0 local_queries=0",
-          "step": 131,
-          "line": 145,
-          "raw": "smp-concurrent: process stop cpu=0 pid=1 seq=39 ticks=0 vector=0x80 local-queries=0"
-        },
-        {
-          "kind": "off-lock-storage",
-          "lane": "cpu",
-          "cpu": 0,
-          "pid": 1,
-          "root": null,
-          "seq": 39,
-          "lock": "off-lock-storage",
-          "label": "锁外存储 I/O (reply=8)",
-          "detail": "R15：CPU 0 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=39",
-          "step": 132,
-          "line": 146,
-          "raw": "smp-concurrent: off-lock storage cpu=0 pid=1 seq=39 reply=8"
         },
         {
           "kind": "dispatch",
@@ -1881,8 +1895,8 @@
           "lock": "user",
           "label": "派发 PID 1 (seq=40)",
           "detail": "CPU 0 切换 CR3=0x202000 进入 Ring-3",
-          "step": 133,
-          "line": 147,
+          "step": 134,
+          "line": 148,
           "raw": "smp-concurrent: process dispatch cpu=0 pid=1 seq=40 root=0x202000"
         },
         {
@@ -1895,8 +1909,8 @@
           "lock": "runtime",
           "label": "陷入 INT 0x80",
           "detail": "PID 1 seq=40 ticks=0 local_queries=0",
-          "step": 134,
-          "line": 148,
+          "step": 135,
+          "line": 149,
           "raw": "smp-concurrent: process stop cpu=0 pid=1 seq=40 ticks=0 vector=0x80 local-queries=0"
         },
         {
@@ -1909,8 +1923,8 @@
           "lock": "off-lock-storage",
           "label": "锁外存储 I/O (reply=8)",
           "detail": "R15：CPU 0 释放 RUNTIME 锁，在独立 QFS/VBLK 锁下完成存储调用 seq=40",
-          "step": 135,
-          "line": 149,
+          "step": 136,
+          "line": 150,
           "raw": "smp-concurrent: off-lock storage cpu=0 pid=1 seq=40 reply=8"
         },
         {
@@ -1923,8 +1937,8 @@
           "lock": "user",
           "label": "派发 PID 1 (seq=41)",
           "detail": "CPU 0 切换 CR3=0x202000 进入 Ring-3",
-          "step": 136,
-          "line": 150,
+          "step": 137,
+          "line": 151,
           "raw": "smp-concurrent: process dispatch cpu=0 pid=1 seq=41 root=0x202000"
         },
         {
@@ -1937,8 +1951,8 @@
           "lock": "runtime",
           "label": "陷入 INT 0x80",
           "detail": "PID 1 seq=41 ticks=0 local_queries=0",
-          "step": 137,
-          "line": 151,
+          "step": 138,
+          "line": 152,
           "raw": "smp-concurrent: process stop cpu=0 pid=1 seq=41 ticks=0 vector=0x80 local-queries=0"
         },
         {
@@ -1951,8 +1965,8 @@
           "lock": "user",
           "label": "派发 PID 1 (seq=42)",
           "detail": "CPU 0 切换 CR3=0x202000 进入 Ring-3",
-          "step": 138,
-          "line": 155,
+          "step": 139,
+          "line": 156,
           "raw": "smp-concurrent: process dispatch cpu=0 pid=1 seq=42 root=0x202000"
         },
         {
@@ -1965,8 +1979,8 @@
           "lock": "runtime",
           "label": "陷入 INT 0x80",
           "detail": "PID 1 seq=42 ticks=0 local_queries=0",
-          "step": 139,
-          "line": 156,
+          "step": 140,
+          "line": 157,
           "raw": "smp-concurrent: process stop cpu=0 pid=1 seq=42 ticks=0 vector=0x80 local-queries=0"
         },
         {
@@ -1979,8 +1993,8 @@
           "lock": "user",
           "label": "派发 PID 1 (seq=43)",
           "detail": "CPU 0 切换 CR3=0x202000 进入 Ring-3",
-          "step": 140,
-          "line": 158,
+          "step": 141,
+          "line": 159,
           "raw": "smp-concurrent: process dispatch cpu=0 pid=1 seq=43 root=0x202000"
         },
         {
@@ -1993,8 +2007,8 @@
           "lock": "runtime",
           "label": "陷入 INT 0x80",
           "detail": "PID 1 seq=43 ticks=0 local_queries=0",
-          "step": 141,
-          "line": 159,
+          "step": 142,
+          "line": 160,
           "raw": "smp-concurrent: process stop cpu=0 pid=1 seq=43 ticks=0 vector=0x80 local-queries=0"
         },
         {
@@ -2007,8 +2021,8 @@
           "lock": "runtime",
           "label": "PID 1 退出 (status=0)",
           "detail": "process: exit pid=1 status=0",
-          "step": 142,
-          "line": 161,
+          "step": 143,
+          "line": 162,
           "raw": "process: exit pid=1 status=0"
         },
         {
@@ -2021,8 +2035,8 @@
           "lock": "runtime",
           "label": "退役页表根 0x202000",
           "detail": "incarnation=1 version=3",
-          "step": 143,
-          "line": 162,
+          "step": 144,
+          "line": 163,
           "raw": "smp-root: retire root=0x202000 incarnation=1 version=3"
         }
       ]
@@ -7874,7 +7888,7 @@
       "local_ip": "10.0.2.15",
       "gateway_ip": "10.0.2.2",
       "gateway_mac": "52:55:0a:00:02:02",
-      "host_port": 50716
+      "host_port": 57613
     },
     "packets": [
       {
@@ -7990,7 +8004,7 @@
         "line": 9,
         "dir": "TX",
         "proto": "UDP",
-        "summary": "UDP TX · 10.0.2.15:40000 → 10.0.2.2:50716 (13 B)",
+        "summary": "UDP TX · 10.0.2.15:40000 → 10.0.2.2:57613 (13 B)",
         "tx_used": 3,
         "rx_used": 2,
         "layers": [
@@ -8008,18 +8022,18 @@
           },
           {
             "name": "L4 UDP (8 B + 13 B)",
-            "fields": "src_port=40000 → dst_port=50716 · len=21 · 伪首部校验和 OK"
+            "fields": "src_port=40000 → dst_port=57613 · len=21 · 伪首部校验和 OK"
           }
         ],
         "payload": "QIAN-UDP-PING",
-        "raw": "net: udp tx src=10.0.2.15:40000 dst=10.0.2.2:50716 len=13"
+        "raw": "net: udp tx src=10.0.2.15:40000 dst=10.0.2.2:57613 len=13"
       },
       {
         "step": 6,
         "line": 10,
         "dir": "RX",
         "proto": "UDP",
-        "summary": "UDP RX · 10.0.2.2:50716 → 10.0.2.15:40000 (17 B)",
+        "summary": "UDP RX · 10.0.2.2:57613 → 10.0.2.15:40000 (17 B)",
         "tx_used": 3,
         "rx_used": 3,
         "layers": [
@@ -8037,11 +8051,11 @@
           },
           {
             "name": "L4 UDP (8 B + 17 B)",
-            "fields": "src_port=50716 → dst_port=40000 · 入队并由 SYS_NET_UDP_RECV (67) 拷贝至用户态"
+            "fields": "src_port=57613 → dst_port=40000 · 入队并由 SYS_NET_UDP_RECV (67) 拷贝至用户态"
           }
         ],
         "payload": "QIAN-UDP-PONG-R18",
-        "raw": "net: udp rx src=10.0.2.2:50716 dst=10.0.2.15:40000 len=17"
+        "raw": "net: udp rx src=10.0.2.2:57613 dst=10.0.2.15:40000 len=17"
       }
     ],
     "log": [
@@ -8053,8 +8067,8 @@
       "net: arp resolved ip=10.0.2.2 mac=52:55:0a:00:02:02",
       "net: icmp tx type=echo-request dst=10.0.2.2 id=0x514e seq=1 len=23",
       "net: icmp rx type=echo-reply src=10.0.2.2 id=0x514e seq=1 len=23",
-      "net: udp tx src=10.0.2.15:40000 dst=10.0.2.2:50716 len=13",
-      "net: udp rx src=10.0.2.2:50716 dst=10.0.2.15:40000 len=17",
+      "net: udp tx src=10.0.2.15:40000 dst=10.0.2.2:57613 len=13",
+      "net: udp rx src=10.0.2.2:57613 dst=10.0.2.15:40000 len=17",
       "process: exit pid=1 status=0",
       "smp-cleanup: inventory task-slots-before=1 task-slots-after=0 wait-records-before=0 wait-records-after=0 swap-slots-before=0 swap-slots-after=0 swap-pins-before=0 swap-pins-after=0 resident-cache-before=0 resident-cache-after=0",
       "fs: complete status=0 output=180 pages=7648"
@@ -8151,10 +8165,10 @@
         ],
         "summary": "经 13 个 512 B UDP 分片从宿主机拉取 fib.qian 编译出的 ELF64，通过统一 VFS write/close 原子提交至 QianFS v2（11 直接块 + 1 一级间接块 + 2 间接数据块）。",
         "log": [
-          "net: udp tx src=10.0.2.15:41000 dst=10.0.2.2:63516 len=16",
-          "net: udp rx src=10.0.2.2:63516 dst=10.0.2.15:41000 len=520",
-          "net: udp tx src=10.0.2.15:41000 dst=10.0.2.2:63516 len=18",
-          "net: udp rx src=10.0.2.2:63516 dst=10.0.2.15:41000 len=520",
+          "net: udp tx src=10.0.2.15:41000 dst=10.0.2.2:64179 len=16",
+          "net: udp rx src=10.0.2.2:64179 dst=10.0.2.15:41000 len=520",
+          "net: udp tx src=10.0.2.15:41000 dst=10.0.2.2:64179 len=18",
+          "net: udp rx src=10.0.2.2:64179 dst=10.0.2.15:41000 len=520",
           "sh: fetch ok remote=native.elf dest=/disk/bin/native.elf bytes=6632 chunks=13"
         ]
       },
@@ -8209,9 +8223,9 @@
         ],
         "summary": "/bin/sh fork 子进程 PID 2（触发真实 COW 复制与父进程独占复用），内核直接从 QianFS 一级间接块装载 6,632 B 原生 x86-64 ELF 进入独立 Ring-3 运行并以 status=0 退出。",
         "log": [
-          "process: fork parent=1 pid=2 shared=14 pages-before=7626 pages-after=7621",
-          "cow: write pid=2 address=0x4000f000 mode=copy pages-before=7621 pages-after=7620",
-          "process: exec pid=2 path=/disk/bin/native.elf argc=0 old-root=0x213000 new-root=0x219000 pages-before=7620 pages-after=7619",
+          "process: fork parent=1 pid=2 shared=19 pages-before=7621 pages-after=7616",
+          "cow: write pid=2 address=0x4000f000 mode=copy pages-before=7616 pages-after=7615",
+          "process: exec pid=2 path=/disk/bin/native.elf argc=0 old-root=0x218000 new-root=0x21e000 pages-before=7615 pages-after=7614",
           "process: wait parent=1 pid=2 blocked",
           "process: exit pid=2 status=0",
           "process: reap parent=1 pid=2 result=0",
@@ -8230,7 +8244,7 @@
         ],
         "summary": "/bin/sh 拉起独立 Ring-3 Qian VM（PID 3），经统一 VFS 读取网络下发的《彗阵》卡带，16 帧终帧哈希 d24ada7e 与 CLI/Wasm 三端逐字节一致，最终归还全部 7645 物理页。",
         "log": [
-          "process: exec pid=3 path=/bin/vm argc=3 old-root=0x219000 new-root=0x21b000 pages-before=7620 pages-after=7451",
+          "process: exec pid=3 path=/bin/vm argc=3 old-root=0x21e000 new-root=0x220000 pages-before=7615 pages-after=7446",
           "console: frame=1 buttons=0 hash=cfb04b50",
           "console: frame=2 buttons=8 hash=9ae071e0",
           "console: frame=15 buttons=4 hash=f64a038e",
@@ -8700,6 +8714,495 @@
       "process: exit pid=1 status=0",
       "smp-cleanup: inventory task-slots-before=1 task-slots-after=0 wait-records-before=0 wait-records-after=0 swap-slots-before=0 swap-slots-after=0 swap-pins-before=0 swap-pins-after=0 resident-cache-before=0 resident-cache-after=0",
       "fs: complete status=0 output=200 pages=7645"
+    ]
+  },
+  "httpd": {
+    "source_log": "os/target/httpd/release/serial.log",
+    "connections": [
+      {
+        "id": 1,
+        "port": 8080,
+        "src": "10.0.2.2:53460",
+        "dst": "10.0.2.15:8080",
+        "method": "GET",
+        "path": "/",
+        "status": 200,
+        "body_bytes": 243,
+        "total_tx_bytes": 368,
+        "mss_segments": 1,
+        "hash": "69572685",
+        "segments": [
+          {
+            "step": 1,
+            "line": 19,
+            "dir": "SYS",
+            "flags": "LISTEN",
+            "state": "LISTEN",
+            "sent": 0,
+            "total": 0,
+            "label": "SYS_NET_TCP_ACCEPT (69) 监听端口 8080 → LISTEN",
+            "raw": "net: tcp-srv listen port=8080 state=LISTEN"
+          },
+          {
+            "step": 2,
+            "line": 20,
+            "dir": "RX",
+            "flags": "SYN",
+            "state": "SYN_RCVD",
+            "sent": 0,
+            "total": 0,
+            "label": "收到宿主机客户端 SYN (10.0.2.2:53460 seq=64001) → SYN_RCVD",
+            "raw": "net: tcp-srv rx flags=SYN seq=64001 src=10.0.2.2:53460 dst=10.0.2.15:8080 state=SYN_RCVD"
+          },
+          {
+            "step": 3,
+            "line": 21,
+            "dir": "TX",
+            "flags": "SYN|ACK",
+            "state": "SYN_RCVD",
+            "sent": 0,
+            "total": 0,
+            "label": "被动打开回发 SYN|ACK (seq=1900979216, ack=64002)",
+            "raw": "net: tcp-srv tx flags=SYN|ACK seq=1900979216 ack=64002 state=SYN_RCVD"
+          },
+          {
+            "step": 4,
+            "line": 22,
+            "dir": "RX",
+            "flags": "ACK",
+            "state": "ESTABLISHED",
+            "sent": 0,
+            "total": 0,
+            "label": "收到对端 ACK (ack=1900979217) → ESTABLISHED",
+            "raw": "net: tcp-srv rx flags=ACK seq=64002 ack=1900979217 state=ESTABLISHED"
+          },
+          {
+            "step": 5,
+            "line": 23,
+            "dir": "RX",
+            "flags": "PSH|ACK",
+            "state": "ESTABLISHED",
+            "sent": 0,
+            "total": 0,
+            "label": "接收 HTTP 请求头 (119 B) 交由 Ring-3 /bin/httpd 解析",
+            "raw": "net: tcp-srv rx flags=PSH|ACK seq=64002 ack=1900979217 len=119 total=119"
+          },
+          {
+            "step": 6,
+            "line": 24,
+            "dir": "TX",
+            "flags": "ACK",
+            "state": "ESTABLISHED",
+            "sent": 0,
+            "total": 0,
+            "label": "发送确认 ACK (ack=64121) → ESTABLISHED",
+            "raw": "net: tcp-srv tx flags=ACK seq=1900979217 ack=64121 len=0 state=ESTABLISHED"
+          },
+          {
+            "step": 7,
+            "line": 25,
+            "dir": "TX",
+            "flags": "PSH|ACK",
+            "state": "ESTABLISHED",
+            "sent": 368,
+            "total": 368,
+            "label": "MSS 分片发送 +368 B（累计 368/368 B，等待对端 ACK）",
+            "raw": "net: tcp-srv tx flags=PSH|ACK seq=1900979217 ack=64121 len=368 sent=368/368"
+          },
+          {
+            "step": 8,
+            "line": 26,
+            "dir": "TX",
+            "flags": "FIN|ACK",
+            "state": "FIN_WAIT_1",
+            "sent": 368,
+            "total": 368,
+            "label": "响应完毕主动关闭 · 发送 FIN|ACK (seq=1900979585) → FIN_WAIT_1",
+            "raw": "net: tcp-srv tx flags=FIN|ACK seq=1900979585 ack=64121 state=FIN_WAIT_1"
+          },
+          {
+            "step": 9,
+            "line": 27,
+            "dir": "RX",
+            "flags": "FIN|ACK",
+            "state": "CLOSED",
+            "sent": 368,
+            "total": 368,
+            "label": "收到对端 FIN|ACK (seq=64121) → CLOSED",
+            "raw": "net: tcp-srv rx flags=FIN|ACK seq=64121 ack=1900979585 state=CLOSED"
+          },
+          {
+            "step": 10,
+            "line": 28,
+            "dir": "TX",
+            "flags": "ACK",
+            "state": "CLOSED",
+            "sent": 368,
+            "total": 368,
+            "label": "发送确认 ACK (ack=64122) → CLOSED",
+            "raw": "net: tcp-srv tx flags=ACK seq=1900979586 ack=64122 len=0 state=CLOSED"
+          }
+        ]
+      },
+      {
+        "id": 2,
+        "port": 8080,
+        "src": "10.0.2.2:53461",
+        "dst": "10.0.2.15:8080",
+        "method": "GET",
+        "path": "/comet.qbc",
+        "status": 200,
+        "body_bytes": 5012,
+        "total_tx_bytes": 5138,
+        "mss_segments": 4,
+        "hash": "59217b5a",
+        "segments": [
+          {
+            "step": 1,
+            "line": 30,
+            "dir": "SYS",
+            "flags": "LISTEN",
+            "state": "LISTEN",
+            "sent": 0,
+            "total": 0,
+            "label": "SYS_NET_TCP_ACCEPT (69) 监听端口 8080 → LISTEN",
+            "raw": "net: tcp-srv listen port=8080 state=LISTEN"
+          },
+          {
+            "step": 2,
+            "line": 31,
+            "dir": "RX",
+            "flags": "SYN",
+            "state": "SYN_RCVD",
+            "sent": 0,
+            "total": 0,
+            "label": "收到宿主机客户端 SYN (10.0.2.2:53461 seq=128001) → SYN_RCVD",
+            "raw": "net: tcp-srv rx flags=SYN seq=128001 src=10.0.2.2:53461 dst=10.0.2.15:8080 state=SYN_RCVD"
+          },
+          {
+            "step": 3,
+            "line": 32,
+            "dir": "TX",
+            "flags": "SYN|ACK",
+            "state": "SYN_RCVD",
+            "sent": 0,
+            "total": 0,
+            "label": "被动打开回发 SYN|ACK (seq=1900979217, ack=128002)",
+            "raw": "net: tcp-srv tx flags=SYN|ACK seq=1900979217 ack=128002 state=SYN_RCVD"
+          },
+          {
+            "step": 4,
+            "line": 33,
+            "dir": "RX",
+            "flags": "ACK",
+            "state": "ESTABLISHED",
+            "sent": 0,
+            "total": 0,
+            "label": "收到对端 ACK (ack=1900979218) → ESTABLISHED",
+            "raw": "net: tcp-srv rx flags=ACK seq=128002 ack=1900979218 state=ESTABLISHED"
+          },
+          {
+            "step": 5,
+            "line": 34,
+            "dir": "RX",
+            "flags": "PSH|ACK",
+            "state": "ESTABLISHED",
+            "sent": 0,
+            "total": 0,
+            "label": "接收 HTTP 请求头 (128 B) 交由 Ring-3 /bin/httpd 解析",
+            "raw": "net: tcp-srv rx flags=PSH|ACK seq=128002 ack=1900979218 len=128 total=128"
+          },
+          {
+            "step": 6,
+            "line": 35,
+            "dir": "TX",
+            "flags": "ACK",
+            "state": "ESTABLISHED",
+            "sent": 0,
+            "total": 0,
+            "label": "发送确认 ACK (ack=128130) → ESTABLISHED",
+            "raw": "net: tcp-srv tx flags=ACK seq=1900979218 ack=128130 len=0 state=ESTABLISHED"
+          },
+          {
+            "step": 7,
+            "line": 36,
+            "dir": "TX",
+            "flags": "PSH|ACK",
+            "state": "ESTABLISHED",
+            "sent": 1440,
+            "total": 5138,
+            "label": "MSS 分片发送 +1440 B（累计 1440/5138 B，等待对端 ACK）",
+            "raw": "net: tcp-srv tx flags=PSH|ACK seq=1900979218 ack=128130 len=1440 sent=1440/5138"
+          },
+          {
+            "step": 8,
+            "line": 37,
+            "dir": "TX",
+            "flags": "PSH|ACK",
+            "state": "ESTABLISHED",
+            "sent": 2880,
+            "total": 5138,
+            "label": "MSS 分片发送 +1440 B（累计 2880/5138 B，等待对端 ACK）",
+            "raw": "net: tcp-srv tx flags=PSH|ACK seq=1900980658 ack=128130 len=1440 sent=2880/5138"
+          },
+          {
+            "step": 9,
+            "line": 38,
+            "dir": "TX",
+            "flags": "PSH|ACK",
+            "state": "ESTABLISHED",
+            "sent": 4320,
+            "total": 5138,
+            "label": "MSS 分片发送 +1440 B（累计 4320/5138 B，等待对端 ACK）",
+            "raw": "net: tcp-srv tx flags=PSH|ACK seq=1900982098 ack=128130 len=1440 sent=4320/5138"
+          },
+          {
+            "step": 10,
+            "line": 39,
+            "dir": "TX",
+            "flags": "PSH|ACK",
+            "state": "ESTABLISHED",
+            "sent": 5138,
+            "total": 5138,
+            "label": "MSS 分片发送 +818 B（累计 5138/5138 B，等待对端 ACK）",
+            "raw": "net: tcp-srv tx flags=PSH|ACK seq=1900983538 ack=128130 len=818 sent=5138/5138"
+          },
+          {
+            "step": 11,
+            "line": 40,
+            "dir": "TX",
+            "flags": "FIN|ACK",
+            "state": "FIN_WAIT_1",
+            "sent": 5138,
+            "total": 5138,
+            "label": "响应完毕主动关闭 · 发送 FIN|ACK (seq=1900984356) → FIN_WAIT_1",
+            "raw": "net: tcp-srv tx flags=FIN|ACK seq=1900984356 ack=128130 state=FIN_WAIT_1"
+          },
+          {
+            "step": 12,
+            "line": 41,
+            "dir": "RX",
+            "flags": "FIN|ACK",
+            "state": "CLOSED",
+            "sent": 5138,
+            "total": 5138,
+            "label": "收到对端 FIN|ACK (seq=128130) → CLOSED",
+            "raw": "net: tcp-srv rx flags=FIN|ACK seq=128130 ack=1900984356 state=CLOSED"
+          },
+          {
+            "step": 13,
+            "line": 42,
+            "dir": "TX",
+            "flags": "ACK",
+            "state": "CLOSED",
+            "sent": 5138,
+            "total": 5138,
+            "label": "发送确认 ACK (ack=128131) → CLOSED",
+            "raw": "net: tcp-srv tx flags=ACK seq=1900984357 ack=128131 len=0 state=CLOSED"
+          }
+        ]
+      },
+      {
+        "id": 3,
+        "port": 8080,
+        "src": "10.0.2.2:53468",
+        "dst": "10.0.2.15:8080",
+        "method": "GET",
+        "path": "/missing.txt",
+        "status": 404,
+        "body_bytes": 30,
+        "total_tx_bytes": 162,
+        "mss_segments": 1,
+        "hash": "1de1b646",
+        "segments": [
+          {
+            "step": 1,
+            "line": 44,
+            "dir": "SYS",
+            "flags": "LISTEN",
+            "state": "LISTEN",
+            "sent": 0,
+            "total": 0,
+            "label": "SYS_NET_TCP_ACCEPT (69) 监听端口 8080 → LISTEN",
+            "raw": "net: tcp-srv listen port=8080 state=LISTEN"
+          },
+          {
+            "step": 2,
+            "line": 45,
+            "dir": "RX",
+            "flags": "SYN",
+            "state": "SYN_RCVD",
+            "sent": 0,
+            "total": 0,
+            "label": "收到宿主机客户端 SYN (10.0.2.2:53468 seq=960001) → SYN_RCVD",
+            "raw": "net: tcp-srv rx flags=SYN seq=960001 src=10.0.2.2:53468 dst=10.0.2.15:8080 state=SYN_RCVD"
+          },
+          {
+            "step": 3,
+            "line": 46,
+            "dir": "TX",
+            "flags": "SYN|ACK",
+            "state": "SYN_RCVD",
+            "sent": 0,
+            "total": 0,
+            "label": "被动打开回发 SYN|ACK (seq=1900979218, ack=960002)",
+            "raw": "net: tcp-srv tx flags=SYN|ACK seq=1900979218 ack=960002 state=SYN_RCVD"
+          },
+          {
+            "step": 4,
+            "line": 47,
+            "dir": "RX",
+            "flags": "ACK",
+            "state": "ESTABLISHED",
+            "sent": 0,
+            "total": 0,
+            "label": "收到对端 ACK (ack=1900979219) → ESTABLISHED",
+            "raw": "net: tcp-srv rx flags=ACK seq=960002 ack=1900979219 state=ESTABLISHED"
+          },
+          {
+            "step": 5,
+            "line": 48,
+            "dir": "RX",
+            "flags": "PSH|ACK",
+            "state": "ESTABLISHED",
+            "sent": 0,
+            "total": 0,
+            "label": "接收 HTTP 请求头 (130 B) 交由 Ring-3 /bin/httpd 解析",
+            "raw": "net: tcp-srv rx flags=PSH|ACK seq=960002 ack=1900979219 len=130 total=130"
+          },
+          {
+            "step": 6,
+            "line": 49,
+            "dir": "TX",
+            "flags": "ACK",
+            "state": "ESTABLISHED",
+            "sent": 0,
+            "total": 0,
+            "label": "发送确认 ACK (ack=960132) → ESTABLISHED",
+            "raw": "net: tcp-srv tx flags=ACK seq=1900979219 ack=960132 len=0 state=ESTABLISHED"
+          },
+          {
+            "step": 7,
+            "line": 50,
+            "dir": "TX",
+            "flags": "PSH|ACK",
+            "state": "ESTABLISHED",
+            "sent": 162,
+            "total": 162,
+            "label": "MSS 分片发送 +162 B（累计 162/162 B，等待对端 ACK）",
+            "raw": "net: tcp-srv tx flags=PSH|ACK seq=1900979219 ack=960132 len=162 sent=162/162"
+          },
+          {
+            "step": 8,
+            "line": 51,
+            "dir": "TX",
+            "flags": "FIN|ACK",
+            "state": "FIN_WAIT_1",
+            "sent": 162,
+            "total": 162,
+            "label": "响应完毕主动关闭 · 发送 FIN|ACK (seq=1900979381) → FIN_WAIT_1",
+            "raw": "net: tcp-srv tx flags=FIN|ACK seq=1900979381 ack=960132 state=FIN_WAIT_1"
+          },
+          {
+            "step": 9,
+            "line": 52,
+            "dir": "RX",
+            "flags": "ACK",
+            "state": "FIN_WAIT_2",
+            "sent": 162,
+            "total": 162,
+            "label": "收到对端 ACK (ack=1900979382) → FIN_WAIT_2",
+            "raw": "net: tcp-srv rx flags=ACK seq=960132 ack=1900979382 state=FIN_WAIT_2"
+          },
+          {
+            "step": 10,
+            "line": 53,
+            "dir": "RX",
+            "flags": "FIN|ACK",
+            "state": "CLOSED",
+            "sent": 162,
+            "total": 162,
+            "label": "收到对端 FIN|ACK (seq=960132) → CLOSED",
+            "raw": "net: tcp-srv rx flags=FIN|ACK seq=960132 ack=1900979382 state=CLOSED"
+          },
+          {
+            "step": 11,
+            "line": 54,
+            "dir": "TX",
+            "flags": "ACK",
+            "state": "CLOSED",
+            "sent": 162,
+            "total": 162,
+            "label": "发送确认 ACK (ack=960133) → CLOSED",
+            "raw": "net: tcp-srv tx flags=ACK seq=1900979382 ack=960133 len=0 state=CLOSED"
+          }
+        ]
+      }
+    ],
+    "pages": "7645 → 7645",
+    "log": [
+      "Hello OS",
+      "qian-kernel-lab: booted",
+      "fs: boot path=/bin/init pages=7645",
+      "sh: QianOS 2.0 shell ready",
+      "virtio-blk: pci slot=3 fn=0 io=0xc000 qsz=256 sectors=512 flush=1",
+      "qfs: formatted sectors=512",
+      "sh: mount format=1 result=0",
+      "sh: cp src=/www/index.html dest=/disk/www/index.html bytes=243",
+      "sh: cp src=/www/comet.qbc dest=/disk/www/comet.qbc bytes=5012",
+      "process: fork parent=1 pid=2 shared=19 pages-before=7621 pages-after=7616",
+      "exception: vector=14 error=0x7 rip=0x40005033 cr2=0x4000fdc0",
+      "cow: write pid=2 address=0x4000f000 mode=copy pages-before=7616 pages-after=7615",
+      "exception: vector=14 error=0x7 rip=0x40005024 cr2=0x4000fdc0",
+      "cow: write pid=1 address=0x4000f000 mode=reuse pages-before=7615 pages-after=7615",
+      "process: exec pid=2 path=/bin/httpd argc=2 old-root=0x218000 new-root=0x21e000 pages-before=7615 pages-after=7594",
+      "process: wait parent=1 pid=2 blocked",
+      "virtio-net: pci slot=4 fn=0 io=0xc080 rxq=256 txq=256 mac=52:54:00:12:34:56",
+      "httpd: listening port=8080 root=/disk/www max=3",
+      "net: tcp-srv listen port=8080 state=LISTEN",
+      "net: tcp-srv rx flags=SYN seq=64001 src=10.0.2.2:53460 dst=10.0.2.15:8080 state=SYN_RCVD",
+      "net: tcp-srv tx flags=SYN|ACK seq=1900979216 ack=64002 state=SYN_RCVD",
+      "net: tcp-srv rx flags=ACK seq=64002 ack=1900979217 state=ESTABLISHED",
+      "net: tcp-srv rx flags=PSH|ACK seq=64002 ack=1900979217 len=119 total=119",
+      "net: tcp-srv tx flags=ACK seq=1900979217 ack=64121 len=0 state=ESTABLISHED",
+      "net: tcp-srv tx flags=PSH|ACK seq=1900979217 ack=64121 len=368 sent=368/368",
+      "net: tcp-srv tx flags=FIN|ACK seq=1900979585 ack=64121 state=FIN_WAIT_1",
+      "net: tcp-srv rx flags=FIN|ACK seq=64121 ack=1900979585 state=CLOSED",
+      "net: tcp-srv tx flags=ACK seq=1900979586 ack=64122 len=0 state=CLOSED",
+      "httpd: served req=1 method=GET path=/ status=200 body=243 hash=69572685",
+      "net: tcp-srv listen port=8080 state=LISTEN",
+      "net: tcp-srv rx flags=SYN seq=128001 src=10.0.2.2:53461 dst=10.0.2.15:8080 state=SYN_RCVD",
+      "net: tcp-srv tx flags=SYN|ACK seq=1900979217 ack=128002 state=SYN_RCVD",
+      "net: tcp-srv rx flags=ACK seq=128002 ack=1900979218 state=ESTABLISHED",
+      "net: tcp-srv rx flags=PSH|ACK seq=128002 ack=1900979218 len=128 total=128",
+      "net: tcp-srv tx flags=ACK seq=1900979218 ack=128130 len=0 state=ESTABLISHED",
+      "net: tcp-srv tx flags=PSH|ACK seq=1900979218 ack=128130 len=1440 sent=1440/5138",
+      "net: tcp-srv tx flags=PSH|ACK seq=1900980658 ack=128130 len=1440 sent=2880/5138",
+      "net: tcp-srv tx flags=PSH|ACK seq=1900982098 ack=128130 len=1440 sent=4320/5138",
+      "net: tcp-srv tx flags=PSH|ACK seq=1900983538 ack=128130 len=818 sent=5138/5138",
+      "net: tcp-srv tx flags=FIN|ACK seq=1900984356 ack=128130 state=FIN_WAIT_1",
+      "net: tcp-srv rx flags=FIN|ACK seq=128130 ack=1900984356 state=CLOSED",
+      "net: tcp-srv tx flags=ACK seq=1900984357 ack=128131 len=0 state=CLOSED",
+      "httpd: served req=2 method=GET path=/comet.qbc status=200 body=5012 hash=59217b5a",
+      "net: tcp-srv listen port=8080 state=LISTEN",
+      "net: tcp-srv rx flags=SYN seq=960001 src=10.0.2.2:53468 dst=10.0.2.15:8080 state=SYN_RCVD",
+      "net: tcp-srv tx flags=SYN|ACK seq=1900979218 ack=960002 state=SYN_RCVD",
+      "net: tcp-srv rx flags=ACK seq=960002 ack=1900979219 state=ESTABLISHED",
+      "net: tcp-srv rx flags=PSH|ACK seq=960002 ack=1900979219 len=130 total=130",
+      "net: tcp-srv tx flags=ACK seq=1900979219 ack=960132 len=0 state=ESTABLISHED",
+      "net: tcp-srv tx flags=PSH|ACK seq=1900979219 ack=960132 len=162 sent=162/162",
+      "net: tcp-srv tx flags=FIN|ACK seq=1900979381 ack=960132 state=FIN_WAIT_1",
+      "net: tcp-srv rx flags=ACK seq=960132 ack=1900979382 state=FIN_WAIT_2",
+      "net: tcp-srv rx flags=FIN|ACK seq=960132 ack=1900979382 state=CLOSED",
+      "net: tcp-srv tx flags=ACK seq=1900979382 ack=960133 len=0 state=CLOSED",
+      "httpd: served req=3 method=GET path=/missing.txt status=404 body=30 hash=1de1b646",
+      "httpd: shutdown served=3",
+      "process: exit pid=2 status=0",
+      "process: reap parent=1 pid=2 result=0",
+      "sh: exec path=/bin/httpd status=0",
+      "process: exit pid=1 status=0",
+      "smp-cleanup: inventory task-slots-before=1 task-slots-after=0 wait-records-before=0 wait-records-after=0 swap-slots-before=0 swap-slots-after=0 swap-pins-before=0 swap-pins-after=0 resident-cache-before=0 resident-cache-after=0",
+      "fs: complete status=0 output=201 pages=7645"
     ]
   }
 }

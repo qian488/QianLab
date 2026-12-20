@@ -326,6 +326,37 @@ fn run_line(line: &str) -> Result<bool, i64> {
             serial_write_u64(n as u64);
             serial_write("\n");
         }
+        "cp" if count >= 3 => {
+            let buf = unsafe { &mut *HTTP_BUF.0.get() };
+            let Some(n) = read_all(parts[1], buf) else {
+                return Err(-2);
+            };
+            let fd = open_flags(parts[2], O_WRONLY | O_CREAT | O_TRUNC);
+            if fd < 0 {
+                return Err(fd);
+            }
+            let mut off = 0usize;
+            while off < n {
+                let chunk = (n - off).min(2048);
+                let wrote = write(fd as u64, &buf[off..off + chunk]);
+                if wrote != chunk as i64 {
+                    let _ = close(fd as u64);
+                    return if wrote < 0 { Err(wrote) } else { Err(-5) };
+                }
+                off += chunk;
+            }
+            let closed = close(fd as u64);
+            if closed < 0 {
+                return Err(closed);
+            }
+            serial_write("sh: cp src=");
+            serial_write(parts[1]);
+            serial_write(" dest=");
+            serial_write(parts[2]);
+            serial_write(" bytes=");
+            serial_write_u64(n as u64);
+            serial_write("\n");
+        }
         "ping" if count >= 2 => {
             let Some(ip) = parse_ipv4(parts[1]) else {
                 return Err(-22);
@@ -359,7 +390,7 @@ fn run_line(line: &str) -> Result<bool, i64> {
             }
         }
         "exec" if count >= 2 => {
-            let status = cmd_exec(parts[1], &[]);
+            let status = cmd_exec(parts[1], &parts[2..count]);
             serial_write("sh: exec path=");
             serial_write(parts[1]);
             serial_write(" status=");
