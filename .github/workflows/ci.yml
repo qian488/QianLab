@@ -63,7 +63,7 @@ jobs:
           path: web/test-results/
           if-no-files-found: ignore
 
-  qemu-check:
+  qemu-core:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
@@ -84,81 +84,82 @@ jobs:
       - run: cargo fmt --manifest-path os/userland/Cargo.toml -- --check
       - run: cargo clippy --manifest-path os/userland/Cargo.toml --target x86_64-unknown-none --target-dir os/target/userland --locked -- -D warnings
       - run: python os/build.py check
-      - run: rustc --edition=2021 --test os/src/memory/regions.rs -o /tmp/qian-memory-regions
-      - run: /tmp/qian-memory-regions
-      - run: rustc --edition=2021 --test os/src/elf.rs -o /tmp/qian-elf-parser
-      - run: /tmp/qian-elf-parser
-      - run: rustc --edition=2021 --test os/src/initramfs.rs -o /tmp/qian-initramfs-parser
-      - run: /tmp/qian-initramfs-parser
-      - run: rustc --edition=2021 --test os/src/qfs.rs -o /tmp/qian-qfs
-      - run: /tmp/qian-qfs
-      - run: rustc --edition=2021 --test os/src/net.rs -o /tmp/qian-net
-      - run: /tmp/qian-net
+      - run: rustc --edition=2021 --test os/src/memory/regions.rs -o /tmp/qian-memory-regions && /tmp/qian-memory-regions
+      - run: rustc --edition=2021 --test os/src/elf.rs -o /tmp/qian-elf-parser && /tmp/qian-elf-parser
+      - run: rustc --edition=2021 --test os/src/initramfs.rs -o /tmp/qian-initramfs-parser && /tmp/qian-initramfs-parser
+      - run: rustc --edition=2021 --test os/src/qfs.rs -o /tmp/qian-qfs && /tmp/qian-qfs
+      - run: rustc --edition=2021 --test os/src/net.rs -o /tmp/qian-net && /tmp/qian-net
       - run: python os/build.py memory-test
       - run: python os/build.py memory-test --release
       - run: python os/build.py native-test
       - run: python os/build.py native-test --release --linux
-      - run: python os/build.py scheduler-test
-      - run: python os/build.py scheduler-test --release
-      - run: python os/build.py keyboard-test
-      - run: python os/build.py keyboard-test --release
-      - run: python os/build.py elf-test
-      - run: python os/build.py elf-test --release
-      - run: python os/build.py fs-test
-      - run: python os/build.py fs-test --release
-      - run: python os/build.py process-test
-      - run: python os/build.py process-test --release
-      - run: python os/build.py pipe-test
-      - run: python os/build.py pipe-test --release
-      - run: python os/build.py exec-test
-      - run: python os/build.py exec-test --release
-      - run: python os/build.py vmem-test
-      - run: python os/build.py vmem-test --release
-      - run: python os/build.py fork-test
-      - run: python os/build.py fork-test --release
-      - run: python os/build.py shmem-test
-      - run: python os/build.py shmem-test --release
-      - run: python os/build.py futex-test
-      - run: python os/build.py futex-test --release
-      - run: python os/build.py timed-futex-test
-      - run: python os/build.py timed-futex-test --release
-      - run: python os/build.py atomic-lock-test
-      - run: python os/build.py atomic-lock-test --release
-      - run: python os/build.py poll-test
-      - run: python os/build.py poll-test --release
-      - run: python os/build.py descriptor-test
-      - run: python os/build.py descriptor-test --release
-      - run: python os/build.py file-mapping-test
-      - run: python os/build.py file-mapping-test --release
-      - run: python os/build.py runtime-disk-test
-      - run: python os/build.py runtime-disk-test --release
-      - name: Run QianOS experiments
+      - name: Run core OS and VM pressure labs
         run: |
-          for lab in sync execution async-disk storage file-cache-budget memory-pressure mixed-pressure page-reclaim-policy io-scheduling pressure-scheduling swap-in-scheduling advanced paging smp smp-scheduler smp-concurrency; do
+          for lab in scheduler keyboard elf fs process pipe exec vmem fork shmem futex timed-futex atomic-lock poll descriptor file-mapping runtime-disk sync execution async-disk storage file-cache-budget memory-pressure mixed-pressure page-reclaim-policy io-scheduling pressure-scheduling swap-in-scheduling advanced paging; do
+            python os/build.py "${lab}-test"
+            python os/build.py "${lab}-test" --release
+          done
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: qemu-core-logs
+          path: os/target/
+          if-no-files-found: ignore
+
+  qemu-smp:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-none
+          components: llvm-tools
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install NASM and QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm qemu-system-x86
+      - name: Run SMP concurrency, scaling, locality, and R12 labs
+        run: |
+          for lab in smp smp-scheduler smp-concurrency smp-scaling smp-locality; do
             python os/build.py "${lab}-test"
             python os/build.py "${lab}-test" --release
           done
       - run: python os/build.py smp-performance-test --release --smoke
-      - run: python os/build.py smp-scaling-test
-      - run: python os/build.py smp-scaling-test --release
       - run: python os/build.py smp-scaling-bench --release --smoke
-      - run: python os/build.py smp-locality-test
-      - run: python os/build.py smp-locality-test --release
       - run: python os/build.py smp-locality-bench --release --smoke
       - run: python os/build.py smp-r12-test --smoke
       - run: python os/build.py smp-r12-test --release --smoke
-      - run: python os/build.py computer-test
-      - run: python os/build.py computer-test --release
-      - run: python os/build.py virtio-blk-test
-      - run: python os/build.py virtio-blk-test --release
-      - run: python os/build.py virtio-net-test
-      - run: python os/build.py virtio-net-test --release
-      - run: python os/build.py net-boot-test
-      - run: python os/build.py net-boot-test --release
-      - run: python os/build.py qfs-test
-      - run: python os/build.py qfs-test --release
-      - run: python os/build.py smp-qfs-test
-      - run: python os/build.py smp-qfs-test --release
+      - uses: actions/upload-artifact@v4
+        if: failure()
+        with:
+          name: qemu-smp-logs
+          path: os/target/
+          if-no-files-found: ignore
+
+  qemu-modern-os:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-unknown-none
+          components: llvm-tools
+      - uses: actions/setup-python@v5
+        with:
+          python-version: '3.12'
+      - name: Install NASM and QEMU
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends nasm qemu-system-x86 gcc binutils
+      - name: Run QianOS 1.0/2.0 & R14-R20 modern subsystem suites
+        run: |
+          for lab in computer virtio-blk virtio-net net-boot tcp-http qfs smp-qfs; do
+            python os/build.py "${lab}-test"
+            python os/build.py "${lab}-test" --release
+          done
       - run: python os/build.py smoke --count 5
       - run: python os/build.py smoke --count 5 --release
       - run: cargo build -p qian-cli --locked
@@ -169,61 +170,17 @@ jobs:
       - uses: actions/upload-artifact@v4
         if: always()
         with:
-          name: qemu-smoke
+          name: qemu-modern-os-artifacts
           path: |
             os/target/os.img
-            os/target/memory.img
-            os/target/native.img
-            os/target/scheduler.img
-            os/target/keyboard-*.img
-            os/target/elf.img
             os/target/initramfs.img
             os/target/console.img
             os/target/smoke/
-            os/target/memory/
-            os/target/native/
-            os/target/scheduler/
-            os/target/keyboard/
-            os/target/elf/
-            os/target/fs/
-            os/target/process/
-            os/target/pipe/
-            os/target/exec/
-            os/target/vmem/
-            os/target/fork/
-            os/target/shmem/
-            os/target/futex/
-            os/target/timed-futex/
-            os/target/atomic-lock/
-            os/target/poll/
-            os/target/descriptor/
-            os/target/file-mapping/
-            os/target/runtime-disk/
-            os/target/sync/
-            os/target/execution/
-            os/target/async-disk/
-            os/target/storage/
-            os/target/file-cache-budget/
-            os/target/memory-pressure/
-            os/target/mixed-pressure/
-            os/target/page-reclaim-policy/
-            os/target/io-scheduling/
-            os/target/pressure-scheduling/
-            os/target/swap-in-scheduling/
-            os/target/advanced/
-            os/target/paging/
-            os/target/smp/
-            os/target/smp-scheduler/
-            os/target/smp-concurrency/
-            os/target/smp-performance/
-            os/target/smp-scaling/
-            os/target/smp-scaling-bench/
-            os/target/smp-locality/
-            os/target/smp-r12/
             os/target/computer/
             os/target/virtio-blk/
             os/target/virtio-net/
             os/target/net-boot/
+            os/target/tcp-http/
             os/target/qfs/
             os/target/smp-qfs/
             os/target/replay/

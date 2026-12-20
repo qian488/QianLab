@@ -624,7 +624,7 @@ pub(super) fn dispatch_syscall(frame: &mut Context, state: &mut RunState) -> boo
             }
         }
         52 if state.process_calls => interrupts::key().map_or(-11, i64::from),
-        53..=62 | 64..=67 if state.process_calls => {
+        53..=62 | 64..=68 if state.process_calls => {
             let memory = unsafe { &*state.memory };
             dispatch_storage_syscall(
                 number,
@@ -633,6 +633,7 @@ pub(super) fn dispatch_syscall(frame: &mut Context, state: &mut RunState) -> boo
                     frame.registers[SAVED_RSI],
                     frame.registers[SAVED_RDX],
                     frame.registers[SAVED_R10],
+                    frame.registers[SAVED_R8],
                 ],
                 memory.root(),
                 state.root,
@@ -655,15 +656,16 @@ pub(super) fn dispatch_syscall(frame: &mut Context, state: &mut RunState) -> boo
     false
 }
 
-/// Execute VirtIO-Blk (53..=56) and QianFS (57..=62) storage syscalls without needing
-/// `&Memory` or the global `RUNTIME` lock. Caller must keep `user_root` pinned and quiesced.
+/// Execute VirtIO-Blk (53..=56), QianFS (57..=62), and VirtIO-Net/TCP/HTTP (64..=68)
+/// syscalls without needing `&Memory` or the global `RUNTIME` lock. Caller must keep
+/// `user_root` pinned and quiesced.
 pub(super) fn dispatch_storage_syscall(
     number: u64,
-    args: [u64; 4],
+    args: [u64; 5],
     kernel_root: u64,
     user_root: u64,
 ) -> i64 {
-    let [arg0, arg1, arg2, arg3] = args;
+    let [arg0, arg1, arg2, arg3, arg4] = args;
     match number {
         53 => virtio_blk::capacity_sectors()
             .map(|sectors| sectors as i64)
@@ -847,6 +849,38 @@ pub(super) fn dispatch_storage_syscall(
                         n as i64
                     } else {
                         -14
+                    }
+                }
+                Err(error) => error,
+            }
+        }
+        68 => {
+            let dst_ip = ((arg0 >> 16) & 0xffff_ffff) as u32;
+            let dst_port = (arg0 & 0xffff) as u16;
+            let out_ptr = arg3;
+            let out_len = (arg4 as usize).min(net::MAX_HTTP_BODY);
+            match ProgramPath::read_pinned(kernel_root, user_root, arg1, arg2) {
+                Ok(path) => {
+                    let mut data = alloc::vec![0u8; out_len];
+                    match net::http_get(dst_ip, dst_port, path.as_str(), &mut data) {
+                        Ok(n) => {
+                            if n == 0
+                                || unsafe {
+                                    Memory::copy_to_pinned_root_writable(
+                                        kernel_root,
+                                        user_root,
+                                        out_ptr,
+                                        &data[..n],
+                                    )
+                                }
+                                .is_ok()
+                            {
+                                n as i64
+                            } else {
+                                -14
+                            }
+                        }
+                        Err(error) => error,
                     }
                 }
                 Err(error) => error,

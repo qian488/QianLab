@@ -262,3 +262,11 @@ R12 在提交 `be0f9ba` 完成阶段复验。本地 Debug 和 Release 短矩阵�
 - **Ring-3 交互式 Shell `/bin/sh`（[sh.rs](../os/userland/src/bin/sh.rs)，10 KiB 零依赖 ELF64）**：支持 `/etc/rc.sh` 脚本化执行与实时 PS/2 交互输入，内置 `mount / mkdir / ls / cat / rm / ping / fetch / exec / play / exit`。
 - **双轮冷启动全栈验收（[net_boot_test.py](../os/net_boot_test.py)，`python os/build.py net-boot-test` Debug/Release）**：首启经 VirtIO-Net UDP 从宿主机拉取真实 `qian native` 编译的 `native.elf`（6,632 B，跨 11 直接块进入 QianFS v2 一级间接块）与现代 Qian 卡带 `comet.qbc`（5,012 B）并原子落盘；次启**拔除网卡离线冷重启**，直接 `exec /disk/bin/native.elf` 与 `play /disk/games/comet.qbc`（Ring-3 `/bin/vm` 16 帧终帧 `d24ada7e` 与 CLI/Wasm 逐字节一致），两轮空闲页均为 `7645/7645` 零泄漏。
 - **Kernel Lab 第 6 视图**：[web/kernel-lab/](../web/kernel-lab/index.html) 展示全栈 8 节点架构图与两轮冷启动真实日志轨迹，Playwright 全 6 视图 E2E 通过。
+
+## R20 内核 TCP 状态机、HTTP/1.0 客户端与 CI 并行加速（Phase 5）
+
+在 VirtIO-Net 内核网络栈之上落地轻量 RFC 793 客户端 TCP 与 HTTP/1.0 下载能力，完成从裸机网卡到标准 HTTP 服务与 Ring-3 应用的实时闭环：
+
+- **内核 TCP / HTTP/1.0（[net.rs](../os/src/net.rs) / [abi.rs](../os/src/user/abi.rs)）**：实现 `SynSent → Established → Closed` 状态机、TCP 伪首部校验和、多 MSS `PSH|ACK` 按序流重组、累计确认与 `FIN|ACK` 挥手，以及 HTTP/1.0 状态码与响应体解析；开放 68 号锁外系统调用 `SYS_NET_HTTP_GET`（5 参寄存器传递），独立单测 `rustc --test os/src/net.rs` 3/3 零警告通过。
+- **`/bin/sh` `http` 命令与 QEMU `tcp-http-test`（[tcp_http_test.py](../os/tcp_http_test.py)）**：在 QEMU SLIRP 下对接宿主机真实 Python `ThreadingHTTPServer`，单轮完成 2 次完整 RFC 793 三次握手、8 个多 MSS `PSH|ACK` 分片重组与两次 `FIN|ACK` 挥手，拉取 `/hello.txt`（2,048 B）与 `/comet.qbc`（5,012 B）经统一 VFS 写入 QianFS v2 并由 Ring-3 `/bin/vm` 渲染 16 帧（终帧哈希 `d24ada7e`，物理页 `7645/7645` 零泄漏），Debug 与 Release 双配置均通过。
+- **Kernel Lab 第 7 视图 & 并行 CI**：[web/kernel-lab/](../web/kernel-lab/index.html) 新增「7 · TCP 状态机与 HTTP/1.0」交互视图（支持双连接切换、RFC 793 状态节点高亮与逐报文串口定位，Playwright 全部 7 视图 E2E 通过）；同时将 `.github/workflows/ci.yml` 中的 QEMU 测试拆分为 `qemu-core` / `qemu-smp` / `qemu-modern-os` 三路并行作业。

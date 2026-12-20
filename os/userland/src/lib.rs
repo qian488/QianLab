@@ -89,6 +89,24 @@ unsafe fn syscall4(num: u64, a1: u64, a2: u64, a3: u64, a4: u64) -> i64 {
     ret
 }
 
+#[inline(always)]
+unsafe fn syscall5(num: u64, a1: u64, a2: u64, a3: u64, a4: u64, a5: u64) -> i64 {
+    let ret: i64;
+    asm!(
+        "int 0x80",
+        inlateout("rax") num as i64 => ret,
+        in("rdi") a1,
+        in("rsi") a2,
+        in("rdx") a3,
+        in("r10") a4,
+        in("r8") a5,
+        lateout("rcx") _,
+        lateout("r11") _,
+        options(nostack)
+    );
+    ret
+}
+
 pub fn exit(status: u64) -> ! {
     unsafe {
         let _ = syscall1(1, status);
@@ -254,6 +272,20 @@ pub fn net_udp_recv(local_port: u16, out: &mut [u8], timeout_ticks: u64) -> i64 
             out.as_mut_ptr() as u64,
             out.len() as u64,
             timeout_ticks,
+        )
+    }
+}
+
+pub fn net_http_get(dst_ip_be: u32, dst_port: u16, path: &str, out: &mut [u8]) -> i64 {
+    let target = (u64::from(dst_ip_be) << 16) | u64::from(dst_port);
+    unsafe {
+        syscall5(
+            68,
+            target,
+            path.as_ptr() as u64,
+            path.len() as u64,
+            out.as_mut_ptr() as u64,
+            out.len() as u64,
         )
     }
 }

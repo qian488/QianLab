@@ -91,4 +91,17 @@ test("renders real QEMU traces across all four Kernel Lab views and supports log
   await expect(page.locator("#pipeLogBox")).toContainText("/disk/bin/native.elf");
   await page.locator("#pipeStagePills button").nth(5).click();
   await expect(page.locator("#pipeLogBox")).toContainText("hash=d24ada7e");
+
+  // View 7: RFC 793 TCP State Machine & HTTP/1.0 Client (R20)
+  await page.locator('#viewTabs button[data-view="tcp"]').click();
+  await expect(page.locator("#tcpKpis")).toContainText("status=200");
+  await expect(page.locator("#tcpKpis")).toContainText("body=2048 B");
+  await expect(page.locator("#tcpStateBadge")).toContainText("SYN_SENT");
+  await page.locator("#tcpNextBtn").click();
+  await expect(page.locator("#tcpStateBadge")).toContainText("ESTABLISHED");
+  await page.locator("#tcpConnSelect").selectOption("1");
+  await expect(page.locator("#tcpKpis")).toContainText("body=5012 B");
+  await expect(page.locator("#tcpKpis")).toContainText("hash=d24ada7e");
+  await page.locator("#tcpLadder .tcp-row").last().click();
+  await expect(page.locator("#tcpStateBadge")).toContainText("CLOSED");
 });

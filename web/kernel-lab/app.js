@@ -29,6 +29,10 @@ let netStep = 0;
 // End-to-End Pipeline state
 let pipeStep = 0;
 
+// TCP / HTTP state
+let tcpConnIndex = 0;
+let tcpStep = 0;
+
 function showError(msg = "") {
   const el = $("loadError");
   el.hidden = !msg;
@@ -42,7 +46,7 @@ function switchView(view) {
     btn.classList.toggle("active", on);
     btn.setAttribute("aria-selected", String(on));
   }
-  for (const id of ["smp", "vm", "qfs", "virtio", "net", "pipeline"]) {
+  for (const id of ["smp", "vm", "qfs", "virtio", "net", "pipeline", "tcp"]) {
     $(`view-${id}`).hidden = id !== view;
   }
   if (view !== "smp") stopSmpPlay();
@@ -639,6 +643,96 @@ function renderPipeline() {
   $("pipeLogBox").textContent = st.log.join("\n");
 }
 
+/* ==================== VIEW 7: TCP STATE MACHINE & HTTP/1.0 ==================== */
+
+const TCP_STATES = [
+  ["CLOSED", "初始 / 连接未建立"],
+  ["SYN_SENT", "已发 SYN · 等 SYN|ACK"],
+  ["ESTABLISHED", "全双工流传输与重组"],
+  ["CLOSED_END", "FIN|ACK 挥手完成"],
+];
+
+function populateTcpSelect() {
+  const th = data.tcp_http;
+  if (!th || !th.connections.length) return;
+  const sel = $("tcpConnSelect");
+  sel.replaceChildren();
+  th.connections.forEach((c, idx) => {
+    const opt = document.createElement("option");
+    opt.value = String(idx);
+    opt.textContent = `连接 #${c.id}: GET ${c.path} (${c.body_bytes} B)`;
+    sel.append(opt);
+  });
+  sel.value = String(tcpConnIndex);
+}
+
+function renderTcp() {
+  const th = data.tcp_http;
+  if (!th || !th.connections.length) return;
+  const conn = th.connections[tcpConnIndex];
+  if (tcpStep >= conn.segments.length) tcpStep = 0;
+  const seg = conn.segments[tcpStep];
+
+  const kpis = [
+    ["TCP 四元组", `${conn.src} → ${conn.dst}`, "accent"],
+    ["HTTP/1.0 响应", `status=${conn.status} · hdr=${conn.header_bytes} B · body=${conn.body_bytes} B`, "ok"],
+    ["落盘校验 (FNV-1a)", `${conn.dest} · ${conn.hash}`, ""],
+    ["Ring-3 VM & 物理页", `hash=${th.vm_hash} · ${th.pages}`, "ok"],
+  ];
+  $("tcpKpis").replaceChildren(...kpis.map(([label, val, cls]) => {
+    const box = document.createElement("div");
+    box.className = "kpi";
+    box.innerHTML = `<div class="kpi-label"></div><div class="kpi-val ${cls}"></div>`;
+    box.children[0].textContent = label;
+    box.children[1].textContent = String(val);
+    return box;
+  }));
+
+  const currentStageKey = seg.state === "CLOSED" ? "CLOSED_END" : seg.state;
+  const stageOrder = ["CLOSED", "SYN_SENT", "ESTABLISHED", "CLOSED_END"];
+  const activeIdx = stageOrder.indexOf(currentStageKey);
+  const fsm = $("tcpFsm");
+  fsm.replaceChildren();
+  TCP_STATES.forEach(([key, desc], idx) => {
+    const div = document.createElement("div");
+    const cls = idx === activeIdx ? " active" : (idx < activeIdx ? " visited" : "");
+    div.className = `tcp-state-node${cls}`;
+    const title = key === "CLOSED_END" ? "CLOSED" : key;
+    div.innerHTML = `<strong class="mono"></strong><span></span>`;
+    div.children[0].textContent = title;
+    div.children[1].textContent = desc;
+    fsm.append(div);
+  });
+
+  $("tcpPrevBtn").disabled = tcpStep === 0;
+  $("tcpNextBtn").disabled = tcpStep === conn.segments.length - 1;
+  $("tcpSegTitle").textContent = `报文 ${seg.step} / ${conn.segments.length} · ${seg.label}`;
+  const badge = $("tcpStateBadge");
+  badge.textContent = `${seg.dir} · ${seg.flags} · ${seg.state}`;
+  badge.className = `lock-pill ${seg.dir === "TX" ? "pill-shootdown" : "pill-storage"}`;
+
+  const ladder = $("tcpLadder");
+  ladder.replaceChildren();
+  conn.segments.forEach((item, idx) => {
+    const row = document.createElement("div");
+    row.className = "tcp-row mono" + (idx === tcpStep ? " active" : "");
+    row.setAttribute("role", "listitem");
+    const dirCls = item.dir === "TX" ? "tcp-dir-tx" : "tcp-dir-rx";
+    row.innerHTML = `<span>#${item.step}</span><span class="${dirCls}">${item.dir}</span><span></span><span></span>`;
+    row.children[2].textContent = item.flags;
+    row.children[3].textContent = item.label;
+    row.addEventListener("click", () => {
+      tcpStep = idx;
+      renderTcp();
+    });
+    ladder.append(row);
+  });
+
+  $("tcpLogBox").textContent = th.log
+    .map((l, i) => (i + 1 === seg.line ? `>> ${l}` : `   ${l}`))
+    .join("\n");
+}
+
 /* ==================== WIRING & INIT ==================== */
 
 $("viewTabs").addEventListener("click", (event) => {
@@ -730,6 +824,18 @@ $("pipePrevBtn").addEventListener("click", () => { if (pipeStep > 0) { pipeStep 
 $("pipeNextBtn").addEventListener("click", () => { if (pipeStep < data.pipeline.stages.length - 1) { pipeStep += 1; renderPipeline(); } });
 $("pipeResetBtn").addEventListener("click", () => { pipeStep = 0; renderPipeline(); });
 
+$("tcpConnSelect").addEventListener("change", (event) => {
+  tcpConnIndex = Number(event.target.value);
+  tcpStep = 0;
+  renderTcp();
+});
+$("tcpPrevBtn").addEventListener("click", () => { if (tcpStep > 0) { tcpStep -= 1; renderTcp(); } });
+$("tcpNextBtn").addEventListener("click", () => {
+  const conn = data.tcp_http.connections[tcpConnIndex];
+  if (tcpStep < conn.segments.length - 1) { tcpStep += 1; renderTcp(); }
+});
+$("tcpResetBtn").addEventListener("click", () => { tcpStep = 0; renderTcp(); });
+
 $("logFileInput").addEventListener("change", async (event) => {
   const file = event.target.files?.[0];
   event.target.value = "";
@@ -759,6 +865,8 @@ async function init() {
     renderVirtio();
     renderNet();
     renderPipeline();
+    populateTcpSelect();
+    renderTcp();
   } catch (error) {
     showError(error.message);
   }

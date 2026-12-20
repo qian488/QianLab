@@ -192,6 +192,19 @@ select { background: #1b243c; color: inherit; border: 1px solid var(--line); bor
 .pipe-node strong { display: block; font-size: 12.5px; color: #fff; }
 .pipe-node span { display: block; margin-top: 3px; font-size: 11px; color: var(--muted); }
 
+.tcp-fsm { display: grid; grid-template-columns: repeat(4, minmax(0, 1fr)); gap: 10px; margin: 12px 0; }
+.tcp-state-node { padding: 10px 12px; border-radius: 10px; background: #101728; border: 1px solid #273350; opacity: .5; text-align: center; transition: opacity .15s, border-color .15s; }
+.tcp-state-node.active { opacity: 1; border-color: var(--accent); background: #1e2a45; box-shadow: 0 0 0 1px rgba(255, 217, 102, .25); }
+.tcp-state-node.visited { opacity: .82; border-color: #36507d; }
+.tcp-state-node strong { display: block; font-size: 12.5px; color: #fff; }
+.tcp-state-node span { display: block; margin-top: 3px; font-size: 11px; color: var(--muted); }
+
+.tcp-ladder { display: flex; flex-direction: column; gap: 6px; max-height: 360px; overflow: auto; }
+.tcp-row { display: grid; grid-template-columns: 32px 44px 86px minmax(0, 1fr); gap: 8px; align-items: center; padding: 7px 9px; border-radius: 7px; background: #0f1627; border: 1px solid #232f4b; font-size: 12px; cursor: pointer; }
+.tcp-row.active { border-color: var(--accent); background: #202b46; }
+.tcp-dir-tx { color: var(--orange); font-weight: 700; }
+.tcp-dir-rx { color: var(--green); font-weight: 700; }
+
 .footer { margin-top: 18px; display: flex; justify-content: space-between; gap: 12px; flex-wrap: wrap; color: var(--muted); font-size: 12px; }
 
 @media (max-width: 900px) {

@@ -6,9 +6,10 @@ use core::cell::UnsafeCell;
 use core::panic::PanicInfo;
 
 use qian_os_userland::{
-    close, exec, exit, fork, net_info, net_ping, net_udp_recv, net_udp_send, open_flags, poll_key,
-    qfs_list, qfs_mkdir, qfs_mount, qfs_unlink, read_all, serial_write, serial_write_i64,
-    serial_write_u64, set_output, sleep_ticks, wait, write, O_CREAT, O_TRUNC, O_WRONLY,
+    close, exec, exit, fnv1a, fork, net_http_get, net_info, net_ping, net_udp_recv, net_udp_send,
+    open_flags, poll_key, qfs_list, qfs_mkdir, qfs_mount, qfs_unlink, read_all, serial_write,
+    serial_write_hex32, serial_write_i64, serial_write_u64, set_output, sleep_ticks, wait, write,
+    O_CREAT, O_TRUNC, O_WRONLY,
 };
 
 const STACK_SIZE: usize = 32 * 1024;
@@ -26,8 +27,9 @@ struct StaticBuf<const N: usize>(UnsafeCell<[u8; N]>);
 unsafe impl<const N: usize> Sync for StaticBuf<N> {}
 
 static RC_BUF: StaticBuf<4096> = StaticBuf(UnsafeCell::new([0; 4096]));
-static IO_BUF: StaticBuf<2048> = StaticBuf(UnsafeCell::new([0; 2048]));
+static IO_BUF: StaticBuf<4096> = StaticBuf(UnsafeCell::new([0; 4096]));
 static PKT_BUF: StaticBuf<1024> = StaticBuf(UnsafeCell::new([0; 1024]));
+static HTTP_BUF: StaticBuf<{ 16 * 1024 }> = StaticBuf(UnsafeCell::new([0; 16 * 1024]));
 
 global_asm!(
     ".section .text.entry,\"ax\",@progbits",
@@ -181,6 +183,61 @@ fn cmd_fetch(port: u16, remote: &str, dest: &str) -> i64 {
     0
 }
 
+fn cmd_http(port: u16, path: &str, dest: &str) -> i64 {
+    let ip_res = net_info();
+    if ip_res < 0 {
+        serial_write("sh: http net unavailable\n");
+        return ip_res;
+    }
+    let buf = unsafe { &mut *HTTP_BUF.0.get() };
+    let n = net_http_get(GATEWAY_IP_BE, port, path, buf);
+    if n < 0 {
+        serial_write("sh: http get failed=");
+        serial_write_i64(n);
+        serial_write("\n");
+        return n;
+    }
+    let len = n as usize;
+    let fd = open_flags(dest, O_WRONLY | O_CREAT | O_TRUNC);
+    if fd < 0 {
+        serial_write("sh: http open failed=");
+        serial_write_i64(fd);
+        serial_write("\n");
+        return fd;
+    }
+    let mut off = 0usize;
+    while off < len {
+        let chunk = (len - off).min(2048);
+        let wrote = write(fd as u64, &buf[off..off + chunk]);
+        if wrote != chunk as i64 {
+            let _ = close(fd as u64);
+            serial_write("sh: http write failed=");
+            serial_write_i64(wrote);
+            serial_write("\n");
+            return if wrote < 0 { wrote } else { -5 };
+        }
+        off += chunk;
+    }
+    let closed = close(fd as u64);
+    if closed < 0 {
+        serial_write("sh: http close failed=");
+        serial_write_i64(closed);
+        serial_write("\n");
+        return closed;
+    }
+    let hash = fnv1a(&buf[..len]);
+    serial_write("sh: http ok path=");
+    serial_write(path);
+    serial_write(" dest=");
+    serial_write(dest);
+    serial_write(" bytes=");
+    serial_write_u64(len as u64);
+    serial_write(" hash=");
+    serial_write_hex32(hash);
+    serial_write("\n");
+    0
+}
+
 fn cmd_exec(path: &str, args: &[&str]) -> i64 {
     let pid = fork();
     if pid < 0 {
@@ -288,6 +345,15 @@ fn run_line(line: &str) -> Result<bool, i64> {
                 return Err(-22);
             };
             let res = cmd_fetch(port as u16, parts[2], parts[3]);
+            if res < 0 {
+                return Err(res);
+            }
+        }
+        "http" if count >= 4 => {
+            let Some(port) = parse_u64(parts[1]) else {
+                return Err(-22);
+            };
+            let res = cmd_http(port as u16, parts[2], parts[3]);
             if res < 0 {
                 return Err(res);
             }

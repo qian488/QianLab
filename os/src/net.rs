@@ -21,21 +21,33 @@ pub(crate) const LOCAL_IP: [u8; 4] = [10, 0, 2, 15];
 pub(crate) const GATEWAY_IP: [u8; 4] = [10, 0, 2, 2];
 #[cfg(not(test))]
 pub(crate) const MAX_UDP_PAYLOAD: usize = 1024;
+pub(crate) const MAX_HTTP_BODY: usize = 32 * 1024;
 
 const ETH_HEADER_LEN: usize = 14;
 const ARP_LEN: usize = 28;
 const IPV4_HEADER_LEN: usize = 20;
 const ICMP_HEADER_LEN: usize = 8;
 const UDP_HEADER_LEN: usize = 8;
+const TCP_HEADER_LEN: usize = 20;
 
 const ETHERTYPE_IPV4: u16 = 0x0800;
 const ETHERTYPE_ARP: u16 = 0x0806;
 const IP_PROTO_ICMP: u8 = 1;
+const IP_PROTO_TCP: u8 = 6;
 const IP_PROTO_UDP: u8 = 17;
+
+const TCP_FIN: u8 = 0x01;
+const TCP_SYN: u8 = 0x02;
+const TCP_RST: u8 = 0x04;
+const TCP_PSH: u8 = 0x08;
+const TCP_ACK: u8 = 0x10;
+const TCP_WINDOW: u16 = 16384;
 
 #[cfg(not(test))]
 const BROADCAST_MAC: [u8; 6] = [0xff; 6];
 
+#[cfg(not(test))]
+const EIO: i64 = -5;
 #[cfg(not(test))]
 const EAGAIN: i64 = -11;
 #[cfg(not(test))]
@@ -50,12 +62,33 @@ pub(crate) struct UdpDatagram {
     pub(crate) payload: Vec<u8>,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum TcpState {
+    SynSent,
+    Established,
+    Closed,
+    Reset,
+}
+
+pub(crate) struct TcpConn {
+    local_port: u16,
+    remote_ip: [u8; 4],
+    remote_port: u16,
+    dst_mac: [u8; 6],
+    state: TcpState,
+    snd_nxt: u32,
+    rcv_nxt: u32,
+    rx_buf: Vec<u8>,
+}
+
 pub(crate) struct NetStack {
     arp_ip: Option<[u8; 4]>,
     arp_mac: [u8; 6],
     ip_id: u16,
+    ephemeral_port: u16,
     icmp_reply_seq: Option<(u16, [u8; 4])>,
     udp_queue: VecDeque<UdpDatagram>,
+    tcp: Option<TcpConn>,
 }
 
 impl NetStack {
@@ -64,9 +97,17 @@ impl NetStack {
             arp_ip: None,
             arp_mac: [0; 6],
             ip_id: 1,
+            ephemeral_port: 42000,
             icmp_reply_seq: None,
             udp_queue: VecDeque::new(),
+            tcp: None,
         }
+    }
+
+    pub(crate) fn next_ephemeral_port(&mut self) -> u16 {
+        let p = self.ephemeral_port;
+        self.ephemeral_port = if p >= 60000 { 42000 } else { p + 1 };
+        p
     }
 
     pub(crate) fn next_ip_id(&mut self) -> u16 {
@@ -163,6 +204,7 @@ impl NetStack {
         let body = &ip[ihl..total_len];
         match proto {
             IP_PROTO_ICMP => self.handle_icmp(local_mac, src_ip, body),
+            IP_PROTO_TCP => self.handle_tcp(local_mac, src_ip, body),
             IP_PROTO_UDP => {
                 self.handle_udp(src_ip, body);
                 None
@@ -211,6 +253,159 @@ impl NetStack {
             ));
         }
         None
+    }
+
+    fn handle_tcp(&mut self, local_mac: [u8; 6], src_ip: [u8; 4], tcp: &[u8]) -> Option<Vec<u8>> {
+        if tcp.len() < TCP_HEADER_LEN {
+            return None;
+        }
+        let data_off = usize::from(tcp[12] >> 4) * 4;
+        if data_off < TCP_HEADER_LEN || data_off > tcp.len() {
+            return None;
+        }
+        if transport_checksum(src_ip, LOCAL_IP, IP_PROTO_TCP, tcp) != 0 {
+            return None;
+        }
+        let src_port = u16::from_be_bytes([tcp[0], tcp[1]]);
+        let dst_port = u16::from_be_bytes([tcp[2], tcp[3]]);
+        let seq = u32::from_be_bytes([tcp[4], tcp[5], tcp[6], tcp[7]]);
+        let ack = u32::from_be_bytes([tcp[8], tcp[9], tcp[10], tcp[11]]);
+        let flags = tcp[13];
+        let payload = &tcp[data_off..];
+
+        let ip_id = self.next_ip_id();
+        let conn = self.tcp.as_mut()?;
+        if conn.remote_ip != src_ip || conn.remote_port != src_port || conn.local_port != dst_port {
+            return None;
+        }
+
+        if flags & TCP_RST != 0 {
+            conn.state = TcpState::Reset;
+            #[cfg(not(test))]
+            writeln!(
+                Serial,
+                "net: tcp rx flags=RST seq={seq} ack={ack} state=RESET"
+            )
+            .ok();
+            return None;
+        }
+
+        match conn.state {
+            TcpState::SynSent => {
+                if flags & (TCP_SYN | TCP_ACK) == (TCP_SYN | TCP_ACK) && ack == conn.snd_nxt {
+                    conn.rcv_nxt = seq.wrapping_add(1);
+                    conn.state = TcpState::Established;
+                    #[cfg(not(test))]
+                    writeln!(
+                        Serial,
+                        "net: tcp rx flags=SYN|ACK seq={seq} ack={ack} state=ESTABLISHED"
+                    )
+                    .ok();
+                    #[cfg(not(test))]
+                    writeln!(
+                        Serial,
+                        "net: tcp tx flags=ACK seq={} ack={} len=0 state=ESTABLISHED",
+                        conn.snd_nxt, conn.rcv_nxt
+                    )
+                    .ok();
+                    return Some(build_tcp_frame(
+                        local_mac,
+                        conn.dst_mac,
+                        LOCAL_IP,
+                        conn.remote_ip,
+                        ip_id,
+                        conn.local_port,
+                        conn.remote_port,
+                        conn.snd_nxt,
+                        conn.rcv_nxt,
+                        TCP_ACK,
+                        &[],
+                    ));
+                }
+                None
+            }
+            TcpState::Established => {
+                let mut need_ack = false;
+                if !payload.is_empty() {
+                    let ahead = conn.rcv_nxt.wrapping_sub(seq) as i32;
+                    if ahead >= 0 && (ahead as usize) < payload.len() {
+                        let fresh = &payload[ahead as usize..];
+                        let space = (MAX_HTTP_BODY + 2048).saturating_sub(conn.rx_buf.len());
+                        let take = fresh.len().min(space);
+                        conn.rx_buf.extend_from_slice(&fresh[..take]);
+                        conn.rcv_nxt = conn.rcv_nxt.wrapping_add(fresh.len() as u32);
+                        need_ack = true;
+                        #[cfg(not(test))]
+                        writeln!(
+                            Serial,
+                            "net: tcp rx flags=PSH|ACK seq={seq} ack={ack} len={} total={}",
+                            fresh.len(),
+                            conn.rx_buf.len()
+                        )
+                        .ok();
+                    } else if ahead >= payload.len() as i32 || ahead < 0 {
+                        // Retransmitted or out-of-order segment; send (dup-)ACK so peer recovers fast.
+                        need_ack = true;
+                    }
+                }
+                if flags & TCP_FIN != 0 && seq.wrapping_add(payload.len() as u32) == conn.rcv_nxt {
+                    conn.rcv_nxt = conn.rcv_nxt.wrapping_add(1);
+                    let fin_seq = conn.snd_nxt;
+                    conn.snd_nxt = conn.snd_nxt.wrapping_add(1);
+                    conn.state = TcpState::Closed;
+                    #[cfg(not(test))]
+                    writeln!(
+                        Serial,
+                        "net: tcp rx flags=FIN|ACK seq={seq} ack={ack} state=CLOSED"
+                    )
+                    .ok();
+                    #[cfg(not(test))]
+                    writeln!(
+                        Serial,
+                        "net: tcp tx flags=FIN|ACK seq={fin_seq} ack={} len=0 state=CLOSED",
+                        conn.rcv_nxt
+                    )
+                    .ok();
+                    return Some(build_tcp_frame(
+                        local_mac,
+                        conn.dst_mac,
+                        LOCAL_IP,
+                        conn.remote_ip,
+                        ip_id,
+                        conn.local_port,
+                        conn.remote_port,
+                        fin_seq,
+                        conn.rcv_nxt,
+                        TCP_FIN | TCP_ACK,
+                        &[],
+                    ));
+                }
+                if need_ack {
+                    #[cfg(not(test))]
+                    writeln!(
+                        Serial,
+                        "net: tcp tx flags=ACK seq={} ack={} len=0 state=ESTABLISHED",
+                        conn.snd_nxt, conn.rcv_nxt
+                    )
+                    .ok();
+                    return Some(build_tcp_frame(
+                        local_mac,
+                        conn.dst_mac,
+                        LOCAL_IP,
+                        conn.remote_ip,
+                        ip_id,
+                        conn.local_port,
+                        conn.remote_port,
+                        conn.snd_nxt,
+                        conn.rcv_nxt,
+                        TCP_ACK,
+                        &[],
+                    ));
+                }
+                None
+            }
+            TcpState::Closed | TcpState::Reset => None,
+        }
     }
 
     fn handle_udp(&mut self, src_ip: [u8; 4], udp: &[u8]) {
@@ -339,6 +534,49 @@ pub(crate) fn build_udp_frame(
     build_ipv4_frame(src_mac, dst_mac, src_ip, dst_ip, ip_id, IP_PROTO_UDP, &udp)
 }
 
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn build_tcp_frame(
+    src_mac: [u8; 6],
+    dst_mac: [u8; 6],
+    src_ip: [u8; 4],
+    dst_ip: [u8; 4],
+    ip_id: u16,
+    src_port: u16,
+    dst_port: u16,
+    seq: u32,
+    ack: u32,
+    flags: u8,
+    payload: &[u8],
+) -> Vec<u8> {
+    let mut tcp = Vec::with_capacity(TCP_HEADER_LEN + payload.len());
+    tcp.extend_from_slice(&src_port.to_be_bytes());
+    tcp.extend_from_slice(&dst_port.to_be_bytes());
+    tcp.extend_from_slice(&seq.to_be_bytes());
+    tcp.extend_from_slice(&ack.to_be_bytes());
+    tcp.push(0x50); // 20-byte header
+    tcp.push(flags);
+    tcp.extend_from_slice(&TCP_WINDOW.to_be_bytes());
+    tcp.extend_from_slice(&[0, 0]); // checksum placeholder
+    tcp.extend_from_slice(&[0, 0]); // urgent pointer
+    tcp.extend_from_slice(payload);
+    let csum = transport_checksum(src_ip, dst_ip, IP_PROTO_TCP, &tcp);
+    tcp[16..18].copy_from_slice(&csum.to_be_bytes());
+    build_ipv4_frame(src_mac, dst_mac, src_ip, dst_ip, ip_id, IP_PROTO_TCP, &tcp)
+}
+
+pub(crate) fn parse_http_response(raw: &[u8]) -> Option<(u16, &[u8])> {
+    let header_end = raw.windows(4).position(|w| w == b"\r\n\r\n")?;
+    let header = core::str::from_utf8(&raw[..header_end]).ok()?;
+    let status_line = header.lines().next()?;
+    let mut parts = status_line.split_ascii_whitespace();
+    let proto = parts.next()?;
+    if !proto.starts_with("HTTP/1.") {
+        return None;
+    }
+    let code: u16 = parts.next()?.parse().ok()?;
+    Some((code, &raw[header_end + 4..]))
+}
+
 fn build_ipv4_frame(
     src_mac: [u8; 6],
     dst_mac: [u8; 6],
@@ -386,26 +624,30 @@ pub(crate) fn internet_checksum(data: &[u8]) -> u16 {
     !(sum as u16)
 }
 
-fn udp_checksum(src_ip: [u8; 4], dst_ip: [u8; 4], udp: &[u8]) -> u16 {
+fn transport_checksum(src_ip: [u8; 4], dst_ip: [u8; 4], proto: u8, segment: &[u8]) -> u16 {
     let mut sum = 0u32;
     sum += u32::from(u16::from_be_bytes([src_ip[0], src_ip[1]]));
     sum += u32::from(u16::from_be_bytes([src_ip[2], src_ip[3]]));
     sum += u32::from(u16::from_be_bytes([dst_ip[0], dst_ip[1]]));
     sum += u32::from(u16::from_be_bytes([dst_ip[2], dst_ip[3]]));
-    sum += u32::from(IP_PROTO_UDP);
-    sum += udp.len() as u32;
+    sum += u32::from(proto);
+    sum += segment.len() as u32;
     let mut i = 0;
-    while i + 1 < udp.len() {
-        sum += u32::from(u16::from_be_bytes([udp[i], udp[i + 1]]));
+    while i + 1 < segment.len() {
+        sum += u32::from(u16::from_be_bytes([segment[i], segment[i + 1]]));
         i += 2;
     }
-    if i < udp.len() {
-        sum += u32::from(udp[i]) << 8;
+    if i < segment.len() {
+        sum += u32::from(segment[i]) << 8;
     }
     while (sum >> 16) != 0 {
         sum = (sum & 0xffff) + (sum >> 16);
     }
-    let res = !(sum as u16);
+    !(sum as u16)
+}
+
+fn udp_checksum(src_ip: [u8; 4], dst_ip: [u8; 4], udp: &[u8]) -> u16 {
+    let res = transport_checksum(src_ip, dst_ip, IP_PROTO_UDP, udp);
     if res == 0 {
         0xffff
     } else {
@@ -576,6 +818,149 @@ pub(crate) fn udp_recv(local_port: u16, out: &mut [u8], timeout_ticks: u64) -> R
     }
 }
 
+/// Syscall 68 (`SYS_NET_HTTP_GET`): establish a TCP connection, send HTTP/1.0 GET,
+/// reassemble the response body until peer FIN, and return body length.
+#[cfg(not(test))]
+pub(crate) fn http_get(
+    dst_ip_be: u32,
+    dst_port: u16,
+    path: &str,
+    out: &mut [u8],
+) -> Result<usize, i64> {
+    if dst_port == 0 || path.is_empty() || !path.starts_with('/') || path.len() > 200 {
+        return Err(EINVAL);
+    }
+    let dst_ip = dst_ip_be.to_be_bytes();
+    let local_mac = virtio_net::mac_address()?;
+    let mut stack = NET_STATE.lock();
+    let dst_mac = resolve_next_hop(&mut stack, local_mac, dst_ip)?;
+
+    let local_port = stack.next_ephemeral_port();
+    let isn = 0x514e_0000u32.wrapping_add(u32::from(local_port));
+    stack.tcp = Some(TcpConn {
+        local_port,
+        remote_ip: dst_ip,
+        remote_port: dst_port,
+        dst_mac,
+        state: TcpState::SynSent,
+        snd_nxt: isn.wrapping_add(1),
+        rcv_nxt: 0,
+        rx_buf: Vec::new(),
+    });
+
+    // 1. TCP 3-way handshake: send SYN -> wait for SYN|ACK (handle_tcp replies ACK).
+    let ip_id = stack.next_ip_id();
+    let syn_frame = build_tcp_frame(
+        local_mac,
+        dst_mac,
+        LOCAL_IP,
+        dst_ip,
+        ip_id,
+        local_port,
+        dst_port,
+        isn,
+        0,
+        TCP_SYN,
+        &[],
+    );
+    writeln!(
+        Serial,
+        "net: tcp tx flags=SYN seq={isn} ack=0 src=10.0.2.15:{local_port} dst={}.{}.{}.{}:{dst_port} state=SYN_SENT",
+        dst_ip[0], dst_ip[1], dst_ip[2], dst_ip[3]
+    )
+    .ok();
+    virtio_net::send_frame(&syn_frame)?;
+
+    let hs_deadline = interrupts::ticks() + 250;
+    loop {
+        drain_rx(&mut stack, local_mac)?;
+        match stack.tcp.as_ref().map(|c| c.state) {
+            Some(TcpState::Established) => break,
+            Some(TcpState::Reset) => {
+                stack.tcp = None;
+                return Err(EIO);
+            }
+            _ => {}
+        }
+        if interrupts::ticks() >= hs_deadline {
+            stack.tcp = None;
+            return Err(ETIMEDOUT);
+        }
+        core::hint::spin_loop();
+    }
+
+    // 2. Send HTTP/1.0 GET request over ESTABLISHED TCP stream.
+    let mut req = Vec::with_capacity(64 + path.len());
+    req.extend_from_slice(b"GET ");
+    req.extend_from_slice(path.as_bytes());
+    req.extend_from_slice(b" HTTP/1.0\r\nHost: 10.0.2.2\r\nConnection: close\r\n\r\n");
+
+    let ip_id = stack.next_ip_id();
+    let (req_seq, req_ack) = {
+        let conn = stack.tcp.as_mut().expect("active tcp");
+        let s = conn.snd_nxt;
+        conn.snd_nxt = conn.snd_nxt.wrapping_add(req.len() as u32);
+        (s, conn.rcv_nxt)
+    };
+    let req_frame = build_tcp_frame(
+        local_mac,
+        dst_mac,
+        LOCAL_IP,
+        dst_ip,
+        ip_id,
+        local_port,
+        dst_port,
+        req_seq,
+        req_ack,
+        TCP_PSH | TCP_ACK,
+        &req,
+    );
+    writeln!(
+        Serial,
+        "net: http tx method=GET path={path} bytes={} seq={req_seq} ack={req_ack}",
+        req.len()
+    )
+    .ok();
+    virtio_net::send_frame(&req_frame)?;
+
+    // 3. Receive response stream until server closes connection with FIN.
+    let rx_deadline = interrupts::ticks() + 400;
+    loop {
+        drain_rx(&mut stack, local_mac)?;
+        match stack.tcp.as_ref().map(|c| c.state) {
+            Some(TcpState::Closed) => break,
+            Some(TcpState::Reset) => {
+                stack.tcp = None;
+                return Err(EIO);
+            }
+            _ => {}
+        }
+        if interrupts::ticks() >= rx_deadline {
+            stack.tcp = None;
+            return Err(ETIMEDOUT);
+        }
+        core::hint::spin_loop();
+    }
+
+    let raw = stack.tcp.take().expect("closed tcp").rx_buf;
+    let Some((status, body)) = parse_http_response(&raw) else {
+        return Err(EIO);
+    };
+    writeln!(
+        Serial,
+        "net: http rx status={status} header_bytes={} body_bytes={}",
+        raw.len() - body.len(),
+        body.len()
+    )
+    .ok();
+    if status != 200 {
+        return Err(EIO);
+    }
+    let copy_len = body.len().min(out.len());
+    out[..copy_len].copy_from_slice(&body[..copy_len]);
+    Ok(copy_len)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -622,5 +1007,90 @@ mod tests {
         assert_eq!(dgram.dst_port, 40000);
         assert_eq!(dgram.payload, b"QIAN-UDP-PONG-R18");
         assert!(stack.pop_udp(40000).is_none());
+    }
+
+    #[test]
+    fn tcp_three_way_handshake_http_get_and_fin_teardown() {
+        let local_mac = [0x52, 0x54, 0x00, 0x12, 0x34, 0x56];
+        let gw_mac = [0x52, 0x55, 0x0a, 0x00, 0x02, 0x02];
+        let mut stack = NetStack::new();
+        let local_port = stack.next_ephemeral_port();
+        let isn = 0x514e_a410;
+        let peer_isn = 0x1000_2000;
+
+        stack.tcp = Some(TcpConn {
+            local_port,
+            remote_ip: GATEWAY_IP,
+            remote_port: 8080,
+            dst_mac: gw_mac,
+            state: TcpState::SynSent,
+            snd_nxt: isn + 1,
+            rcv_nxt: 0,
+            rx_buf: Vec::new(),
+        });
+
+        // 1. Server sends SYN|ACK -> client enters ESTABLISHED and returns ACK
+        let syn_ack = build_tcp_frame(
+            gw_mac,
+            local_mac,
+            GATEWAY_IP,
+            LOCAL_IP,
+            10,
+            8080,
+            local_port,
+            peer_isn,
+            isn + 1,
+            TCP_SYN | TCP_ACK,
+            &[],
+        );
+        let ack = stack
+            .ingest_frame(local_mac, &syn_ack)
+            .expect("client ACK after SYN|ACK");
+        assert_eq!(stack.tcp.as_ref().unwrap().state, TcpState::Established);
+        assert_eq!(ack[ETH_HEADER_LEN + IPV4_HEADER_LEN + 13], TCP_ACK);
+
+        // 2. Server sends HTTP/1.0 response in two segments + FIN
+        let seg1_data = b"HTTP/1.0 200 OK\r\nContent-Length: 14\r\n\r\nHELLO-";
+        let seg2_data = b"QIAN-TCP";
+        let seg1 = build_tcp_frame(
+            gw_mac,
+            local_mac,
+            GATEWAY_IP,
+            LOCAL_IP,
+            11,
+            8080,
+            local_port,
+            peer_isn + 1,
+            isn + 1,
+            TCP_PSH | TCP_ACK,
+            seg1_data,
+        );
+        assert!(stack.ingest_frame(local_mac, &seg1).is_some());
+
+        let seg2 = build_tcp_frame(
+            gw_mac,
+            local_mac,
+            GATEWAY_IP,
+            LOCAL_IP,
+            12,
+            8080,
+            local_port,
+            peer_isn + 1 + seg1_data.len() as u32,
+            isn + 1,
+            TCP_PSH | TCP_ACK | TCP_FIN,
+            seg2_data,
+        );
+        let fin_ack = stack
+            .ingest_frame(local_mac, &seg2)
+            .expect("client FIN|ACK on server FIN");
+        assert_eq!(stack.tcp.as_ref().unwrap().state, TcpState::Closed);
+        assert_eq!(
+            fin_ack[ETH_HEADER_LEN + IPV4_HEADER_LEN + 13],
+            TCP_FIN | TCP_ACK
+        );
+
+        let (status, body) = parse_http_response(&stack.tcp.as_ref().unwrap().rx_buf).unwrap();
+        assert_eq!(status, 200);
+        assert_eq!(body, b"HELLO-QIAN-TCP");
     }
 }

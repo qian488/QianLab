@@ -10,7 +10,7 @@
     <main class="shell">
       <header class="topbar">
         <div>
-          <div class="eyebrow">QIANOS R1–R16 · REAL QEMU TELEMETRY</div>
+          <div class="eyebrow">QIANOS R1–R20 · REAL QEMU TELEMETRY</div>
           <h1>QianOS Kernel Lab</h1>
           <p class="lede">全部轨迹与磁盘快照直接采自真实 QEMU 内核运行，支持单步回放、状态反查与导入本地串口日志。</p>
         </div>
@@ -30,6 +30,7 @@
         <button role="tab" aria-selected="false" data-view="virtio">4 · VirtIO-Blk DMA 环路</button>
         <button role="tab" aria-selected="false" data-view="net">5 · VirtIO-Net 与网络协议栈</button>
         <button role="tab" aria-selected="false" data-view="pipeline">6 · 全栈端到端流水线</button>
+        <button role="tab" aria-selected="false" data-view="tcp">7 · TCP 状态机与 HTTP/1.0</button>
       </nav>
 
       <div id="loadError" class="error-banner" role="alert" hidden></div>
@@ -318,6 +319,40 @@
           <div class="inspector-title" id="pipeStageTitle"></div>
           <p id="pipeStageSummary" class="inspector-desc"></p>
           <pre id="pipeLogBox" class="raw-log"></pre>
+        </div>
+      </section>
+
+      <!-- View 7: RFC 793 TCP State Machine & HTTP/1.0 Client (R20) -->
+      <section id="view-tcp" class="panel view-section" aria-label="TCP 状态机与 HTTP/1.0" hidden>
+        <div class="section-head">
+          <div>
+            <h2>内核 TCP 状态机与 HTTP/1.0 客户端（R20）</h2>
+            <p class="muted">真实 QEMU SLIRP 对接 Python HTTPServer：RFC 793 三次握手 → 多 MSS 分片流重组 → FIN 挥手 → 写入 QianFS 并由 Ring-3 VM 运行。</p>
+          </div>
+          <div class="controls-inline">
+            <select id="tcpConnSelect" aria-label="选择 HTTP 连接"></select>
+            <button id="tcpPrevBtn">上一报文</button>
+            <button id="tcpNextBtn" class="primary">下一报文</button>
+            <button id="tcpResetBtn">重置</button>
+          </div>
+        </div>
+
+        <div class="kpi-strip" id="tcpKpis"></div>
+
+        <div class="tcp-fsm" id="tcpFsm" aria-label="RFC 793 TCP 状态机"></div>
+
+        <div class="net-grid">
+          <div class="subcard">
+            <div class="subcard-head">
+              <strong id="tcpSegTitle">TCP 报文时序与重组进度</strong>
+              <span class="lock-pill" id="tcpStateBadge">SYN_SENT</span>
+            </div>
+            <div id="tcpLadder" class="tcp-ladder" role="list"></div>
+          </div>
+          <div class="subcard">
+            <div class="subcard-head"><strong>真实 QEMU TCP/HTTP 串口轨迹</strong></div>
+            <pre id="tcpLogBox" class="raw-log"></pre>
+          </div>
         </div>
       </section>
 

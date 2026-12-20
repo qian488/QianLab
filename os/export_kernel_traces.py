@@ -966,6 +966,154 @@ def build_pipeline_trace():
     }
 
 
+def build_tcp_http_trace():
+    log_path = OS_TARGET / "tcp-http" / "release" / "serial.log"
+    lines = log_path.read_text(encoding="utf-8").splitlines() if log_path.is_file() else []
+    connections = []
+    cur = None
+
+    for line_no, raw in enumerate(lines, 1):
+        kv = kv_pairs(raw)
+        if raw.startswith("net: tcp tx flags=SYN "):
+            cur = {
+                "id": len(connections) + 1,
+                "src": kv.get("src", "10.0.2.15:42000"),
+                "dst": kv.get("dst", "10.0.2.2:80"),
+                "path": "(connecting)",
+                "status": 0,
+                "header_bytes": 0,
+                "body_bytes": 0,
+                "hash": "",
+                "dest": "",
+                "segments": [],
+            }
+            connections.append(cur)
+            cur["segments"].append({
+                "step": len(cur["segments"]) + 1,
+                "line": line_no,
+                "dir": "TX",
+                "flags": "SYN",
+                "state": "SYN_SENT",
+                "seq": kv.get("seq", "0"),
+                "ack": kv.get("ack", "0"),
+                "len": 0,
+                "total": 0,
+                "label": f"主动打开 · 发送 SYN (seq={kv.get('seq', '0')}) → SYN_SENT",
+                "raw": raw,
+            })
+        elif cur is not None and raw.startswith("net: tcp rx flags=SYN|ACK "):
+            cur["segments"].append({
+                "step": len(cur["segments"]) + 1,
+                "line": line_no,
+                "dir": "RX",
+                "flags": "SYN|ACK",
+                "state": "ESTABLISHED",
+                "seq": kv.get("seq", "0"),
+                "ack": kv.get("ack", "0"),
+                "len": 0,
+                "total": 0,
+                "label": f"收到服务端 SYN|ACK (seq={kv.get('seq')}, ack={kv.get('ack')}) → ESTABLISHED",
+                "raw": raw,
+            })
+        elif cur is not None and raw.startswith("net: tcp tx flags=ACK "):
+            cur["segments"].append({
+                "step": len(cur["segments"]) + 1,
+                "line": line_no,
+                "dir": "TX",
+                "flags": "ACK",
+                "state": "ESTABLISHED",
+                "seq": kv.get("seq", "0"),
+                "ack": kv.get("ack", "0"),
+                "len": 0,
+                "total": cur["segments"][-1]["total"] if cur["segments"] else 0,
+                "label": f"发送累计确认 ACK (ack={kv.get('ack')})",
+                "raw": raw,
+            })
+        elif cur is not None and raw.startswith("net: http tx "):
+            cur["path"] = kv.get("path", "/")
+            cur["segments"].append({
+                "step": len(cur["segments"]) + 1,
+                "line": line_no,
+                "dir": "TX",
+                "flags": "HTTP GET",
+                "state": "ESTABLISHED",
+                "seq": kv.get("seq", "0"),
+                "ack": kv.get("ack", "0"),
+                "len": int(kv.get("bytes", 0)),
+                "total": 0,
+                "label": f"发送 HTTP/1.0 GET {cur['path']} ({kv.get('bytes')} B)",
+                "raw": raw,
+            })
+        elif cur is not None and raw.startswith("net: tcp rx flags=PSH|ACK "):
+            seg_len = int(kv.get("len", 0))
+            total = int(kv.get("total", 0))
+            cur["segments"].append({
+                "step": len(cur["segments"]) + 1,
+                "line": line_no,
+                "dir": "RX",
+                "flags": "PSH|ACK",
+                "state": "ESTABLISHED",
+                "seq": kv.get("seq", "0"),
+                "ack": kv.get("ack", "0"),
+                "len": seg_len,
+                "total": total,
+                "label": f"按序重组数据段 +{seg_len} B（累计 {total} B）",
+                "raw": raw,
+            })
+        elif cur is not None and raw.startswith("net: tcp rx flags=FIN|ACK "):
+            cur["segments"].append({
+                "step": len(cur["segments"]) + 1,
+                "line": line_no,
+                "dir": "RX",
+                "flags": "FIN|ACK",
+                "state": "CLOSED",
+                "seq": kv.get("seq", "0"),
+                "ack": kv.get("ack", "0"),
+                "len": 0,
+                "total": cur["segments"][-1]["total"] if cur["segments"] else 0,
+                "label": f"收到服务端 FIN|ACK，响应体流结束 → CLOSED",
+                "raw": raw,
+            })
+        elif cur is not None and raw.startswith("net: tcp tx flags=FIN|ACK "):
+            cur["segments"].append({
+                "step": len(cur["segments"]) + 1,
+                "line": line_no,
+                "dir": "TX",
+                "flags": "FIN|ACK",
+                "state": "CLOSED",
+                "seq": kv.get("seq", "0"),
+                "ack": kv.get("ack", "0"),
+                "len": 0,
+                "total": cur["segments"][-1]["total"] if cur["segments"] else 0,
+                "label": f"回发 FIN|ACK (ack={kv.get('ack')}) 完成连接挥手",
+                "raw": raw,
+            })
+        elif cur is not None and raw.startswith("net: http rx "):
+            cur["status"] = int(kv.get("status", 0))
+            cur["header_bytes"] = int(kv.get("header_bytes", 0))
+            cur["body_bytes"] = int(kv.get("body_bytes", 0))
+        elif cur is not None and raw.startswith("sh: http ok "):
+            cur["dest"] = kv.get("dest", "")
+            cur["hash"] = kv.get("hash", "")
+
+    vm_hash = ""
+    pages = "7645 → 7645"
+    for raw in lines:
+        if raw.startswith("console: frame=16 "):
+            vm_hash = kv_pairs(raw).get("hash", "")
+        elif raw.startswith("fs: complete "):
+            p = kv_pairs(raw).get("pages", "7645")
+            pages = f"{p} → {p}"
+
+    return {
+        "source_log": str(log_path.relative_to(ROOT)).replace("\\", "/") if log_path.is_file() else "",
+        "connections": connections,
+        "vm_hash": vm_hash or "d24ada7e",
+        "pages": pages,
+        "log": lines,
+    }
+
+
 def main():
     smp_scenarios = []
     for path, sid, title, subtitle in (
@@ -1066,6 +1214,7 @@ def main():
         "virtio": build_virtio_trace(),
         "net": build_net_trace(),
         "pipeline": build_pipeline_trace(),
+        "tcp_http": build_tcp_http_trace(),
     }
 
     OUTPUT.parent.mkdir(parents=True, exist_ok=True)

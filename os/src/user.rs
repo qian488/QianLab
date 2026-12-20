@@ -245,11 +245,11 @@ impl RemoteSlice {
 
     pub(crate) fn is_off_lock_storage_syscall(&self) -> bool {
         self.syscall()
-            .is_some_and(|(number, _)| matches!(number, 53..=62 | 64..=67))
+            .is_some_and(|(number, _)| matches!(number, 53..=62 | 64..=68))
     }
 
-    /// Execute a VirtIO-Blk or QianFS syscall completely outside the global `RUNTIME` lock.
-    /// Caller must pin and quiesce `user_root` before dropping `RUNTIME`.
+    /// Execute a VirtIO-Blk, QianFS, or VirtIO-Net syscall completely outside the global
+    /// `RUNTIME` lock. Caller must pin and quiesce `user_root` before dropping `RUNTIME`.
     pub(crate) fn execute_off_lock_storage(&self, kernel_root: u64, user_root: u64) -> i64 {
         let (number, arg0) = self
             .syscall()
@@ -261,6 +261,7 @@ impl RemoteSlice {
                 self.frame.registers[SAVED_RSI],
                 self.frame.registers[SAVED_RDX],
                 self.frame.registers[SAVED_R10],
+                self.frame.registers[SAVED_R8],
             ],
             kernel_root,
             user_root,

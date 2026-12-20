@@ -34,11 +34,14 @@ npm start --prefix web
 
 构建后的 `web/dist/player/` 可从静态 HTTPS 或 localhost 打开。WebAssembly 在浏览器内编译和执行游戏，支持 `.qian`、`.qbc` 和 `.qcart`，并附带离线作品目录。首次加载完成后出现「可离线游玩」，随后可断网刷新并导入本地卡带。下载按钮生成可分享的 `.qcart`。 [构建命令](../README.md#分发独立播放器) · [卡带格式](../spec/console.md#卡带清单)
 
-访问 <http://127.0.0.1:5173/web/kernel-lab/>（或静态包 `web/dist/kernel-lab/`）可打开 **QianOS Kernel Lab 交互式内核可视化实验台**。页面内置由 `python os/export_kernel_traces.py` 从真实 QEMU Release 日志与磁盘快照导出的 4 组交互演示：
+访问 <http://127.0.0.1:5173/web/kernel-lab/>（或静态包 `web/dist/kernel-lab/`）可打开 **QianOS Kernel Lab 交互式内核可视化实验台**。页面内置由 `python os/export_kernel_traces.py` 从真实 QEMU Release 日志与磁盘快照导出的 7 组交互演示：
 1. **多核 SMP 与锁拆分泳道**：回放 R15 双核锁外存储、R11/R12 TLB Shootdown IPI/ACK 与同根 COW 竞态，并支持点击「导入 QEMU 日志」实时加载任意本地 `os/target/*/*.log`；
 2. **虚拟内存 · COW · 换页实验台**：单步演示 3 MiB 压力回收与 Swap、fork COW 复制/复用，以及 FIFO vs Clock 策略在 `ABCDEBFB` 序列上的硬件 `A` 位差异；
-3. **QianFS 磁盘热力图与崩溃恢复**：可视化 256 扇区磁盘布局、超级块/日志头 CRC32 校验与 6 阶段断电回放/残缺丢弃，点击任意扇区检视十六进制内容；
-4. **VirtIO-Blk Split-Virtqueue DMA 环路**：交互步进 3 节点描述符链、Available/Used Ring 指针推进与冷重启读回。
+3. **QianFS 磁盘热力图与崩溃恢复**：可视化 256 扇区磁盘布局（含 R17 一级间接块高亮）、超级块/日志头 CRC32 校验与 6 阶段断电回放/残缺丢弃，点击任意扇区检视十六进制内容；
+4. **VirtIO-Blk Split-Virtqueue DMA 环路**：交互步进 3 节点描述符链、Available/Used Ring 指针推进与冷重启读回；
+5. **VirtIO-Net 与网络协议栈**：逐层解剖真实 QEMU 抓包的 Ethernet / ARP / IPv4 / ICMP / UDP 封包；
+6. **QianOS 2.0 全栈端到端流水线**：追踪两轮冷启动（在线拉取 ELF/卡带落盘 → 拔除网卡离线原生执行与 VM 渲染）；
+7. **TCP 状态机与 HTTP/1.0 客户端**：单步演示 RFC 793 三次握手（`CLOSED → SYN_SENT → ESTABLISHED → CLOSED`）、多 MSS `PSH|ACK` 按序重组与 HTTP 200 下载运行闭环。
 
 ## 动手修改像素轨道
 

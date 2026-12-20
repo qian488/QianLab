@@ -57,6 +57,7 @@ import smp_test
 import storage_test
 import swap_in_scheduling_test
 import sync_test
+import tcp_http_test
 import timed_futex_test
 import virtio_blk_test
 import virtio_net_test
@@ -724,6 +725,7 @@ def main():
         "virtio-blk-test": virtio_blk_test,
         "virtio-net-test": virtio_net_test,
         "net-boot-test": net_boot_test,
+        "tcp-http-test": tcp_http_test,
         "qfs-test": qfs_test,
         "smp-qfs-test": smp_qfs_test,
     }
@@ -735,7 +737,7 @@ def main():
                            "pressure-scheduling-test", "swap-in-scheduling-test", "smp-concurrency-test",
                            "smp-performance-test", "smp-scaling-test", "smp-scaling-bench",
                            "smp-locality-test", "smp-locality-bench", "smp-r12-test",
-                           "virtio-blk-test", "virtio-net-test", "net-boot-test", "qfs-test", "smp-qfs-test"}
+                           "virtio-blk-test", "virtio-net-test", "net-boot-test", "tcp-http-test", "qfs-test", "smp-qfs-test"}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["check", "build", "run", "computer", "smoke", "replay", "memory-test",
                                            "native-test", "scheduler-test", "advanced-test", "keyboard-test", "elf-test", "smp-test",

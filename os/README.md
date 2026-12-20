@@ -368,7 +368,7 @@ python os/build.py smp-performance-test --release
 
 结果位于 `os/target/smp-performance/{debug,release}/`，快速验收写入其中的 `smoke/`。打开 `report.md` 查看吞吐 p50、延迟 p50/p95、锁等待和同根重查，并跟随配置链接打开每核事件时间线。用 `summary.json` 查看采样、校验和、时钟偏移和原始事件。同名 `.run.json` 保留启动命令与镜像校验和，可配合串口日志复核单次运行。
 
-## R14–R18 现代内核进阶（高内存引导、VirtIO-Blk/Net、锁外子系统、QianFS v2 与统一 VFS）
+## R14–R20 现代内核进阶（高内存引导、VirtIO-Blk/Net、锁外子系统、QianFS v2、VFS、Shell 与 TCP/HTTP）
 
 ```sh
 rustc --edition=2021 --test os/src/qfs.rs -o /tmp/qian-qfs && /tmp/qian-qfs
@@ -376,6 +376,7 @@ rustc --edition=2021 --test os/src/net.rs -o /tmp/qian-net && /tmp/qian-net
 python os/build.py virtio-blk-test --release
 python os/build.py virtio-net-test --release
 python os/build.py net-boot-test --release
+python os/build.py tcp-http-test --release
 python os/build.py qfs-test --release
 python os/build.py smp-qfs-test --release
 python os/export_kernel_traces.py
@@ -383,7 +384,9 @@ python os/export_kernel_traces.py
 
 - **R14-A 两阶段高内存引导器**：`os/boot.asm` + `os/stage2.asm` 将内核移至 `0x100000..0x1e0000`（896 KiB，1,792 扇区上限），兼顾 2 MiB 以下 >1 MiB DMA 恒等映射堆与既有全部物理页基线（`7648` / `15840` / `224` / `480` / `7646`）。
 - **R14-B Legacy PCI VirtIO-Blk DMA 驱动**：`os/src/virtio_blk.rs` 实现 PCI 枚举、BAR0 I/O、4 KiB 对齐 split virtqueue 环与 4 KiB DMA 中转缓冲，开放 53–56 号系统调用（`SYS_VBLK_INFO`/`READ`/`WRITE`/`FLUSH`），由独立 `VBLK_DEVICE` 锁保护。`virtio-blk-test` 覆盖 PCI 发现、4 KiB DMA 读写刷盘、越界 `-22` 检查与冷重启逐字节校验。
-- **R15 全局 `RUNTIME` 锁拆分深化**：在 `os/src/process/concurrent.rs` 中将 `record_stop` 与首次静默检查合并为单次 `RUNTIME` 持锁（非争用路径持锁往返减半），通过 `smp::address_space::active_mask(root)` 对同根等待做无锁原子自旋，并将 53–62 / 64–67 号存储与网络系统调用在钉住并静默目标 `root` 后完全移出 `RUNTIME` 锁执行。`smp-qfs-test` 在双核并发模式验证两核同时执行锁外 QianFS 写/读/列目录与冷重启持久化。
+- **R15 全局 `RUNTIME` 锁拆分深化**：在 `os/src/process/concurrent.rs` 中将 `record_stop` 与首次静默检查合并为单次 `RUNTIME` 持锁（非争用路径持锁往返减半），通过 `smp::address_space::active_mask(root)` 对同根等待做无锁原子自旋，并将 53–62 / 64–68 号存储与网络系统调用在钉住并静默目标 `root` 后完全移出 `RUNTIME` 锁执行。`smp-qfs-test` 在双核并发模式验证两核同时执行锁外 QianFS 写/读/列目录与冷重启持久化。
 - **R16/R17 QianFS v2 与统一 VFS**：`os/src/qfs.rs` 支持 11 直接块 + 1 一级间接块（单文件上限 `136,704 B`）、小文件全数据 Redo 日志与大文件 `data=ordered` + 元数据 Redo 日志；`os/src/files.rs` 将 `/disk/...` 接入统一 `open/read/write/close` 文件描述符层。`qfs-test` 四轮冷启动覆盖 10 KiB 间接块 VFS 读写与全块回收、已提交日志回放（`seq=99`）与残缺日志丢弃。
 - **R18 Legacy PCI VirtIO-Net 与轻量协议栈**：`os/src/virtio_net.rs`（`0x1af4:0x1000` 双 RX/TX split-virtqueue DMA 驱动）+ `os/src/net.rs`（Ethernet / ARP / IPv4 / ICMP / UDP），开放 64–67 号锁外系统调用（`SYS_NET_INFO`/`PING`/`UDP_SEND`/`UDP_RECV`）。`virtio-net-test` 在 QEMU user-net 下完成真实 ARP 网关解析、ICMP `ping 10.0.2.2` 与宿主机↔Ring-3 双向 UDP 校验。
-- **交互式内核可视化实验台**：运行 `python os/export_kernel_traces.py` 将真实 QEMU 轨迹与磁盘快照导出至 `web/kernel-lab/data/traces.json`，打开 `/web/kernel-lab/` 即可交互式探索 SMP 泳道、虚拟内存/COW/换页、QianFS 256 扇区热力图、VirtIO-Blk DMA 与 VirtIO-Net 封包解剖。
+- **R19 QianOS 2.0 端到端闭环与 `/bin/sh`**：`os/src/process/lifecycle.rs` 支持从 `/disk/...` 直接 `spawn`/`exec` 原生 ELF64；新增 10 KiB 零依赖 Ring-3 交互/脚本化 Shell `os/userland/src/bin/sh.rs`。`net-boot-test` 完成两轮冷启动：首启 UDP 拉取 `native.elf` 与 `comet.qbc` 落盘，次启拔除网卡离线直接 `exec` 原生 ELF 并由 Ring-3 `/bin/vm` 渲染 16 帧（`hash=d24ada7e`）。
+- **R20 内核 TCP 状态机与 HTTP/1.0 客户端**：`os/src/net.rs` 新增 RFC 793 客户端 TCP 状态机（`SYN_SENT → ESTABLISHED → CLOSED`、伪首部校验和、多 MSS `PSH|ACK` 按序重组与 `FIN|ACK` 挥手）及 HTTP/1.0 解析器，开放 68 号锁外系统调用 `SYS_NET_HTTP_GET` 与 `/bin/sh` `http` 命令。`tcp-http-test` 对接真实宿主机 Python `ThreadingHTTPServer`，经 HTTP/1.0 下载 2,048 B 文本与 5,012 B `comet.qbc` 落盘并运行验证。
+- **交互式内核可视化实验台（7 大视图）**：运行 `python os/export_kernel_traces.py` 将真实 QEMU 轨迹与磁盘快照导出至 `web/kernel-lab/data/traces.json`，打开 `/web/kernel-lab/` 即可交互式探索 SMP 泳道、虚拟内存/COW/换页、QianFS 256 扇区热力图、VirtIO-Blk DMA、VirtIO-Net 封包解剖、QianOS 2.0 全栈流水线与 RFC 793 TCP/HTTP 状态机。
