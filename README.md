@@ -88,7 +88,7 @@ python os/build.py run --cartridge examples/lantern.qian --release
 | **内核 TCP/HTTP 服务 (R20–R22)** | RFC 793 客户端/服务端 TCP、多 MSS 分片与重组、HTTP/1.0 客户端、Ring-3 `/bin/httpd`（静态文件 + `/api/status` & `/api/files` JSON）、2-CPU SMP 锁外网络+存储并发 | `python os/build.py tcp-http-test --release` · `httpd-test` · `smp-httpd-test` |
 | **现代 OS 深水区 (R23–R25)** | Order 0–8 Buddy + 256B Slab 分配器、POSIX 信号（`sigaction`/`sigreturn`/Ctrl-C `SIGINT`）、PCI IRQ 硬件中断 VirtIO + 6 槽 `poll()` Socket Reactor、ELF64 `ET_DYN` 动态链接器（共享只读 RX 物理帧） | `python os/build.py buddy-signal-test --release` · `reactor-test` · `dynlink-test` |
 | **自托管编译与优化 (R26–R27)** | `qian-frontend` 全面 `no_std` 化、Ring-3 机内编译器 `/bin/qianc`、`qian native --opt`（SSA+寄存器分配实测 **3.25×** RDTSC 提速）、Kernel Lab 2.0（10 大视图 + SSE 实时 QEMU 桥） | `python os/build.py selfhost-test --release` · `native-opt-test` · `npm run test:e2e --prefix web` |
-| **发行版、硬件跃迁与原生自举 (R28–R31)** | 一体化 QianOS 发行版（含 `POST /api/compile` 浏览器直连 QEMU 编译执行）、IOAPIC + BGA 800×600 线性帧缓冲多窗口合成器、`epoll` + TCP AIMD 滑动窗口、免 NASM/ld 机内原生 ELF64 自举编译器 `/bin/qiancc` | `python os/build.py distro-test --release` · `hw-modern-test` · `bootstrap-test` |
+| **发行版、硬件跃迁与原生自举 (R28–R34)** | 一体化 2-CPU 发行版（`POST /api/compile`）、ACPI RSDP/MADT 动态发现与零依赖 UEFI (OVMF) 引导、IOAPIC + BGA 800×600 双窗合成器、`epoll` + DNS + 多包在途窗口 TCP、ASLR 与 `rlimit` 配额、统一 `qian-codegen`（`rbx`/`r15` 寄存器分配 + 免 NASM/ld 直出 Linux/QianOS ELF64） | `python os/build.py distro-test --release` · `hw-modern-test` · `uefi-test` · `bootstrap-test` · `security-net-test` |
 
 ---
 

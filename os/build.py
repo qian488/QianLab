@@ -51,6 +51,7 @@ import qfs_test
 import reactor_test
 import runtime_disk_test
 import scheduler_test
+import security_net_test
 import selfhost_test
 import shmem_test
 import smp_concurrency_test
@@ -753,6 +754,7 @@ def main():
         "distro-test": distro_test,
         "hw-modern-test": hw_modern_test,
         "bootstrap-test": bootstrap_test,
+        "security-net-test": security_net_test,
         "qfs-test": qfs_test,
         "smp-qfs-test": smp_qfs_test,
     }
@@ -766,7 +768,7 @@ def main():
                            "smp-locality-test", "smp-locality-bench", "smp-r12-test",
                            "virtio-blk-test", "virtio-net-test", "net-boot-test", "tcp-http-test",
                            "httpd-test", "smp-httpd-test", "reactor-test", "dynlink-test",
-                           "selfhost-test", "native-opt-test", "distro-test", "bootstrap-test", "qfs-test", "smp-qfs-test"}
+                           "selfhost-test", "native-opt-test", "distro-test", "bootstrap-test", "security-net-test", "qfs-test", "smp-qfs-test"}
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("action", choices=["check", "build", "run", "computer", "distro", "smoke", "replay", "memory-test",
                                            "native-test", "scheduler-test", "advanced-test", "keyboard-test", "elf-test", "smp-test", "uefi-test",

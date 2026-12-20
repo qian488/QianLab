@@ -10,8 +10,8 @@ use crate::vmem;
 use crate::{buddy, interrupts, net, qfs, screen, speaker, virtio_blk, virtio_net, Serial};
 
 use super::{
-    Context, Outcome, RunState, MAX_PROGRAM_PATH, SAVED_R10, SAVED_R8, SAVED_R9, SAVED_RAX,
-    SAVED_RDI, SAVED_RDX, SAVED_RSI,
+    hardware_random_u64, Context, Outcome, RunState, MAX_PROGRAM_PATH, SAVED_R10, SAVED_R8,
+    SAVED_R9, SAVED_RAX, SAVED_RDI, SAVED_RDX, SAVED_RSI,
 };
 
 pub(crate) struct ProgramPath {
@@ -180,6 +180,15 @@ pub(crate) enum FileCall {
         events: u16,
     },
     HwIoapicLab,
+    SetRlimit {
+        resource: u64,
+        limit: u64,
+    },
+    NetDns {
+        server_ip: u32,
+        server_port: u16,
+        name: ProgramPath,
+    },
     GfxComposite {
         address: u64,
         count: usize,
@@ -835,6 +844,43 @@ pub(super) fn dispatch_syscall(frame: &mut Context, state: &mut RunState) -> boo
                         state.ticks_left,
                     ),
                 );
+            }
+        }
+        85 if state.process_calls => hardware_random_u64(argument) as i64,
+        86 if state.process_calls => {
+            return state.stop_at_syscall(
+                frame,
+                Slice::File(
+                    FileCall::SetRlimit {
+                        resource: argument,
+                        limit: frame.registers[SAVED_RSI],
+                    },
+                    state.ticks_left,
+                ),
+            );
+        }
+        87 if state.process_calls => {
+            let memory = unsafe { &*state.memory };
+            match ProgramPath::read(
+                memory,
+                state.root,
+                frame.registers[SAVED_RDX],
+                frame.registers[SAVED_R10],
+            ) {
+                Ok(name) => {
+                    return state.stop_at_syscall(
+                        frame,
+                        Slice::File(
+                            FileCall::NetDns {
+                                server_ip: argument as u32,
+                                server_port: frame.registers[SAVED_RSI] as u16,
+                                name,
+                            },
+                            state.ticks_left,
+                        ),
+                    );
+                }
+                Err(error) => error,
             }
         }
         _ => -38,

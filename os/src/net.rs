@@ -55,7 +55,6 @@ const BROADCAST_MAC: [u8; 6] = [0xff; 6];
 const EIO: i64 = -5;
 #[cfg(not(test))]
 const EAGAIN: i64 = -11;
-#[cfg(not(test))]
 const EINVAL: i64 = -22;
 #[cfg(not(test))]
 const ETIMEDOUT: i64 = -110;
@@ -1462,18 +1461,35 @@ pub(crate) fn tcp_respond_and_close(resp: &[u8]) -> Result<usize, i64> {
     };
 
     let mut cc = TcpCongestion::new(stack.tcp.as_ref().map(|c| c.snd_una).unwrap_or(0));
-    let mut sent_total = 0usize;
-    for chunk in resp.chunks(TCP_MSS) {
-        let (seg_seq, seg_ack, expected_ack) = {
-            let conn = stack.tcp.as_mut().expect("active server tcp");
-            let s = conn.snd_nxt;
-            conn.snd_nxt = conn.snd_nxt.wrapping_add(chunk.len() as u32);
-            (s, conn.rcv_nxt, conn.snd_nxt)
-        };
-        sent_total += chunk.len();
+    let chunks: Vec<&[u8]> = resp.chunks(TCP_MSS).collect();
+    let mut seq_starts = Vec::with_capacity(chunks.len());
+    let base_seq = stack.tcp.as_ref().expect("active server tcp").snd_nxt;
+    let mut cur_seq = base_seq;
+    for chunk in &chunks {
+        seq_starts.push(cur_seq);
+        cur_seq = cur_seq.wrapping_add(chunk.len() as u32);
+    }
 
-        let mut sent_ok = false;
-        for attempt in 0..3u8 {
+    let mut acked_idx = 0usize;
+    let mut next_idx = 0usize;
+    let mut retries = 0u8;
+    let mut sent_total = 0usize;
+
+    while acked_idx < chunks.len() {
+        // Transmit up to cc.window_segments() MSS segments back-to-back in flight!
+        while next_idx < chunks.len() && (next_idx - acked_idx) < cc.window_segments() {
+            let chunk = chunks[next_idx];
+            let seg_seq = seq_starts[next_idx];
+            let seg_ack = {
+                let conn = stack.tcp.as_mut().expect("active server tcp");
+                let end_seq = seg_seq.wrapping_add(chunk.len() as u32);
+                if (end_seq.wrapping_sub(conn.snd_nxt) as i32) > 0 {
+                    conn.snd_nxt = end_seq;
+                    sent_total += chunk.len();
+                }
+                conn.rcv_nxt
+            };
+            let in_flight = next_idx - acked_idx + 1;
             let ip_id = stack.next_ip_id();
             let frame = build_tcp_frame(
                 local_mac,
@@ -1488,42 +1504,57 @@ pub(crate) fn tcp_respond_and_close(resp: &[u8]) -> Result<usize, i64> {
                 TCP_PSH | TCP_ACK,
                 chunk,
             );
-            if attempt == 0 {
-                writeln!(
-                    Serial,
-                    "net: tcp-srv tx flags=PSH|ACK seq={seg_seq} ack={seg_ack} len={} sent={sent_total}/{} cwnd={}",
-                    chunk.len(),
-                    resp.len(),
-                    cc.cwnd
-                )
-                .ok();
-            }
+            writeln!(
+                Serial,
+                "net: tcp-srv tx flags=PSH|ACK seq={seg_seq} ack={seg_ack} len={} sent={sent_total}/{} in_flight={in_flight} cwnd={}",
+                chunk.len(),
+                resp.len(),
+                cc.cwnd
+            )
+            .ok();
             virtio_net::send_frame(&frame)?;
+            next_idx += 1;
+        }
 
-            let ack_deadline = interrupts::ticks() + 60;
-            while interrupts::ticks() < ack_deadline {
-                drain_rx(&mut stack, local_mac)?;
-                match stack.tcp.as_ref() {
-                    Some(c) if c.state == TcpState::Reset => {
-                        stack.tcp = None;
-                        return Err(EIO);
+        // Wait for peer cumulative ACK advancing past seq_starts[acked_idx] + chunks[acked_idx].len()
+        let prev_acked = acked_idx;
+        let ack_deadline = interrupts::ticks() + 60;
+        while interrupts::ticks() < ack_deadline {
+            drain_rx(&mut stack, local_mac)?;
+            match stack.tcp.as_ref() {
+                Some(c) if c.state == TcpState::Reset => {
+                    stack.tcp = None;
+                    return Err(EIO);
+                }
+                Some(c) => {
+                    let una = c.snd_una;
+                    while acked_idx < next_idx {
+                        let seg_end =
+                            seq_starts[acked_idx].wrapping_add(chunks[acked_idx].len() as u32);
+                        if (una.wrapping_sub(seg_end) as i32) >= 0 {
+                            let _ = cc.on_ack(seg_end);
+                            acked_idx += 1;
+                        } else {
+                            break;
+                        }
                     }
-                    Some(c) if (c.snd_una.wrapping_sub(expected_ack) as i32) >= 0 => {
-                        let _ = cc.on_ack(c.snd_una);
-                        sent_ok = true;
+                    if acked_idx > prev_acked {
+                        retries = 0;
                         break;
                     }
-                    _ => {}
                 }
-                core::hint::spin_loop();
+                None => return Err(EIO),
             }
-            if sent_ok {
-                break;
-            }
+            core::hint::spin_loop();
         }
-        if !sent_ok {
-            stack.tcp = None;
-            return Err(ETIMEDOUT);
+        if acked_idx == prev_acked {
+            retries += 1;
+            if retries >= 3 {
+                stack.tcp = None;
+                return Err(ETIMEDOUT);
+            }
+            // Retransmit unacked window starting from acked_idx
+            next_idx = acked_idx;
         }
     }
 
@@ -1804,6 +1835,110 @@ pub(crate) fn tcp_sock_close(id: usize) -> Result<(), i64> {
     stack.tcp_pool[id] = None;
     writeln!(Serial, "net: sock close id={id}").ok();
     Ok(())
+}
+
+/// Build a minimal RFC 1035 DNS A-record query packet.
+pub(crate) fn build_dns_query(txid: u16, name: &str) -> Result<Vec<u8>, i64> {
+    if name.is_empty() || name.len() > 120 {
+        return Err(EINVAL);
+    }
+    let mut pkt = Vec::with_capacity(32 + name.len());
+    pkt.extend_from_slice(&txid.to_be_bytes());
+    pkt.extend_from_slice(&0x0100u16.to_be_bytes()); // RD=1 standard query
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QDCOUNT=1
+    pkt.extend_from_slice(&[0u8; 6]); // ANCOUNT/NSCOUNT/ARCOUNT = 0
+    for label in name.split('.') {
+        if label.is_empty() || label.len() > 63 {
+            return Err(EINVAL);
+        }
+        pkt.push(label.len() as u8);
+        pkt.extend_from_slice(label.as_bytes());
+    }
+    pkt.push(0); // Root label
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QTYPE = A
+    pkt.extend_from_slice(&1u16.to_be_bytes()); // QCLASS = IN
+    Ok(pkt)
+}
+
+/// Parse an RFC 1035 DNS response and extract the first IPv4 A record.
+pub(crate) fn parse_dns_a_response(txid: u16, pkt: &[u8]) -> Option<[u8; 4]> {
+    if pkt.len() < 12 {
+        return None;
+    }
+    if u16::from_be_bytes([pkt[0], pkt[1]]) != txid {
+        return None;
+    }
+    let flags = u16::from_be_bytes([pkt[2], pkt[3]]);
+    if (flags & 0x8000) == 0 || (flags & 0x000f) != 0 {
+        return None;
+    }
+    let qdcount = u16::from_be_bytes([pkt[4], pkt[5]]);
+    let ancount = u16::from_be_bytes([pkt[6], pkt[7]]);
+    if ancount == 0 {
+        return None;
+    }
+    let mut off = 12usize;
+    for _ in 0..qdcount {
+        off = skip_dns_name(pkt, off)?;
+        off = off.checked_add(4)?;
+        if off > pkt.len() {
+            return None;
+        }
+    }
+    for _ in 0..ancount {
+        off = skip_dns_name(pkt, off)?;
+        if off + 10 > pkt.len() {
+            return None;
+        }
+        let rtype = u16::from_be_bytes([pkt[off], pkt[off + 1]]);
+        let rclass = u16::from_be_bytes([pkt[off + 2], pkt[off + 3]]);
+        let rdlen = usize::from(u16::from_be_bytes([pkt[off + 8], pkt[off + 9]]));
+        off += 10;
+        if off + rdlen > pkt.len() {
+            return None;
+        }
+        if rtype == 1 && rclass == 1 && rdlen == 4 {
+            return Some([pkt[off], pkt[off + 1], pkt[off + 2], pkt[off + 3]]);
+        }
+        off += rdlen;
+    }
+    None
+}
+
+fn skip_dns_name(pkt: &[u8], mut off: usize) -> Option<usize> {
+    let mut steps = 0usize;
+    while off < pkt.len() && steps < 64 {
+        let b = pkt[off];
+        if b == 0 {
+            return Some(off + 1);
+        }
+        if (b & 0xc0) == 0xc0 {
+            return (off + 2 <= pkt.len()).then_some(off + 2);
+        }
+        off = off.checked_add(1 + usize::from(b))?;
+        steps += 1;
+    }
+    None
+}
+
+/// Syscall 87 (`SYS_NET_DNS`): resolve `name` via UDP RFC 1035 DNS A-record query.
+#[cfg(not(test))]
+pub(crate) fn dns_resolve(server_ip_be: u32, server_port: u16, name: &str) -> Result<u32, i64> {
+    let txid = 0x514eu16;
+    let query = build_dns_query(txid, name)?;
+    let port = if server_port == 0 { 53 } else { server_port };
+    let local_port = 53053u16;
+    let _ = udp_send(server_ip_be, local_port, port, &query)?;
+    let mut rx = [0u8; 512];
+    let n = udp_recv(local_port, &mut rx, 250)?;
+    let ip = parse_dns_a_response(txid, &rx[..n]).ok_or(EIO)?;
+    writeln!(
+        Serial,
+        "net: dns resolved name={name} ip={}.{}.{}.{}",
+        ip[0], ip[1], ip[2], ip[3]
+    )
+    .ok();
+    Ok(u32::from_be_bytes(ip))
 }
 
 #[cfg(test)]
@@ -2170,5 +2305,24 @@ mod tests {
         assert_eq!(cc.retransmits, 1);
         assert_eq!(cc.cwnd, cc.ssthresh);
         assert!(cc.cwnd <= TCP_MSS * 5);
+    }
+
+    #[test]
+    fn dns_rfc1035_query_and_a_record_response() {
+        let q = build_dns_query(0x1234, "qianos.lab").unwrap();
+        assert_eq!(&q[0..2], &0x1234u16.to_be_bytes());
+        assert!(q.windows(7).any(|w| w == b"\x06qianos"));
+
+        // Craft matching RFC 1035 A-record reply -> 10.0.2.99
+        let mut resp = q.clone();
+        resp[2] = 0x81; // QR=1, RD=1
+        resp[3] = 0x80; // RA=1, RCODE=0
+        resp[6..8].copy_from_slice(&1u16.to_be_bytes()); // ANCOUNT=1
+                                                         // Answer: compressed pointer 0xc00c -> name, TYPE=A(1), CLASS=IN(1), TTL=60, RDLEN=4, 10.0.2.99
+        resp.extend_from_slice(&[
+            0xc0, 0x0c, 0x00, 0x01, 0x00, 0x01, 0x00, 0x00, 0x00, 0x3c, 0x00, 0x04, 10, 0, 2, 99,
+        ]);
+        assert_eq!(parse_dns_a_response(0x1234, &resp), Some([10, 0, 2, 99]));
+        assert_eq!(parse_dns_a_response(0x9999, &resp), None);
     }
 }

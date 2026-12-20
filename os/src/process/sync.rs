@@ -138,6 +138,28 @@ impl Processes {
     }
 
     pub(super) fn sync_vmem_call(&mut self, memory: &mut Memory, index: usize, call: vmem::Call) {
+        if let vmem::Call::Map(ref mapping) = call {
+            if let Some(limit) = self.slots[index]
+                .as_ref()
+                .expect("mapping caller")
+                .rlimit_pages
+            {
+                let req_pages = mapping.length.div_ceil(4096) as usize;
+                if req_pages > limit {
+                    let pid = self.slots[index].as_ref().expect("mapping caller").pid;
+                    writeln!(
+                        Serial,
+                        "rlimit: enomem pid={pid} req_pages={req_pages} limit={limit}"
+                    )
+                    .ok();
+                    self.slots[index]
+                        .as_mut()
+                        .expect("mapping caller")
+                        .reply(super::ENOMEM);
+                    return;
+                }
+            }
+        }
         if let vmem::Call::Unmap { address, .. } = call {
             if self.mapping_has_local_mutex_owner(index, address) {
                 self.slots[index]

@@ -92,6 +92,7 @@ jobs:
       - run: rustc --edition=2021 --test os/src/qfs.rs -o /tmp/qian-qfs && /tmp/qian-qfs
       - run: rustc --edition=2021 --test os/src/net.rs -o /tmp/qian-net && /tmp/qian-net
       - run: rustc --edition=2021 --test os/src/buddy.rs -o /tmp/qian-buddy && /tmp/qian-buddy
+      - run: rustc --edition=2021 --test os/src/acpi.rs -o /tmp/qian-acpi && /tmp/qian-acpi
       - run: python os/build.py memory-test
       - run: python os/build.py memory-test --release
       - run: python os/build.py native-test
@@ -176,18 +177,22 @@ jobs:
       - uses: actions/checkout@v4
       - uses: dtolnay/rust-toolchain@stable
         with:
-          targets: x86_64-unknown-none
-          components: llvm-tools
+          targets: x86_64-unknown-none, x86_64-unknown-uefi
+          components: rustfmt, clippy, llvm-tools
       - uses: actions/setup-python@v5
         with:
           python-version: '3.12'
-      - name: Install NASM and QEMU
+      - name: Install NASM, OVMF, and QEMU
         run: |
           sudo apt-get update
-          sudo apt-get install -y --no-install-recommends nasm qemu-system-x86 gcc binutils
-      - name: Run QianOS 1.0/2.0 & R14-R31 modern subsystem suites
+          sudo apt-get install -y --no-install-recommends nasm qemu-system-x86 ovmf gcc binutils
+      - run: cargo fmt --manifest-path os/uefi-boot/Cargo.toml -- --check
+      - run: cargo clippy --manifest-path os/uefi-boot/Cargo.toml --target x86_64-unknown-uefi --target-dir os/target/uefi -- -D warnings
+      - run: python os/build.py uefi-test
+      - run: python os/build.py uefi-test --release
+      - name: Run QianOS 1.0/2.0 & R14-R34 modern subsystem suites
         run: |
-          for lab in computer virtio-blk virtio-net net-boot tcp-http httpd smp-httpd qfs smp-qfs buddy-signal reactor dynlink selfhost native-opt distro hw-modern bootstrap; do
+          for lab in computer virtio-blk virtio-net net-boot tcp-http httpd smp-httpd qfs smp-qfs buddy-signal reactor dynlink selfhost native-opt distro hw-modern bootstrap security-net; do
             python os/build.py "${lab}-test"
             python os/build.py "${lab}-test" --release
           done
@@ -224,6 +229,8 @@ jobs:
             os/target/distro/
             os/target/hw-modern/
             os/target/bootstrap/
+            os/target/security-net/
+            os/target/uefi/
             os/target/replay/
             target/lantern.qbc
           if-no-files-found: ignore

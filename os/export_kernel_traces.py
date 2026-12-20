@@ -1333,9 +1333,13 @@ def build_modern_milestones():
     selfhost_lines = read_lines("selfhost/release/serial.log")
     hw_lines = read_lines("hw-modern/release/serial.log")
     boot_lines = read_lines("bootstrap/release/serial.log")
+    uefi_lines = read_lines("uefi/release/serial.log")
+    sec_lines = read_lines("security-net/release/serial.log")
     ioapic_line = next((l for l in hw_lines if l.startswith("ioapic: routed ")), "")
     lfb_line = next((l for l in hw_lines if l.startswith("lfb: bga ")), "")
     qiancc_line = next((l for l in boot_lines if l.startswith("qiancc: native-elf ")), "")
+    uefi_acpi = next((l for l in uefi_lines if l.startswith("uefi: acpi ")), "")
+    dns_line = next((l for l in sec_lines if l.startswith("net: dns resolved ")), "")
     bench_path = OS_TARGET / "native-opt" / "release" / "bench.json"
     native_bench = json.loads(bench_path.read_text(encoding="utf-8")) if bench_path.is_file() else {
         "expected_result": 2204327,
@@ -1427,11 +1431,25 @@ def build_modern_milestones():
             "pages": "7648 → 7648",
         },
         {
-            "tag": "R31 · 原生自举",
-            "title": "免 NASM/ld 机内原生编译器 /bin/qiancc",
-            "metrics": qiancc_line or "native-elf folded=3 text=455 elf=4551 -> output=2204327",
-            "detail": "no_std x86-64 直接机器码编码器 + 静态 ELF64 生成器；在 QianOS 内将源码直接编译为 4,551 B 原生 ELF64 并立即 Ring-3 exec 输出 2204327。",
+            "tag": "R31–R32 · 统一原生后端",
+            "title": "RegAlloc /bin/qiancc & 免 NASM Linux/QianOS ELF64",
+            "metrics": qiancc_line or "native-elf folded=3 regs=3 text=421 elf=4517 -> output=2204327",
+            "detail": "no_std qian-codegen 统一 rbx/r15 线性扫描寄存器分配与双目标 ELF64 直出；机内 /bin/qiancc 输出 421 B 机器码执行 2204327，CLI --emit-elf 可直出原生 Linux 可执行文件。",
             "pages": "7645 → 7645",
+        },
+        {
+            "tag": "R33 · 现代固件",
+            "title": "ACPI RSDP/MADT & UEFI (OVMF) 引导",
+            "metrics": uefi_acpi or "uefi: acpi lapic=0xfee00000 ioapic=0xfec00000 pit_gsi=2 cpus=2",
+            "detail": "告别硬编码地址：内核动态解析 ACPI RSDP/RSDT/MADT；零依赖 64 位 UEFI Bootloader 在 Tianocore OVMF 实测 1280×800 GOP 帧缓冲、ACPI 2.0 XSDT 与 ExitBootServices。",
+            "pages": "OVMF 2-CPU",
+        },
+        {
+            "tag": "R34 · 安全与网络",
+            "title": "ASLR · rlimit · RFC 1035 DNS · 窗口 TCP",
+            "metrics": f"{dns_line or 'net: dns resolved name=qianos.lab ip=10.0.2.99'} · sigxcpu=152 · in_flight>=2",
+            "detail": "硬件 RDTSC+SplitMix64 ASLR 随机化 dlopen 基址；RLIMIT_AS 拒绝越界映射、RLIMIT_CPU 触发 SIGXCPU(152)；UDP DNS 解析与多包在途滑动窗口 TCP。",
+            "pages": "7648 → 7648",
         },
     ]
 

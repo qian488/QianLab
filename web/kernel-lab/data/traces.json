@@ -9997,7 +9997,7 @@
         {
           "id": 1,
           "port": 8080,
-          "src": "10.0.2.2:56287",
+          "src": "10.0.2.2:53809",
           "dst": "10.0.2.15:8080",
           "method": "GET",
           "path": "/",
@@ -10026,8 +10026,8 @@
               "state": "SYN_RCVD",
               "sent": 0,
               "total": 0,
-              "label": "收到宿主机客户端 SYN (10.0.2.2:56287 seq=64001) → SYN_RCVD",
-              "raw": "net: tcp-srv rx flags=SYN seq=64001 src=10.0.2.2:56287 dst=10.0.2.15:8080 state=SYN_RCVD"
+              "label": "收到宿主机客户端 SYN (10.0.2.2:53809 seq=64001) → SYN_RCVD",
+              "raw": "net: tcp-srv rx flags=SYN seq=64001 src=10.0.2.2:53809 dst=10.0.2.15:8080 state=SYN_RCVD"
             },
             {
               "step": 3,
@@ -10082,7 +10082,7 @@
               "sent": 368,
               "total": 368,
               "label": "MSS 分片发送 +368 B（累计 368/368 B，等待对端 ACK）",
-              "raw": "net: tcp-srv tx flags=PSH|ACK seq=1900979217 ack=64121 len=368 sent=368/368"
+              "raw": "net: tcp-srv tx flags=PSH|ACK seq=1900979217 ack=64121 len=368 sent=368/368 in_flight=1 cwnd=2880"
             },
             {
               "step": 8,
@@ -10099,16 +10099,27 @@
               "step": 9,
               "line": 27,
               "dir": "RX",
+              "flags": "ACK",
+              "state": "FIN_WAIT_2",
+              "sent": 368,
+              "total": 368,
+              "label": "收到对端 ACK (ack=1900979586) → FIN_WAIT_2",
+              "raw": "net: tcp-srv rx flags=ACK seq=64121 ack=1900979586 state=FIN_WAIT_2"
+            },
+            {
+              "step": 10,
+              "line": 28,
+              "dir": "RX",
               "flags": "FIN|ACK",
               "state": "CLOSED",
               "sent": 368,
               "total": 368,
               "label": "收到对端 FIN|ACK (seq=64121) → CLOSED",
-              "raw": "net: tcp-srv rx flags=FIN|ACK seq=64121 ack=1900979585 state=CLOSED"
+              "raw": "net: tcp-srv rx flags=FIN|ACK seq=64121 ack=1900979586 state=CLOSED"
             },
             {
-              "step": 10,
-              "line": 28,
+              "step": 11,
+              "line": 29,
               "dir": "TX",
               "flags": "ACK",
               "state": "CLOSED",
@@ -10122,7 +10133,7 @@
         {
           "id": 2,
           "port": 8080,
-          "src": "10.0.2.2:56288",
+          "src": "10.0.2.2:53810",
           "dst": "10.0.2.15:8080",
           "method": "GET",
           "path": "/comet.qbc",
@@ -10134,7 +10145,7 @@
           "segments": [
             {
               "step": 1,
-              "line": 30,
+              "line": 31,
               "dir": "SYS",
               "flags": "LISTEN",
               "state": "LISTEN",
@@ -10145,18 +10156,18 @@
             },
             {
               "step": 2,
-              "line": 31,
+              "line": 32,
               "dir": "RX",
               "flags": "SYN",
               "state": "SYN_RCVD",
               "sent": 0,
               "total": 0,
-              "label": "收到宿主机客户端 SYN (10.0.2.2:56288 seq=128001) → SYN_RCVD",
-              "raw": "net: tcp-srv rx flags=SYN seq=128001 src=10.0.2.2:56288 dst=10.0.2.15:8080 state=SYN_RCVD"
+              "label": "收到宿主机客户端 SYN (10.0.2.2:53810 seq=128001) → SYN_RCVD",
+              "raw": "net: tcp-srv rx flags=SYN seq=128001 src=10.0.2.2:53810 dst=10.0.2.15:8080 state=SYN_RCVD"
             },
             {
               "step": 3,
-              "line": 32,
+              "line": 33,
               "dir": "TX",
               "flags": "SYN|ACK",
               "state": "SYN_RCVD",
@@ -10167,7 +10178,7 @@
             },
             {
               "step": 4,
-              "line": 33,
+              "line": 34,
               "dir": "RX",
               "flags": "ACK",
               "state": "ESTABLISHED",
@@ -10178,7 +10189,7 @@
             },
             {
               "step": 5,
-              "line": 34,
+              "line": 35,
               "dir": "RX",
               "flags": "PSH|ACK",
               "state": "ESTABLISHED",
@@ -10189,7 +10200,7 @@
             },
             {
               "step": 6,
-              "line": 35,
+              "line": 36,
               "dir": "TX",
               "flags": "ACK",
               "state": "ESTABLISHED",
@@ -10200,51 +10211,51 @@
             },
             {
               "step": 7,
-              "line": 36,
+              "line": 37,
               "dir": "TX",
               "flags": "PSH|ACK",
               "state": "ESTABLISHED",
               "sent": 1440,
               "total": 5138,
               "label": "MSS 分片发送 +1440 B（累计 1440/5138 B，等待对端 ACK）",
-              "raw": "net: tcp-srv tx flags=PSH|ACK seq=1900979218 ack=128130 len=1440 sent=1440/5138"
+              "raw": "net: tcp-srv tx flags=PSH|ACK seq=1900979218 ack=128130 len=1440 sent=1440/5138 in_flight=1 cwnd=2880"
             },
             {
               "step": 8,
-              "line": 37,
+              "line": 38,
               "dir": "TX",
               "flags": "PSH|ACK",
               "state": "ESTABLISHED",
               "sent": 2880,
               "total": 5138,
               "label": "MSS 分片发送 +1440 B（累计 2880/5138 B，等待对端 ACK）",
-              "raw": "net: tcp-srv tx flags=PSH|ACK seq=1900980658 ack=128130 len=1440 sent=2880/5138"
+              "raw": "net: tcp-srv tx flags=PSH|ACK seq=1900980658 ack=128130 len=1440 sent=2880/5138 in_flight=2 cwnd=2880"
             },
             {
               "step": 9,
-              "line": 38,
+              "line": 39,
               "dir": "TX",
               "flags": "PSH|ACK",
               "state": "ESTABLISHED",
               "sent": 4320,
               "total": 5138,
               "label": "MSS 分片发送 +1440 B（累计 4320/5138 B，等待对端 ACK）",
-              "raw": "net: tcp-srv tx flags=PSH|ACK seq=1900982098 ack=128130 len=1440 sent=4320/5138"
+              "raw": "net: tcp-srv tx flags=PSH|ACK seq=1900982098 ack=128130 len=1440 sent=4320/5138 in_flight=1 cwnd=5760"
             },
             {
               "step": 10,
-              "line": 39,
+              "line": 40,
               "dir": "TX",
               "flags": "PSH|ACK",
               "state": "ESTABLISHED",
               "sent": 5138,
               "total": 5138,
               "label": "MSS 分片发送 +818 B（累计 5138/5138 B，等待对端 ACK）",
-              "raw": "net: tcp-srv tx flags=PSH|ACK seq=1900983538 ack=128130 len=818 sent=5138/5138"
+              "raw": "net: tcp-srv tx flags=PSH|ACK seq=1900983538 ack=128130 len=818 sent=5138/5138 in_flight=2 cwnd=5760"
             },
             {
               "step": 11,
-              "line": 40,
+              "line": 41,
               "dir": "TX",
               "flags": "FIN|ACK",
               "state": "FIN_WAIT_1",
@@ -10255,7 +10266,7 @@
             },
             {
               "step": 12,
-              "line": 41,
+              "line": 42,
               "dir": "RX",
               "flags": "FIN|ACK",
               "state": "CLOSED",
@@ -10266,7 +10277,7 @@
             },
             {
               "step": 13,
-              "line": 42,
+              "line": 43,
               "dir": "TX",
               "flags": "ACK",
               "state": "CLOSED",
@@ -10280,7 +10291,7 @@
         {
           "id": 3,
           "port": 8080,
-          "src": "10.0.2.2:56290",
+          "src": "10.0.2.2:53819",
           "dst": "10.0.2.15:8080",
           "method": "GET",
           "path": "/missing.txt",
@@ -10292,7 +10303,7 @@
           "segments": [
             {
               "step": 1,
-              "line": 44,
+              "line": 45,
               "dir": "SYS",
               "flags": "LISTEN",
               "state": "LISTEN",
@@ -10303,18 +10314,18 @@
             },
             {
               "step": 2,
-              "line": 45,
+              "line": 46,
               "dir": "RX",
               "flags": "SYN",
               "state": "SYN_RCVD",
               "sent": 0,
               "total": 0,
-              "label": "收到宿主机客户端 SYN (10.0.2.2:56290 seq=960001) → SYN_RCVD",
-              "raw": "net: tcp-srv rx flags=SYN seq=960001 src=10.0.2.2:56290 dst=10.0.2.15:8080 state=SYN_RCVD"
+              "label": "收到宿主机客户端 SYN (10.0.2.2:53819 seq=960001) → SYN_RCVD",
+              "raw": "net: tcp-srv rx flags=SYN seq=960001 src=10.0.2.2:53819 dst=10.0.2.15:8080 state=SYN_RCVD"
             },
             {
               "step": 3,
-              "line": 46,
+              "line": 47,
               "dir": "TX",
               "flags": "SYN|ACK",
               "state": "SYN_RCVD",
@@ -10325,7 +10336,7 @@
             },
             {
               "step": 4,
-              "line": 47,
+              "line": 48,
               "dir": "RX",
               "flags": "ACK",
               "state": "ESTABLISHED",
@@ -10336,7 +10347,7 @@
             },
             {
               "step": 5,
-              "line": 48,
+              "line": 49,
               "dir": "RX",
               "flags": "PSH|ACK",
               "state": "ESTABLISHED",
@@ -10347,7 +10358,7 @@
             },
             {
               "step": 6,
-              "line": 49,
+              "line": 50,
               "dir": "TX",
               "flags": "ACK",
               "state": "ESTABLISHED",
@@ -10358,18 +10369,18 @@
             },
             {
               "step": 7,
-              "line": 50,
+              "line": 51,
               "dir": "TX",
               "flags": "PSH|ACK",
               "state": "ESTABLISHED",
               "sent": 162,
               "total": 162,
               "label": "MSS 分片发送 +162 B（累计 162/162 B，等待对端 ACK）",
-              "raw": "net: tcp-srv tx flags=PSH|ACK seq=1900979219 ack=960132 len=162 sent=162/162"
+              "raw": "net: tcp-srv tx flags=PSH|ACK seq=1900979219 ack=960132 len=162 sent=162/162 in_flight=1 cwnd=2880"
             },
             {
               "step": 8,
-              "line": 51,
+              "line": 52,
               "dir": "TX",
               "flags": "FIN|ACK",
               "state": "FIN_WAIT_1",
@@ -10380,17 +10391,6 @@
             },
             {
               "step": 9,
-              "line": 52,
-              "dir": "RX",
-              "flags": "ACK",
-              "state": "FIN_WAIT_2",
-              "sent": 162,
-              "total": 162,
-              "label": "收到对端 ACK (ack=1900979382) → FIN_WAIT_2",
-              "raw": "net: tcp-srv rx flags=ACK seq=960132 ack=1900979382 state=FIN_WAIT_2"
-            },
-            {
-              "step": 10,
               "line": 53,
               "dir": "RX",
               "flags": "FIN|ACK",
@@ -10398,10 +10398,10 @@
               "sent": 162,
               "total": 162,
               "label": "收到对端 FIN|ACK (seq=960132) → CLOSED",
-              "raw": "net: tcp-srv rx flags=FIN|ACK seq=960132 ack=1900979382 state=CLOSED"
+              "raw": "net: tcp-srv rx flags=FIN|ACK seq=960132 ack=1900979381 state=CLOSED"
             },
             {
-              "step": 11,
+              "step": 10,
               "line": 54,
               "dir": "TX",
               "flags": "ACK",
@@ -10426,49 +10426,49 @@
         "sh: cp src=/www/index.html dest=/disk/www/index.html bytes=243",
         "sh: cp src=/www/comet.qbc dest=/disk/www/comet.qbc bytes=5012",
         "process: fork parent=1 pid=2 shared=20 pages-before=7620 pages-after=7615",
-        "exception: vector=14 error=0x7 rip=0x40005033 cr2=0x40010dc0",
+        "exception: vector=14 error=0x7 rip=0x4000507c cr2=0x40010dc0",
         "cow: write pid=2 address=0x40010000 mode=copy pages-before=7615 pages-after=7614",
-        "exception: vector=14 error=0x7 rip=0x40005024 cr2=0x40010dc0",
+        "exception: vector=14 error=0x7 rip=0x4000506d cr2=0x40010dc0",
         "cow: write pid=1 address=0x40010000 mode=reuse pages-before=7614 pages-after=7614",
-        "process: exec pid=2 path=/bin/httpd argc=2 old-root=0x219000 new-root=0x21f000 pages-before=7614 pages-after=7592",
+        "process: exec pid=2 path=/bin/httpd argc=2 old-root=0x219000 new-root=0x21f000 pages-before=7614 pages-after=7591",
         "process: wait parent=1 pid=2 blocked",
         "virtio-net: pci slot=4 fn=0 io=0xc080 rxq=256 txq=256 mac=52:54:00:12:34:56",
         "httpd: listening port=8080 root=/disk/www max=3",
         "net: tcp-srv listen port=8080 state=LISTEN",
-        "net: tcp-srv rx flags=SYN seq=64001 src=10.0.2.2:56287 dst=10.0.2.15:8080 state=SYN_RCVD",
+        "net: tcp-srv rx flags=SYN seq=64001 src=10.0.2.2:53809 dst=10.0.2.15:8080 state=SYN_RCVD",
         "net: tcp-srv tx flags=SYN|ACK seq=1900979216 ack=64002 state=SYN_RCVD",
         "net: tcp-srv rx flags=ACK seq=64002 ack=1900979217 state=ESTABLISHED",
         "net: tcp-srv rx flags=PSH|ACK seq=64002 ack=1900979217 len=119 total=119",
         "net: tcp-srv tx flags=ACK seq=1900979217 ack=64121 len=0 state=ESTABLISHED",
-        "net: tcp-srv tx flags=PSH|ACK seq=1900979217 ack=64121 len=368 sent=368/368",
+        "net: tcp-srv tx flags=PSH|ACK seq=1900979217 ack=64121 len=368 sent=368/368 in_flight=1 cwnd=2880",
         "net: tcp-srv tx flags=FIN|ACK seq=1900979585 ack=64121 state=FIN_WAIT_1",
-        "net: tcp-srv rx flags=FIN|ACK seq=64121 ack=1900979585 state=CLOSED",
+        "net: tcp-srv rx flags=ACK seq=64121 ack=1900979586 state=FIN_WAIT_2",
+        "net: tcp-srv rx flags=FIN|ACK seq=64121 ack=1900979586 state=CLOSED",
         "net: tcp-srv tx flags=ACK seq=1900979586 ack=64122 len=0 state=CLOSED",
         "httpd: served req=1 method=GET path=/ status=200 body=243 hash=69572685",
         "net: tcp-srv listen port=8080 state=LISTEN",
-        "net: tcp-srv rx flags=SYN seq=128001 src=10.0.2.2:56288 dst=10.0.2.15:8080 state=SYN_RCVD",
+        "net: tcp-srv rx flags=SYN seq=128001 src=10.0.2.2:53810 dst=10.0.2.15:8080 state=SYN_RCVD",
         "net: tcp-srv tx flags=SYN|ACK seq=1900979217 ack=128002 state=SYN_RCVD",
         "net: tcp-srv rx flags=ACK seq=128002 ack=1900979218 state=ESTABLISHED",
         "net: tcp-srv rx flags=PSH|ACK seq=128002 ack=1900979218 len=128 total=128",
         "net: tcp-srv tx flags=ACK seq=1900979218 ack=128130 len=0 state=ESTABLISHED",
-        "net: tcp-srv tx flags=PSH|ACK seq=1900979218 ack=128130 len=1440 sent=1440/5138",
-        "net: tcp-srv tx flags=PSH|ACK seq=1900980658 ack=128130 len=1440 sent=2880/5138",
-        "net: tcp-srv tx flags=PSH|ACK seq=1900982098 ack=128130 len=1440 sent=4320/5138",
-        "net: tcp-srv tx flags=PSH|ACK seq=1900983538 ack=128130 len=818 sent=5138/5138",
+        "net: tcp-srv tx flags=PSH|ACK seq=1900979218 ack=128130 len=1440 sent=1440/5138 in_flight=1 cwnd=2880",
+        "net: tcp-srv tx flags=PSH|ACK seq=1900980658 ack=128130 len=1440 sent=2880/5138 in_flight=2 cwnd=2880",
+        "net: tcp-srv tx flags=PSH|ACK seq=1900982098 ack=128130 len=1440 sent=4320/5138 in_flight=1 cwnd=5760",
+        "net: tcp-srv tx flags=PSH|ACK seq=1900983538 ack=128130 len=818 sent=5138/5138 in_flight=2 cwnd=5760",
         "net: tcp-srv tx flags=FIN|ACK seq=1900984356 ack=128130 state=FIN_WAIT_1",
         "net: tcp-srv rx flags=FIN|ACK seq=128130 ack=1900984356 state=CLOSED",
         "net: tcp-srv tx flags=ACK seq=1900984357 ack=128131 len=0 state=CLOSED",
         "httpd: served req=2 method=GET path=/comet.qbc status=200 body=5012 hash=59217b5a",
         "net: tcp-srv listen port=8080 state=LISTEN",
-        "net: tcp-srv rx flags=SYN seq=960001 src=10.0.2.2:56290 dst=10.0.2.15:8080 state=SYN_RCVD",
+        "net: tcp-srv rx flags=SYN seq=960001 src=10.0.2.2:53819 dst=10.0.2.15:8080 state=SYN_RCVD",
         "net: tcp-srv tx flags=SYN|ACK seq=1900979218 ack=960002 state=SYN_RCVD",
         "net: tcp-srv rx flags=ACK seq=960002 ack=1900979219 state=ESTABLISHED",
         "net: tcp-srv rx flags=PSH|ACK seq=960002 ack=1900979219 len=130 total=130",
         "net: tcp-srv tx flags=ACK seq=1900979219 ack=960132 len=0 state=ESTABLISHED",
-        "net: tcp-srv tx flags=PSH|ACK seq=1900979219 ack=960132 len=162 sent=162/162",
+        "net: tcp-srv tx flags=PSH|ACK seq=1900979219 ack=960132 len=162 sent=162/162 in_flight=1 cwnd=2880",
         "net: tcp-srv tx flags=FIN|ACK seq=1900979381 ack=960132 state=FIN_WAIT_1",
-        "net: tcp-srv rx flags=ACK seq=960132 ack=1900979382 state=FIN_WAIT_2",
-        "net: tcp-srv rx flags=FIN|ACK seq=960132 ack=1900979382 state=CLOSED",
+        "net: tcp-srv rx flags=FIN|ACK seq=960132 ack=1900979381 state=CLOSED",
         "net: tcp-srv tx flags=ACK seq=1900979382 ack=960133 len=0 state=CLOSED",
         "httpd: served req=3 method=GET path=/missing.txt status=404 body=30 hash=1de1b646",
         "httpd: shutdown served=3",
@@ -11307,11 +11307,25 @@
         "pages": "7648 → 7648"
       },
       {
-        "tag": "R31 · 原生自举",
-        "title": "免 NASM/ld 机内原生编译器 /bin/qiancc",
-        "metrics": "qiancc: native-elf src=/disk/src/bench.qian dst=/disk/bin/bench.elf folded=3 text=455 elf=4551",
-        "detail": "no_std x86-64 直接机器码编码器 + 静态 ELF64 生成器；在 QianOS 内将源码直接编译为 4,551 B 原生 ELF64 并立即 Ring-3 exec 输出 2204327。",
+        "tag": "R31–R32 · 统一原生后端",
+        "title": "RegAlloc /bin/qiancc & 免 NASM Linux/QianOS ELF64",
+        "metrics": "qiancc: native-elf src=/disk/src/bench.qian dst=/disk/bin/bench.elf folded=3 regs=3 text=421 elf=4517",
+        "detail": "no_std qian-codegen 统一 rbx/r15 线性扫描寄存器分配与双目标 ELF64 直出；机内 /bin/qiancc 输出 421 B 机器码执行 2204327，CLI --emit-elf 可直出原生 Linux 可执行文件。",
         "pages": "7645 → 7645"
+      },
+      {
+        "tag": "R33 · 现代固件",
+        "title": "ACPI RSDP/MADT & UEFI (OVMF) 引导",
+        "metrics": "uefi: acpi rsdp=0x377e014 sdt=0x377d0e8 lapic=0xfee00000 ioapic=0xfec00000 id=0 pit_gsi=2 cpus=2",
+        "detail": "告别硬编码地址：内核动态解析 ACPI RSDP/RSDT/MADT；零依赖 64 位 UEFI Bootloader 在 Tianocore OVMF 实测 1280×800 GOP 帧缓冲、ACPI 2.0 XSDT 与 ExitBootServices。",
+        "pages": "OVMF 2-CPU"
+      },
+      {
+        "tag": "R34 · 安全与网络",
+        "title": "ASLR · rlimit · RFC 1035 DNS · 窗口 TCP",
+        "metrics": "net: dns resolved name=qianos.lab ip=10.0.2.99 · sigxcpu=152 · in_flight>=2",
+        "detail": "硬件 RDTSC+SplitMix64 ASLR 随机化 dlopen 基址；RLIMIT_AS 拒绝越界映射、RLIMIT_CPU 触发 SIGXCPU(152)；UDP DNS 解析与多包在途滑动窗口 TCP。",
+        "pages": "7648 → 7648"
       }
     ],
     "buddy_log": [

@@ -22,6 +22,25 @@ mod abi;
 use abi::dispatch_syscall;
 pub(crate) use abi::{FileCall, PollFd, PollRequest, SignalCall, Slice, SyncCall, MAX_POLL_FDS};
 
+static RNG_SEQ: core::sync::atomic::AtomicU64 = core::sync::atomic::AtomicU64::new(1);
+
+/// Mix hardware `RDTSC`, monotonic sequence, and caller salt via SplitMix64 for ASLR & `SYS_GETRANDOM`.
+pub(crate) fn hardware_random_u64(salt: u64) -> u64 {
+    let lo: u32;
+    let hi: u32;
+    unsafe {
+        asm!("rdtsc", out("eax") lo, out("edx") hi, options(nomem, nostack));
+    }
+    let tsc = (u64::from(hi) << 32) | u64::from(lo);
+    let seq = RNG_SEQ.fetch_add(1, Ordering::Relaxed);
+    let mut z = tsc
+        .wrapping_add(seq.wrapping_mul(0x9e37_79b9_7f4a_7c15))
+        .wrapping_add(salt.wrapping_mul(0xbf58_476d_1ce4_e5b9));
+    z = (z ^ (z >> 30)).wrapping_mul(0xbf58_476d_1ce4_e5b9);
+    z = (z ^ (z >> 27)).wrapping_mul(0x94d0_49bb_1331_11eb);
+    z ^ (z >> 31)
+}
+
 global_asm!(
     include_str!("user.S"),
     return_stack = const core::mem::offset_of!(CpuEntry, return_stack),

@@ -213,6 +213,9 @@ struct Process {
     task: Option<Task>,
     signals: SignalState,
     loaded_libs: [Option<LoadedLib>; 2],
+    rlimit_pages: Option<usize>,
+    rlimit_cpu_ticks: Option<u64>,
+    cpu_ticks_used: u64,
     file_page_retries: u8,
     scheduling: sync::Scheduling,
     #[cfg(smp_performance_lab)]
@@ -515,6 +518,9 @@ impl Process {
             task: Some(task),
             signals: SignalState::new(),
             loaded_libs: [None; 2],
+            rlimit_pages: None,
+            rlimit_cpu_ticks: None,
+            cpu_ticks_used: 0,
             file_page_retries: 0,
             scheduling: sync::Scheduling::default(),
             #[cfg(smp_performance_lab)]
@@ -1103,6 +1109,18 @@ impl Processes {
     fn charge_slice(&mut self, index: usize, elapsed: u64) {
         let process = self.slots[index].as_mut().expect("ready process");
         process.scheduling.charge(elapsed);
+        process.cpu_ticks_used = process.cpu_ticks_used.saturating_add(elapsed);
+        if let Some(limit) = process.rlimit_cpu_ticks {
+            if process.cpu_ticks_used >= limit {
+                writeln!(
+                    Serial,
+                    "rlimit: sigxcpu pid={} ticks={} limit={limit}",
+                    process.pid, process.cpu_ticks_used
+                )
+                .ok();
+                process.signals.raise(24); // SIGXCPU -> exit 152
+            }
+        }
         self.synchronization.measure(index, process.pid, elapsed);
     }
 
@@ -1167,6 +1185,26 @@ impl Processes {
                 .files
                 .epoll_ctl(task.files(), epfd, op, target_fd, events),
             FileCall::HwIoapicLab => crate::ioapic::run_lab(memory),
+            FileCall::SetRlimit { resource, limit } => match resource {
+                0 => {
+                    process.rlimit_pages = (limit > 0).then_some(limit as usize);
+                    writeln!(Serial, "rlimit: set pid={} as_pages={limit}", process.pid).ok();
+                    0
+                }
+                1 => {
+                    process.rlimit_cpu_ticks = (limit > 0).then_some(limit);
+                    writeln!(Serial, "rlimit: set pid={} cpu_ticks={limit}", process.pid).ok();
+                    0
+                }
+                _ => EINVAL,
+            },
+            FileCall::NetDns {
+                server_ip,
+                server_port,
+                name,
+            } => crate::net::dns_resolve(server_ip, server_port, name.as_str())
+                .map(i64::from)
+                .unwrap_or_else(|e| e),
             FileCall::GfxComposite { address, count } => {
                 let sz = core::mem::size_of::<crate::lfb::WindowSpec>();
                 let mut raw = alloc::vec![0u8; count * sz];
@@ -1238,6 +1276,30 @@ impl Processes {
 
     fn dlopen(&mut self, memory: &mut Memory, index: usize, path: &str, base: u64) -> i64 {
         use crate::elf::{SharedObject, R_X86_64_GLOB_DAT, R_X86_64_JUMP_SLOT, R_X86_64_RELATIVE};
+        let pid = self.slots[index].as_ref().expect("dlopen caller").pid;
+        let base = if base == 0 {
+            let mut chosen = 0x5000_0000u64;
+            for attempt in 0..16u64 {
+                let rnd = crate::user::hardware_random_u64(pid.wrapping_add(attempt));
+                let slot = rnd % 3840; // 3840 * 64 KiB = 240 MiB ASLR window in 0x5000_0000..0x5F00_0000
+                let cand = 0x5000_0000u64 + slot * 0x10000;
+                let collides = self.slots[index]
+                    .as_ref()
+                    .expect("dlopen caller")
+                    .loaded_libs
+                    .iter()
+                    .flatten()
+                    .any(|lib| lib.base == cand);
+                if !collides {
+                    chosen = cand;
+                    break;
+                }
+            }
+            writeln!(Serial, "aslr: dlopen pid={pid} base={chosen:#x}").ok();
+            chosen
+        } else {
+            base
+        };
         if !base.is_multiple_of(4096) || !(0x4000_0000..0x7000_0000).contains(&base) {
             return EINVAL;
         }
@@ -1261,7 +1323,6 @@ impl Processes {
         let Some(backing) = memory.reserve_file_backing(bytes) else {
             return ENOMEM;
         };
-        let pid = self.slots[index].as_ref().expect("dlopen caller").pid;
         let root = self.slots[index]
             .as_ref()
             .expect("dlopen caller")
