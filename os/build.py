@@ -840,7 +840,11 @@ def main():
             print(f"Build tools ready for {TARGET}")
             return 0
         if args.action == "uefi-test":
-            uefi_test.verify(args.release, TARGET_DIR)
+            linker = objcopy.with_name("rust-lld.exe" if os.name == "nt" else "rust-lld")
+            if not linker.is_file():
+                raise RuntimeError(f"Rust ELF linker not found: {linker}")
+            image_builder = lambda archive: build(args.release, objcopy, initramfs=archive)
+            uefi_test.verify(image_builder, args.release, TARGET_DIR, linker=linker)
             return 0
         if args.action == "distro":
             linker = objcopy.with_name("rust-lld.exe" if os.name == "nt" else "rust-lld")

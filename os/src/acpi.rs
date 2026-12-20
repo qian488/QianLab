@@ -140,11 +140,40 @@ fn scan_rsdp_region(start: usize, end: usize) -> Option<RsdpInfo> {
     None
 }
 
-/// Scan BIOS EBDA/ROM for RSDP, walk RSDT/XSDT via zero-frame physical window, and parse MADT.
+#[cfg(not(test))]
+const UEFI_BOOTINFO_ADDR: usize = 0x5a00;
+
+/// Check if the UEFI bootloader placed a `QUBI\x01\x00` handoff block at `0x5a00`
+/// containing `(rsdp_phys, gop_fb, gop_w, gop_h, gop_stride)`.
+#[cfg(not(test))]
+fn read_uefi_rsdp(memory: &mut Memory) -> Option<RsdpInfo> {
+    let hdr = unsafe { core::slice::from_raw_parts(UEFI_BOOTINFO_ADDR as *const u8, 40) };
+    if &hdr[0..6] != b"QUBI\x01\x00" {
+        return None;
+    }
+    let rsdp_phys = u64::from_le_bytes(hdr[8..16].try_into().ok()?);
+    let gop_fb = u64::from_le_bytes(hdr[16..24].try_into().ok()?);
+    let gop_w = u32::from_le_bytes(hdr[24..28].try_into().ok()?);
+    let gop_h = u32::from_le_bytes(hdr[28..32].try_into().ok()?);
+    writeln!(
+        Serial,
+        "uefi-handoff: rsdp={rsdp_phys:#x} gop={gop_fb:#x} res={gop_w}x{gop_h}"
+    )
+    .ok();
+    if rsdp_phys == 0 {
+        return None;
+    }
+    let mut rsdp_buf = [0u8; 64];
+    memory.read_physical_window(rsdp_phys, &mut rsdp_buf);
+    parse_rsdp(&rsdp_buf)
+}
+
+/// Discover ACPI RSDP (from UEFI handoff at 0x5a00 first, then BIOS EBDA/ROM scan),
+/// walk RSDT/XSDT via zero-frame physical window, and parse MADT.
 #[cfg(not(test))]
 pub(crate) fn discover_madt(memory: &mut Memory) -> Option<MadtInfo> {
-    // 1. Scan BIOS ROM (0xE0000..0x100000) and EBDA (0x80000..0xA0000), both identity-mapped.
-    let rsdp = scan_rsdp_region(0x000e_0000, 0x0010_0000)
+    let rsdp = read_uefi_rsdp(memory)
+        .or_else(|| scan_rsdp_region(0x000e_0000, 0x0010_0000))
         .or_else(|| scan_rsdp_region(0x0008_0000, 0x000a_0000))?;
 
     let mut sdt_buf = [0u8; 4096];
