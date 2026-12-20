@@ -215,35 +215,59 @@ impl Framebuffer {
             vertices.swap(1, 2);
         }
         let [a, b, c] = vertices;
-        let area = area.abs() as f64;
+        let inv_area = 1.0 / (area.abs() as f64);
         let edges = [(b, c), (c, a), (a, b)];
         // With +y down, top edges go right and left edges go up.
-        let inclusive =
-            edges.map(|(start, end)| end.y < start.y || (end.y == start.y && end.x > start.x));
+        // Fold top-left fill rule into a -1 bias so coverage is a single `>= 0` test.
+        let bias = edges.map(|(start, end)| {
+            if end.y < start.y || (end.y == start.y && end.x > start.x) {
+                0i64
+            } else {
+                -1i64
+            }
+        });
         let columns = pixel_bounds([a.x, b.x, c.x], self.width);
         let rows = pixel_bounds([a.y, b.y, c.y], self.height);
+        if columns.is_empty() || rows.is_empty() {
+            return;
+        }
+
+        // Incremental edge steps per pixel (+SUBPIXEL in x or y):
+        // edge(s, e, x, y) = (e.x - s.x)*(y - s.y) - (e.y - s.y)*(x - s.x)
+        let step_x = edges.map(|(s, e)| -(e.y - s.y) * SUBPIXEL);
+        let step_y = edges.map(|(s, e)| (e.x - s.x) * SUBPIXEL);
+
+        let x0 = columns.start * SUBPIXEL + SUBPIXEL / 2;
+        let y0 = rows.start * SUBPIXEL + SUBPIXEL / 2;
+        let mut row_w = edges.map(|(s, e)| edge(s, e, x0, y0));
+        let width = usize::from(self.width);
+        let col_start = columns.start as usize;
+        let col_end = columns.end as usize;
 
         for row in rows {
-            let y = row * SUBPIXEL + SUBPIXEL / 2;
-            for column in columns.clone() {
-                let x = column * SUBPIXEL + SUBPIXEL / 2;
-                let weights = edges.map(|(start, end)| edge(start, end, x, y));
-                let covered = weights
-                    .into_iter()
-                    .zip(inclusive)
-                    .all(|(weight, inclusive)| weight > 0 || (weight == 0 && inclusive));
-                if !covered {
-                    continue;
+            let mut w0 = row_w[0];
+            let mut w1 = row_w[1];
+            let mut w2 = row_w[2];
+            let row_offset = row as usize * width;
+            for column in col_start..col_end {
+                if ((w0 + bias[0]) | (w1 + bias[1]) | (w2 + bias[2])) >= 0 {
+                    // z/w is affine in screen space.
+                    let depth = ((w0 as f64 * a.depth + w1 as f64 * b.depth + w2 as f64 * c.depth)
+                        * inv_area)
+                        .clamp(0.0, 1.0);
+                    let index = row_offset + column;
+                    if depth <= self.depth[index] {
+                        self.depth[index] = depth;
+                        self.color[index] = color;
+                    }
                 }
-                let [u, v, w] = weights.map(|weight| weight as f64);
-                // z/w is affine in screen space.
-                let depth = ((u * a.depth + v * b.depth + w * c.depth) / area).clamp(0.0, 1.0);
-                let index = row as usize * usize::from(self.width) + column as usize;
-                if depth <= self.depth[index] {
-                    self.depth[index] = depth;
-                    self.color[index] = color;
-                }
+                w0 += step_x[0];
+                w1 += step_x[1];
+                w2 += step_x[2];
             }
+            row_w[0] += step_y[0];
+            row_w[1] += step_y[1];
+            row_w[2] += step_y[2];
         }
     }
 }

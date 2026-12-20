@@ -28,6 +28,7 @@ const routes = new Map([
   ["/web/playground/lantern.qian", ["../examples/lantern.qian", "text/plain"]],
   ["/web/playground/starfall.qian", ["../examples/starfall.qian", "text/plain"]],
   ["/web/playground/comet.qian", ["../examples/comet.qian", "text/plain"]],
+  ["/web/playground/crypt.qian", ["../examples/crypt.qian", "text/plain"]],
   ["/web/playground/arcade-starter.qian", ["../examples/templates/arcade-starter.qian", "text/plain"]],
   ["/web/playground/puzzle-starter.qian", ["../examples/templates/puzzle-starter.qian", "text/plain"]],
   ["/web/renderer/index.js", ["renderer/index.js", "text/javascript"]],
@@ -42,6 +43,10 @@ const routes = new Map([
   ["/web/os-live/app.js", ["os-live/app.js", "text/javascript"]],
   ["/web/os-live/qian_wasm.wasm", ["dist/player/qian_wasm.wasm", "application/wasm"]],
   ["/web/player/qian_wasm.wasm", ["dist/player/qian_wasm.wasm", "application/wasm"]],
+  ["/web/player/lantern.qbc", ["dist/player/lantern.qbc", "application/octet-stream"]],
+  ["/web/player/starfall.qbc", ["dist/player/starfall.qbc", "application/octet-stream"]],
+  ["/web/player/comet.qbc", ["dist/player/comet.qbc", "application/octet-stream"]],
+  ["/web/player/crypt.qbc", ["dist/player/crypt.qbc", "application/octet-stream"]],
   ["/web/README.md", ["README.md", "text/plain"]],
 ]);
 

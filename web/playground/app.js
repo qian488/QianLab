@@ -17,6 +17,7 @@ const examples = new Map([
   ["lantern.qian", "灯径 · Lantern"],
   ["starfall.qian", "星匣 · Star Vault"],
   ["comet.qian", "彗阵 · Comet Dash"],
+  ["crypt.qian", "幽牢 · Crypt Run"],
   ["arcade-starter.qian", "模板 · 街机起步"],
   ["puzzle-starter.qian", "模板 · 网格解谜"],
   ["scene.qian", "旋转立方体"],

@@ -1,5 +1,6 @@
 //! `no_std` unified x86-64 direct machine-code assembler, basic-block constant folder,
-//! linear-scan register allocator (`rbx`/`r15`), and static ELF64 emitter for both
+//! 5-register callee-saved allocator (`rbx`/`r12`–`r15`), peephole superinstruction fuser
+//! (`reg += imm`, `reg += reg`, fused `cmp + jcc`), and static ELF64 emitter for both
 //! QianOS (`int 0x80`) and Linux x86-64 (`syscall`) — zero NASM / zero linker.
 
 #![cfg_attr(not(feature = "std"), no_std)]
@@ -25,7 +26,37 @@ pub enum ElfTarget {
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 enum LocalReg {
     Rbx,
+    R12,
+    R13,
+    R14,
     R15,
+}
+
+impl LocalReg {
+    const ALL: [LocalReg; 5] = [
+        LocalReg::Rbx,
+        LocalReg::R12,
+        LocalReg::R13,
+        LocalReg::R14,
+        LocalReg::R15,
+    ];
+
+    const fn hi(self) -> u8 {
+        match self {
+            LocalReg::Rbx => 0,
+            LocalReg::R12 | LocalReg::R13 | LocalReg::R14 | LocalReg::R15 => 1,
+        }
+    }
+
+    const fn lo(self) -> u8 {
+        match self {
+            LocalReg::Rbx => 3,
+            LocalReg::R12 => 4,
+            LocalReg::R13 => 5,
+            LocalReg::R14 => 6,
+            LocalReg::R15 => 7,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -136,7 +167,7 @@ pub fn compile_program_to_elf64_for(
     Ok((elf, stats))
 }
 
-/// Assign up to 2 hottest local slots to callee-saved `rbx` and `r15`.
+/// Assign up to 5 hottest local slots to callee-saved `rbx`, `r12`, `r13`, `r14`, `r15`.
 fn allocate_registers(locals: usize, code: &[Instruction]) -> Vec<Option<LocalReg>> {
     let mut assign = vec![None; locals];
     if locals == 0 {
@@ -155,11 +186,8 @@ fn allocate_registers(locals: usize, code: &[Instruction]) -> Vec<Option<LocalRe
         .filter(|&(_, w)| w > 0)
         .collect();
     ranked.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-    if let Some(&(slot, _)) = ranked.first() {
-        assign[slot] = Some(LocalReg::Rbx);
-    }
-    if let Some(&(slot, _)) = ranked.get(1) {
-        assign[slot] = Some(LocalReg::R15);
+    for (idx, &(slot, _)) in ranked.iter().take(LocalReg::ALL.len()).enumerate() {
+        assign[slot] = Some(LocalReg::ALL[idx]);
     }
     assign
 }
@@ -264,13 +292,29 @@ fn emit_function(
 ) -> Result<usize, String> {
     let locals = func.locals.max(func.params.len());
     let regs = allocate_registers(locals, code);
-    let regs_used = regs.iter().filter(|r| r.is_some()).count();
+    let used_regs: Vec<LocalReg> = LocalReg::ALL
+        .iter()
+        .copied()
+        .filter(|r| regs.contains(&Some(*r)))
+        .collect();
+    let regs_used = used_regs.len();
     let save_bytes = if !is_entry && regs_used > 0 {
-        16usize
+        regs_used * 8
     } else {
         0
     };
-    let frame_bytes = (save_bytes + locals * 8).div_ceil(16) * 16;
+    let spilled_locals = regs.iter().filter(|r| r.is_none()).count();
+    let frame_bytes = (save_bytes + spilled_locals * 8).div_ceil(16) * 16;
+
+    // Assign compact negative RBP offsets only for spilled locals
+    let mut spill_offsets = vec![0i32; locals];
+    let mut next_spill = save_bytes;
+    for (slot, reg_opt) in regs.iter().enumerate() {
+        if reg_opt.is_none() {
+            next_spill += 8;
+            spill_offsets[slot] = -(next_spill as i32);
+        }
+    }
 
     // Prologue
     asm.push_rbp();
@@ -279,39 +323,202 @@ fn emit_function(
         asm.sub_rsp_imm32(frame_bytes as u32);
     }
     if save_bytes > 0 {
-        asm.mov_rbp_disp_rbx(-8);
-        asm.mov_rbp_disp_r15(-16);
+        for (idx, &reg) in used_regs.iter().enumerate() {
+            asm.mov_rbp_disp_reg(-(((idx + 1) * 8) as i32), reg);
+        }
     }
 
-    // Copy stack parameters into their assigned register or local frame slot
+    // Copy stack parameters into their assigned register or spilled local slot
     let param_count = func.params.len();
     for (i, reg_opt) in regs.iter().enumerate().take(param_count) {
         let src_off = (16 + 8 * (param_count - 1 - i)) as i32;
-        asm.mov_rax_rbp_disp(src_off);
         match *reg_opt {
-            Some(LocalReg::Rbx) => asm.mov_rbx_rax(),
-            Some(LocalReg::R15) => asm.mov_r15_rax(),
+            Some(reg) => asm.mov_reg_rbp_disp(reg, src_off),
             None => {
-                let dst_off = -((save_bytes + (i + 1) * 8) as i32);
-                asm.mov_rbp_disp_rax(dst_off);
+                asm.mov_rax_rbp_disp(src_off);
+                asm.mov_rbp_disp_rax(spill_offsets[i]);
             }
         }
     }
+
+    let mut is_target = vec![false; code.len() + 1];
+    for ins in code {
+        match *ins {
+            Instruction::Jump(dst) | Instruction::JumpIfFalse(dst) if dst <= code.len() => {
+                is_target[dst] = true;
+            }
+            _ => {}
+        }
+    }
+    let interior_clear = |ip: usize, len: usize| -> bool {
+        ip + len <= code.len() && (1..len).all(|k| !is_target[ip + k])
+    };
 
     let mut ip_labels = Vec::with_capacity(code.len() + 1);
     for _ in 0..=code.len() {
         ip_labels.push(asm.new_label());
     }
 
-    for (ip, ins) in code.iter().enumerate() {
+    let mut ip = 0usize;
+    while ip < code.len() {
         asm.bind_label(ip_labels[ip]);
-        match ins {
+
+        // Superinstruction 1: Load(r1) + Const(imm32) + Add/Sub + Store(r1) -> single add/sub r1, imm32
+        if interior_clear(ip, 4) {
+            if let (
+                Instruction::Load(s1),
+                Instruction::Const(Value::Number(imm)),
+                op @ (Instruction::Add | Instruction::Sub),
+                Instruction::Store(s2),
+            ) = (&code[ip], &code[ip + 1], &code[ip + 2], &code[ip + 3])
+            {
+                if s1 == s2 {
+                    if let (Some(reg), Ok(imm32)) =
+                        (regs.get(*s1).copied().flatten(), i32::try_from(*imm))
+                    {
+                        match op {
+                            Instruction::Add => asm.add_reg_imm32(reg, imm32),
+                            Instruction::Sub => asm.sub_reg_imm32(reg, imm32),
+                            _ => unreachable!(),
+                        }
+                        ip += 4;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Superinstruction 2: Load(r1) + Load(r2) + Add/Sub + Store(r1) -> single add/sub r1, r2
+        if interior_clear(ip, 4) {
+            if let (
+                Instruction::Load(s1),
+                Instruction::Load(s2),
+                op @ (Instruction::Add | Instruction::Sub),
+                Instruction::Store(s3),
+            ) = (&code[ip], &code[ip + 1], &code[ip + 2], &code[ip + 3])
+            {
+                if s1 == s3 {
+                    if let (Some(r1), Some(r2)) = (
+                        regs.get(*s1).copied().flatten(),
+                        regs.get(*s2).copied().flatten(),
+                    ) {
+                        match op {
+                            Instruction::Add => asm.add_reg_reg(r1, r2),
+                            Instruction::Sub => asm.sub_reg_reg(r1, r2),
+                            _ => unreachable!(),
+                        }
+                        ip += 4;
+                        continue;
+                    }
+                }
+            }
+        }
+
+        // Superinstruction 3: Fused Compare + JumpIfFalse (zero stack push/pop, zero setcc/movzx)
+        if interior_clear(ip, 4) {
+            if let (
+                Instruction::Load(s1),
+                rhs,
+                cmp @ (Instruction::Eq
+                | Instruction::Ne
+                | Instruction::Lt
+                | Instruction::Le
+                | Instruction::Gt
+                | Instruction::Ge),
+                Instruction::JumpIfFalse(dst),
+            ) = (&code[ip], &code[ip + 1], &code[ip + 2], &code[ip + 3])
+            {
+                if let (Some(r1), Some(&lbl)) =
+                    (regs.get(*s1).copied().flatten(), ip_labels.get(*dst))
+                {
+                    let inv_cc = match cmp {
+                        Instruction::Eq => 0x85, // jne
+                        Instruction::Ne => 0x84, // je
+                        Instruction::Lt => 0x8d, // jge
+                        Instruction::Le => 0x8f, // jg
+                        Instruction::Gt => 0x8e, // jle
+                        Instruction::Ge => 0x8c, // jl
+                        _ => unreachable!(),
+                    };
+                    match rhs {
+                        Instruction::Const(Value::Number(imm)) => {
+                            if let Ok(imm32) = i32::try_from(*imm) {
+                                asm.cmp_reg_imm32(r1, imm32);
+                                asm.jcc_label(inv_cc, lbl);
+                                ip += 4;
+                                continue;
+                            }
+                        }
+                        Instruction::Load(s2) => {
+                            if let Some(r2) = regs.get(*s2).copied().flatten() {
+                                asm.cmp_reg_reg(r1, r2);
+                                asm.jcc_label(inv_cc, lbl);
+                                ip += 4;
+                                continue;
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+            }
+        }
+
+        // Superinstruction 4: Direct register store from constant or register (zero push/pop)
+        if interior_clear(ip, 2) {
+            match (&code[ip], &code[ip + 1]) {
+                (Instruction::Const(Value::Number(v)), Instruction::Store(s)) => {
+                    if let Some(reg) = regs.get(*s).copied().flatten() {
+                        asm.mov_reg_imm64(reg, *v);
+                        ip += 2;
+                        continue;
+                    }
+                }
+                (Instruction::Const(Value::Bool(b)), Instruction::Store(s)) => {
+                    if let Some(reg) = regs.get(*s).copied().flatten() {
+                        asm.mov_reg_imm64(reg, i64::from(*b));
+                        ip += 2;
+                        continue;
+                    }
+                }
+                (Instruction::Load(src), Instruction::Store(dst)) => {
+                    if let (Some(r_src), Some(r_dst)) = (
+                        regs.get(*src).copied().flatten(),
+                        regs.get(*dst).copied().flatten(),
+                    ) {
+                        if r_src != r_dst {
+                            asm.mov_reg_reg(r_dst, r_src);
+                        }
+                        ip += 2;
+                        continue;
+                    }
+                }
+                (Instruction::Load(src), Instruction::Print(1)) => {
+                    if let Some(r_src) = regs.get(*src).copied().flatten() {
+                        asm.mov_rdi_reg(r_src);
+                        emit_print_rdi(asm, target, print_linux_label);
+                        ip += 2;
+                        continue;
+                    }
+                }
+                (Instruction::Load(src), Instruction::Return) if !is_entry => {
+                    if let Some(r_src) = regs.get(*src).copied().flatten() {
+                        asm.mov_rax_reg(r_src);
+                        emit_epilogue(asm, &used_regs, save_bytes);
+                        ip += 2;
+                        continue;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        match &code[ip] {
             Instruction::Const(Value::Number(v)) => {
-                asm.movabs_rax(*v as u64);
+                asm.mov_rax_imm64(*v);
                 asm.push_rax();
             }
             Instruction::Const(Value::Bool(b)) => {
-                asm.movabs_rax(u64::from(*b));
+                asm.mov_rax_imm64(i64::from(*b));
                 asm.push_rax();
             }
             Instruction::Const(Value::Null) => {
@@ -319,21 +526,17 @@ fn emit_function(
                 asm.push_rax();
             }
             Instruction::Load(slot) => match regs.get(*slot).copied().flatten() {
-                Some(LocalReg::Rbx) => asm.push_rbx(),
-                Some(LocalReg::R15) => asm.push_r15(),
+                Some(reg) => asm.push_reg(reg),
                 None => {
-                    let off = -((save_bytes + (*slot + 1) * 8) as i32);
-                    asm.mov_rax_rbp_disp(off);
+                    asm.mov_rax_rbp_disp(spill_offsets[*slot]);
                     asm.push_rax();
                 }
             },
             Instruction::Store(slot) => match regs.get(*slot).copied().flatten() {
-                Some(LocalReg::Rbx) => asm.pop_rbx(),
-                Some(LocalReg::R15) => asm.pop_r15(),
+                Some(reg) => asm.pop_reg(reg),
                 None => {
-                    let off = -((save_bytes + (*slot + 1) * 8) as i32);
                     asm.pop_rax();
-                    asm.mov_rbp_disp_rax(off);
+                    asm.mov_rbp_disp_rax(spill_offsets[*slot]);
                 }
             },
             Instruction::Pop => {
@@ -410,28 +613,14 @@ fn emit_function(
             }
             Instruction::Print(1) => {
                 asm.pop_rdi();
-                match target {
-                    ElfTarget::QianOs => {
-                        asm.mov_eax_imm32(2); // SYS_SET_OUTPUT
-                        asm.int80();
-                    }
-                    ElfTarget::Linux => {
-                        asm.call_label(print_linux_label);
-                    }
-                }
+                emit_print_rdi(asm, target, print_linux_label);
             }
             Instruction::Return => {
                 asm.pop_rax();
                 if is_entry {
                     emit_exit_zero(asm, target);
                 } else {
-                    if save_bytes > 0 {
-                        asm.mov_rbx_rbp_disp(-8);
-                        asm.mov_r15_rbp_disp(-16);
-                    }
-                    asm.mov_rsp_rbp();
-                    asm.pop_rbp();
-                    asm.ret();
+                    emit_epilogue(asm, &used_regs, save_bytes);
                 }
             }
             Instruction::Halt => {
@@ -443,6 +632,7 @@ fn emit_function(
                 ));
             }
         }
+        ip += 1;
     }
 
     asm.bind_label(ip_labels[code.len()]);
@@ -450,15 +640,32 @@ fn emit_function(
         emit_exit_zero(asm, target);
     } else {
         asm.xor_eax_eax();
-        if save_bytes > 0 {
-            asm.mov_rbx_rbp_disp(-8);
-            asm.mov_r15_rbp_disp(-16);
-        }
-        asm.mov_rsp_rbp();
-        asm.pop_rbp();
-        asm.ret();
+        emit_epilogue(asm, &used_regs, save_bytes);
     }
     Ok(regs_used)
+}
+
+fn emit_print_rdi(asm: &mut X64Emitter, target: ElfTarget, print_linux_label: usize) {
+    match target {
+        ElfTarget::QianOs => {
+            asm.mov_eax_imm32(2); // SYS_SET_OUTPUT
+            asm.int80();
+        }
+        ElfTarget::Linux => {
+            asm.call_label(print_linux_label);
+        }
+    }
+}
+
+fn emit_epilogue(asm: &mut X64Emitter, used_regs: &[LocalReg], save_bytes: usize) {
+    if save_bytes > 0 {
+        for (idx, &reg) in used_regs.iter().enumerate() {
+            asm.mov_reg_rbp_disp(reg, -(((idx + 1) * 8) as i32));
+        }
+    }
+    asm.mov_rsp_rbp();
+    asm.pop_rbp();
+    asm.ret();
 }
 
 fn emit_exit_zero(asm: &mut X64Emitter, target: ElfTarget) {
@@ -571,17 +778,17 @@ impl X64Emitter {
     fn pop_rax(&mut self) {
         self.emit(&[0x58]);
     }
-    fn push_rbx(&mut self) {
-        self.emit(&[0x53]);
+    fn push_reg(&mut self, reg: LocalReg) {
+        if reg.hi() == 1 {
+            self.emit(&[0x41]);
+        }
+        self.emit(&[0x50 | reg.lo()]);
     }
-    fn pop_rbx(&mut self) {
-        self.emit(&[0x5b]);
-    }
-    fn push_r15(&mut self) {
-        self.emit(&[0x41, 0x57]);
-    }
-    fn pop_r15(&mut self) {
-        self.emit(&[0x41, 0x5f]);
+    fn pop_reg(&mut self, reg: LocalReg) {
+        if reg.hi() == 1 {
+            self.emit(&[0x41]);
+        }
+        self.emit(&[0x58 | reg.lo()]);
     }
     fn pop_rcx(&mut self) {
         self.emit(&[0x59]);
@@ -595,11 +802,51 @@ impl X64Emitter {
     fn mov_rsp_rbp(&mut self) {
         self.emit(&[0x48, 0x89, 0xec]);
     }
-    fn mov_rbx_rax(&mut self) {
-        self.emit(&[0x48, 0x89, 0xc3]);
+    fn mov_rax_reg(&mut self, src: LocalReg) {
+        self.emit(&[0x48 | (src.hi() << 2), 0x89, 0xc0 | (src.lo() << 3)]);
     }
-    fn mov_r15_rax(&mut self) {
-        self.emit(&[0x49, 0x89, 0xc7]);
+    fn mov_rdi_reg(&mut self, src: LocalReg) {
+        self.emit(&[0x48 | (src.hi() << 2), 0x89, 0xc7 | (src.lo() << 3)]);
+    }
+    fn mov_reg_reg(&mut self, dst: LocalReg, src: LocalReg) {
+        self.emit(&[
+            0x48 | (src.hi() << 2) | dst.hi(),
+            0x89,
+            0xc0 | (src.lo() << 3) | dst.lo(),
+        ]);
+    }
+    fn mov_reg_imm64(&mut self, dst: LocalReg, val: i64) {
+        if val == 0 {
+            if dst.hi() == 1 {
+                self.emit(&[0x45]);
+            }
+            self.emit(&[0x31, 0xc0 | (dst.lo() << 3) | dst.lo()]);
+        } else if let Ok(u32_val) = u32::try_from(val) {
+            if dst.hi() == 1 {
+                self.emit(&[0x41]);
+            }
+            self.emit(&[0xb8 | dst.lo()]);
+            self.emit(&u32_val.to_le_bytes());
+        } else if let Ok(i32_val) = i32::try_from(val) {
+            self.emit(&[0x48 | dst.hi(), 0xc7, 0xc0 | dst.lo()]);
+            self.emit(&i32_val.to_le_bytes());
+        } else {
+            self.emit(&[0x48 | dst.hi(), 0xb8 | dst.lo()]);
+            self.emit(&(val as u64).to_le_bytes());
+        }
+    }
+    fn mov_rax_imm64(&mut self, val: i64) {
+        if val == 0 {
+            self.xor_eax_eax();
+        } else if let Ok(u32_val) = u32::try_from(val) {
+            self.mov_eax_imm32(u32_val);
+        } else if let Ok(i32_val) = i32::try_from(val) {
+            self.emit(&[0x48, 0xc7, 0xc0]);
+            self.emit(&i32_val.to_le_bytes());
+        } else {
+            self.emit(&[0x48, 0xb8]);
+            self.emit(&(val as u64).to_le_bytes());
+        }
     }
     fn ret(&mut self) {
         self.emit(&[0xc3]);
@@ -624,10 +871,6 @@ impl X64Emitter {
         self.emit(&[0xbf]);
         self.emit(&val.to_le_bytes());
     }
-    fn movabs_rax(&mut self, val: u64) {
-        self.emit(&[0x48, 0xb8]);
-        self.emit(&val.to_le_bytes());
-    }
     fn sub_rsp_imm32(&mut self, val: u32) {
         self.emit(&[0x48, 0x81, 0xec]);
         self.emit(&val.to_le_bytes());
@@ -644,21 +887,64 @@ impl X64Emitter {
         self.emit(&[0x48, 0x89, 0x85]);
         self.emit(&disp.to_le_bytes());
     }
-    fn mov_rbp_disp_rbx(&mut self, disp: i32) {
-        self.emit(&[0x48, 0x89, 0x9d]);
+    fn mov_rbp_disp_reg(&mut self, disp: i32, src: LocalReg) {
+        self.emit(&[0x48 | (src.hi() << 2), 0x89, 0x85 | (src.lo() << 3)]);
         self.emit(&disp.to_le_bytes());
     }
-    fn mov_rbx_rbp_disp(&mut self, disp: i32) {
-        self.emit(&[0x48, 0x8b, 0x9d]);
+    fn mov_reg_rbp_disp(&mut self, dst: LocalReg, disp: i32) {
+        self.emit(&[0x48 | (dst.hi() << 2), 0x8b, 0x85 | (dst.lo() << 3)]);
         self.emit(&disp.to_le_bytes());
     }
-    fn mov_rbp_disp_r15(&mut self, disp: i32) {
-        self.emit(&[0x4c, 0x89, 0xbd]);
-        self.emit(&disp.to_le_bytes());
+    fn add_reg_reg(&mut self, dst: LocalReg, src: LocalReg) {
+        self.emit(&[
+            0x48 | (src.hi() << 2) | dst.hi(),
+            0x01,
+            0xc0 | (src.lo() << 3) | dst.lo(),
+        ]);
     }
-    fn mov_r15_rbp_disp(&mut self, disp: i32) {
-        self.emit(&[0x4c, 0x8b, 0xbd]);
-        self.emit(&disp.to_le_bytes());
+    fn sub_reg_reg(&mut self, dst: LocalReg, src: LocalReg) {
+        self.emit(&[
+            0x48 | (src.hi() << 2) | dst.hi(),
+            0x29,
+            0xc0 | (src.lo() << 3) | dst.lo(),
+        ]);
+    }
+    fn cmp_reg_reg(&mut self, lhs: LocalReg, rhs: LocalReg) {
+        self.emit(&[
+            0x48 | (rhs.hi() << 2) | lhs.hi(),
+            0x39,
+            0xc0 | (rhs.lo() << 3) | lhs.lo(),
+        ]);
+    }
+    fn add_reg_imm32(&mut self, dst: LocalReg, imm: i32) {
+        if let Ok(imm8) = i8::try_from(imm) {
+            self.emit(&[0x48 | dst.hi(), 0x83, 0xc0 | dst.lo(), imm8 as u8]);
+        } else {
+            self.emit(&[0x48 | dst.hi(), 0x81, 0xc0 | dst.lo()]);
+            self.emit(&imm.to_le_bytes());
+        }
+    }
+    fn sub_reg_imm32(&mut self, dst: LocalReg, imm: i32) {
+        if let Ok(imm8) = i8::try_from(imm) {
+            self.emit(&[0x48 | dst.hi(), 0x83, 0xe8 | dst.lo(), imm8 as u8]);
+        } else {
+            self.emit(&[0x48 | dst.hi(), 0x81, 0xe8 | dst.lo()]);
+            self.emit(&imm.to_le_bytes());
+        }
+    }
+    fn cmp_reg_imm32(&mut self, dst: LocalReg, imm: i32) {
+        if let Ok(imm8) = i8::try_from(imm) {
+            self.emit(&[0x48 | dst.hi(), 0x83, 0xf8 | dst.lo(), imm8 as u8]);
+        } else {
+            self.emit(&[0x48 | dst.hi(), 0x81, 0xf8 | dst.lo()]);
+            self.emit(&imm.to_le_bytes());
+        }
+    }
+    fn jcc_label(&mut self, cc: u8, lbl: usize) {
+        self.emit(&[0x0f, cc]);
+        let patch = self.bytes.len();
+        self.emit(&[0, 0, 0, 0]);
+        self.fixups.push((patch, lbl));
     }
     fn add_rax_rcx(&mut self) {
         self.emit(&[0x48, 0x01, 0xc8]);

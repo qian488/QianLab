@@ -38,8 +38,8 @@ npm ci --prefix web
 npm start --prefix web
 ```
 
-- **QianOS Live 交互式工作站**：打开 <http://127.0.0.1:5173/web/os-live/> 直接在浏览器拖拽 800×600 图形窗口、输入 `/bin/sh` 命令，并用内置真实 Rust `qian_wasm.wasm` 编译器与 VM 现场编译运行 `.qian` 卡带。
-- **Web Playground**：打开 <http://127.0.0.1:5173/web/playground/> 试玩《灯径》《星匣》《彗阵》，单步查看 VM 指令/栈变化、逐帧反查源码像素与导出 `.qcart`。
+- **QianOS Live 交互式工作站**：打开 <http://127.0.0.1:5173/web/os-live/> 直接在浏览器拖拽 800×600 图形窗口、使用内置 `/bin/sh` 终端（含 `perf` / `play` / `uefi`），并在桌面窗口实机试玩《幽牢 · Crypt Run》《彗阵》《灯径》或用内置真实 Rust `qian_wasm.wasm` 现场编译运行自定义 `.qian` 卡带。
+- **Web Playground**：打开 <http://127.0.0.1:5173/web/playground/> 试玩《灯径》《星匣》《彗阵》《幽牢》，单步查看 VM 指令/栈变化、逐帧反查源码像素与导出 `.qcart`。
 - **Kernel Lab 2.0**：打开 <http://127.0.0.1:5173/web/kernel-lab/> 交互回放 10 组真实 QEMU Release 内核轨迹（双核 SMP 锁拆分泳道、3 MiB 内存压力换页、QianFS 256 扇区崩溃恢复热力图、VirtIO-Blk/Net DMA 协议栈、TCP/HTTP 状态机、Buddy+Slab 交互沙盒、R11–R37 RDTSC 火焰图与实时 SSE 串口遥测桥）。
 
 ### 2. 零后端静态门户（WASM 离线游戏机 + Kernel Lab 2.0）
@@ -84,7 +84,7 @@ python os/build.py run --cartridge examples/lantern.qian --release
 
 ---
 
-## 核心技术里程碑（R1–R37）
+## 核心技术里程碑（R1–R38）
 
 | 阶段 | 核心能力 | 关键验收命令 |
 | --- | --- | --- |
@@ -97,6 +97,7 @@ python os/build.py run --cartridge examples/lantern.qian --release
 | **自托管编译与优化 (R26–R27)** | `qian-frontend` 全面 `no_std` 化、Ring-3 机内编译器 `/bin/qianc`、`qian native --opt`（SSA+寄存器分配实测 **3.25×** RDTSC 提速）、Kernel Lab 2.0（10 大视图 + SSE 实时 QEMU 桥） | `python os/build.py selfhost-test --release` · `native-opt-test` · `npm run test:e2e --prefix web` |
 | **发行版、硬件跃迁与原生自举 (R28–R34)** | 一体化 2-CPU 发行版（`POST /api/compile`）、ACPI RSDP/MADT 动态发现与零依赖 UEFI (OVMF) 引导、IOAPIC + BGA 800×600 双窗合成器、`epoll` + DNS + 多包在途窗口 TCP、ASLR 与 `rlimit` 配额、统一 `qian-codegen`（`rbx`/`r15` 寄存器分配 + 免 NASM/ld 直出 Linux/QianOS ELF64） | `python os/build.py distro-test --release` · `hw-modern-test` · `bootstrap-test` · `security-net-test` |
 | **双固件闭环与交互视觉展示 (R35–R37)** | 同一份主内核原生支持 BIOS MBR 与 Tianocore OVMF UEFI 双固件链式引导（E820+ACPI 2.0 XSDT+IOAPIC+Ring-3 `/bin/init`，`14363/14363`）；PS/2 鼠标 IRQ 12 + 8×8 点阵字体 + Z-Order 可拖拽 800×600 图形桌面 `/bin/desktop`；浏览器零安装 QianOS Live WASM 工作站 (`web/os-live/`) 与三入口静态门户 | `python os/build.py uefi-test --release` · `desktop-test --release` · `npm run test:e2e --prefix web` |
+| **全栈极致性能优化与内容完善 (R38)** | `qian-vm` 扁平连续 `locals` 栈 + O(1) 调用缓存 + 零分配 `Index` + 原地栈运算（`integer-loop` **131.4M IPS / 1.93×**、`function-call` **126.5M IPS / 2.36×**、`collections` **1.65×**）；`qian-codegen` 5 寄存器分配（`rbx`/`r12`–`r15`）+ `reg+=imm`/`reg+=reg`/`cmp+jcc` 超指令融合（`.text` **421 B → 258 B, -38.7%**）；`qian-raster` 增量整数边方程；QianOS `lfb.rs` 零 MMIO 读 L1 扫描线 64-bit 突发合成器 + 交互命令终端；新增第 4 款旗舰地牢卡带《幽牢 · Crypt Run》并支持 `web/os-live/` 桌面窗口实机游玩 | `cargo bench -p qian-cli --bench vm` · `python os/build.py bootstrap-test --release` · `desktop-test --release` · `npm run test:player --prefix web` |
 
 ---
 
@@ -120,7 +121,7 @@ web/
   os-live/            QianOS Live 浏览器 800×600 交互式工作站（真实 Rust WASM 引擎）
   kernel-lab/         QianOS Kernel Lab 2.0（10 大交互可视化视图）
   portal/             三入口静态门户首页（GitHub Pages 入口）
-examples/             现代 Qian 示例游戏（《灯径》《星匣》《彗阵》）与创作模板
+examples/             现代 Qian 示例游戏（《灯径》《星匣》《彗阵》《幽牢》）与创作模板
 docs/                 产品规范、底层学习路线、实验设计与 R14–R31 架构文档
 spec/                 CLI、卡带、语言与协议契约
 ```

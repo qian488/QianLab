@@ -156,7 +156,11 @@ test.describe("touch controls", () => {
 test("browses the M4 catalog, switches to Comet Dash and solves the puzzle template offline", async ({ page, context }) => {
   await openPlayer(page);
   await expect(page.locator("#offlineStatus")).toBeVisible();
-  await expect(page.locator(".catalog-card")).toHaveCount(5);
+  await expect(page.locator(".catalog-card")).toHaveCount(6);
+
+  await page.locator('.catalog-card[data-cartridge-id="crypt"]').click();
+  await expect(page.locator("#gameTitle")).toHaveText("幽牢 · Crypt Run");
+  await expect(page.locator("#gameFrame")).toHaveText("1");
 
   await page.locator('.catalog-card[data-cartridge-id="comet"]').click();
   await expect(page.locator("#gameTitle")).toHaveText("彗阵 · Comet Dash");

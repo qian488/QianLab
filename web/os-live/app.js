@@ -28,6 +28,11 @@ const state = {
   ]),
   lastQbcLen: 0,
   frameCount: 0,
+  playing: false,
+  loopTimer: null,
+  heldButtons: 0,
+  activeCartName: "CUSTOM",
+  lastFrameUs: 0,
 };
 
 const encoder = new TextEncoder();
@@ -98,7 +103,73 @@ function wasmWriteInput(bytes) {
   return true;
 }
 
+function stopLiveLoop() {
+  state.playing = false;
+  if (state.loopTimer !== null) {
+    clearInterval(state.loopTimer);
+    state.loopTimer = null;
+  }
+}
+
+function stepLoadedCartridge(mask = 0) {
+  if (!state.wasm) return false;
+  const t0 = performance.now();
+  state.wasm.qian_frame(mask & 31);
+  const frameRes = wasmReadResult();
+  state.lastFrameUs = Math.round((performance.now() - t0) * 1000);
+  if (Array.isArray(frameRes.output) && frameRes.output.length > 0) {
+    appendTerm(`stdout: ${frameRes.output.join(" | ")}`);
+  }
+  if (frameRes.status === "presented") {
+    state.frameCount += 1;
+    const fbPtr = state.wasm.qian_pixels_ptr();
+    state.cartPixels.set(new Uint8Array(state.wasm.memory.buffer, fbPtr, 640));
+    drawDesktop();
+    return true;
+  }
+  if (frameRes.status === "error") {
+    appendTerm(`vm: 运行错误 -> ${frameRes.message || frameRes.status}`);
+  }
+  stopLiveLoop();
+  return false;
+}
+
+function startLiveLoop() {
+  stopLiveLoop();
+  state.playing = true;
+  state.loopTimer = setInterval(() => {
+    if (!state.playing) return;
+    stepLoadedCartridge(state.heldButtons);
+  }, 100);
+}
+
+async function loadBundledCartridge(id) {
+  if (!state.wasm) {
+    appendTerm(`play: WASM 尚未就绪，无法加载 ${id}.qbc`);
+    return;
+  }
+  stopLiveLoop();
+  try {
+    const resp = await fetch(`../player/${id}.qbc`);
+    if (!resp.ok) throw new Error(`HTTP ${resp.status}`);
+    const qbcBytes = new Uint8Array(await resp.arrayBuffer());
+    if (!wasmWriteInput(qbcBytes)) throw new Error("reserve failed");
+    state.wasm.qian_load_bytecode();
+    const res = wasmReadResult();
+    if (res.status !== "ready") throw new Error(res.message || res.status);
+    state.activeCartName = `${id.toUpperCase()}.QBC`;
+    state.gameWin.title = `CARTRIDGE: ${state.activeCartName} (32x20)`;
+    state.focused = 1;
+    stepLoadedCartridge(0);
+    startLiveLoop();
+    appendTerm(`vm: loaded /disk/games/${id}.qbc (${qbcBytes.length} B) -> live 10Hz loop in Desktop Window`);
+  } catch (err) {
+    appendTerm(`play: 加载 ${id}.qbc 失败 -> ${err.message}`);
+  }
+}
+
 function compileAndRunInWasm(sourceText) {
+  stopLiveLoop();
   state.fs.set("/disk/src/app.qian", sourceText);
   if (!state.wasm) {
     appendTerm("qianc: WASM 模块尚未就绪，使用演示帧更新窗口");
@@ -108,6 +179,7 @@ function compileAndRunInWasm(sourceText) {
     return;
   }
 
+  const t0 = performance.now();
   const srcBytes = encoder.encode(sourceText);
   if (!wasmWriteInput(srcBytes)) {
     const res = wasmReadResult();
@@ -117,6 +189,7 @@ function compileAndRunInWasm(sourceText) {
 
   state.wasm.qian_compile_source();
   const compileRes = wasmReadResult();
+  const compileMs = (performance.now() - t0).toFixed(2);
   if (compileRes.status !== "compiled") {
     const loc = compileRes.line ? ` (line ${compileRes.line}:${compileRes.column})` : "";
     appendTerm(`qianc: 编译失败${loc} -> ${compileRes.message || compileRes.status}`);
@@ -127,7 +200,9 @@ function compileAndRunInWasm(sourceText) {
   const qbcCopy = new Uint8Array(state.wasm.memory.buffer, state.wasm.qian_bytecode_ptr(), qbcLen).slice();
   state.lastQbcLen = qbcLen;
   state.fs.set("/disk/bin/app.qbc", `<QBC bytecode ${qbcLen} B>`);
-  appendTerm(`qianc: compiled /disk/src/app.qian (${srcBytes.length} B) -> /disk/bin/app.qbc (${qbcLen} B)`);
+  state.activeCartName = "APP.QBC";
+  state.gameWin.title = "CARTRIDGE 32x20 (WASM VM)";
+  appendTerm(`qianc: compiled /disk/src/app.qian (${srcBytes.length} B) -> /disk/bin/app.qbc (${qbcLen} B, ${compileMs} ms)`);
 
   // Load compiled bytecode into real Rust qian-vm WASM instance and execute frames!
   if (!wasmWriteInput(qbcCopy)) {
@@ -144,8 +219,10 @@ function compileAndRunInWasm(sourceText) {
   let frames = 0;
   const outputs = [];
   for (let step = 0; step < 32; step += 1) {
+    const f0 = performance.now();
     state.wasm.qian_frame(0);
     const frameRes = wasmReadResult();
+    state.lastFrameUs = Math.round((performance.now() - f0) * 1000);
     if (Array.isArray(frameRes.output) && frameRes.output.length > 0) {
       outputs.push(...frameRes.output);
     }
@@ -223,7 +300,7 @@ function drawDesktop() {
   ctx.font = "bold 12px Consolas, monospace";
   ctx.fillText("QIANOS 800x600 DESKTOP | UEFI + ACPI 2.0 | PS/2 MOUSE + KB", 12, 18);
   ctx.fillStyle = "#4ade80";
-  ctx.fillText(`FOCUS:${state.focused === 0 ? "TERM" : "CART"} FRAMES:${state.frameCount}`, 575, 18);
+  ctx.fillText(`FOCUS:${state.focused === 0 ? "TERM" : "CART"} F:${state.frameCount} VM:${state.lastFrameUs}us`, 535, 18);
 
   const renderTermBody = (c, w) => {
     c.save();
@@ -271,11 +348,25 @@ function runCommand(raw) {
   const [cmd, ...rest] = line.split(/\s+/);
   switch (cmd) {
     case "help":
-      appendTerm("可用命令: help | uname | uefi | ls | cat <path> | qianc | aslr | dns <host> | reset-win | clear");
+      appendTerm("可用命令: help | uname | perf | uefi | play <crypt|comet|lantern|starfall> | ls | cat <path> | qianc | aslr | dns <host> | reset-win | clear");
       break;
     case "uname":
-      appendTerm("QianOS x86_64 SMP R37 (BIOS+UEFI Dual-Firmware, ACPI 2.0, IOAPIC, QianFS v2, epoll, qiancc)");
+      appendTerm("QianOS x86_64 SMP R38 (BIOS+UEFI Dual-Firmware, ACPI 2.0, IOAPIC, Scanline LFB, QianFS v2, 5-Reg qiancc)");
       break;
+    case "perf":
+      appendTerm(
+        "perf(R38):\n" +
+        "  qian-vm      integer-loop 68.0M -> 131.4M IPS (1.93x) | call 53.6M -> 126.5M IPS (2.36x)\n" +
+        "  qian-codegen 5-reg(rbx/r12-r15) + cmp+jcc fusion: .text 421 B -> 258 B (-38.7%)\n" +
+        "  qian-raster  incremental integer edge-stepping + single-OR coverage\n" +
+        "  os/lfb.rs    L1 scanline compositor + 64-bit burst flush (0 MMIO reads, 18.77M TSC)"
+      );
+      break;
+    case "play": {
+      const target = rest[0] || "crypt";
+      void loadBundledCartridge(target);
+      break;
+    }
     case "uefi":
       appendTerm(
         "uefi: gop fb=0x80000000 res=1280x800 stride=1280\n" +
@@ -400,6 +491,34 @@ $("loadCometBtn").addEventListener("click", () => {
 
 for (const btn of document.querySelectorAll(".quick-bar button[data-cmd]")) {
   btn.addEventListener("click", () => runCommand(btn.dataset.cmd));
+}
+
+for (const btn of document.querySelectorAll(".quick-bar button[data-cart]")) {
+  btn.addEventListener("click", () => void loadBundledCartridge(btn.dataset.cart));
+}
+
+$("playToggleBtn")?.addEventListener("click", () => {
+  if (state.playing) {
+    stopLiveLoop();
+    appendTerm("desktop: cartridge paused");
+  } else {
+    startLiveLoop();
+    appendTerm("desktop: cartridge resumed");
+  }
+});
+
+for (const btn of document.querySelectorAll(".quick-bar button[data-pad]")) {
+  const bit = Number(btn.dataset.pad);
+  const press = () => {
+    state.heldButtons |= bit;
+    if (!state.playing && state.wasm) stepLoadedCartridge(bit);
+  };
+  const release = () => {
+    state.heldButtons &= ~bit;
+  };
+  btn.addEventListener("pointerdown", press);
+  btn.addEventListener("pointerup", release);
+  btn.addEventListener("pointerleave", release);
 }
 
 async function init() {

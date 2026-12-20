@@ -216,7 +216,8 @@ impl VmError {
 struct Frame {
     function: usize,
     ip: usize,
-    locals: Vec<Value>,
+    base: usize,
+    len: usize,
 }
 
 pub const SCREEN_WIDTH: u8 = 32;
@@ -301,7 +302,10 @@ impl Default for Vm {
 /// In-flight execution of a single bytecode program.
 pub struct Execution<'a> {
     bytecode: Cow<'a, Bytecode>,
+    call_targets: Vec<Vec<Option<usize>>>,
+    is_isa_v1: bool,
     stack: Vec<Value>,
+    locals: Vec<Value>,
     frames: Vec<Frame>,
     instructions: usize,
     frame_instructions: usize,
@@ -349,11 +353,7 @@ impl Vm {
 
     pub fn run(&mut self, bytecode: &Bytecode) -> Result<Value, VmError> {
         let mut execution = Execution::start(bytecode)?;
-        loop {
-            if let Some(result) = execution.step(self)? {
-                return Ok(result);
-            }
-        }
+        execution.run_until_halt(self)
     }
 }
 
@@ -372,16 +372,40 @@ impl<'a> Execution<'a> {
         if bytecode.entry >= bytecode.functions.len() {
             return Err(VmError("invalid entry function".into()));
         }
+        let is_isa_v1 = bytecode.isa_version == 1;
+        let call_targets: Vec<Vec<Option<usize>>> = bytecode
+            .functions
+            .iter()
+            .map(|func| {
+                func.code
+                    .iter()
+                    .map(|ins| match ins {
+                        Instruction::Call(name, _) => {
+                            bytecode.functions.iter().position(|f| f.name == *name)
+                        }
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .collect();
         let entry = bytecode.entry;
-        let locals = bytecode.functions[entry].locals;
+        let entry_locals = bytecode.functions[entry].locals;
+        let mut locals = Vec::with_capacity(entry_locals.max(32));
+        locals.resize(entry_locals, Value::Null);
+        let mut frames = Vec::with_capacity(16);
+        frames.push(Frame {
+            function: entry,
+            ip: 0,
+            base: 0,
+            len: entry_locals,
+        });
         Ok(Self {
             bytecode,
-            stack: Vec::new(),
-            frames: vec![Frame {
-                function: entry,
-                ip: 0,
-                locals: vec![Value::Null; locals],
-            }],
+            call_targets,
+            is_isa_v1,
+            stack: Vec::with_capacity(64),
+            locals,
+            frames,
             instructions: 0,
             frame_instructions: 0,
             stopped: false,
@@ -389,6 +413,15 @@ impl<'a> Execution<'a> {
             frame: 0,
             save_slots: [0; SAVE_SLOTS],
         })
+    }
+
+    /// Execute instructions in a tight loop until the program halts or errors.
+    pub fn run_until_halt(&mut self, vm: &mut Vm) -> Result<Value, VmError> {
+        loop {
+            if let Some(result) = self.step(vm)? {
+                return Ok(result);
+            }
+        }
     }
 
     /// Replace the button state observed by the next instruction.
@@ -425,7 +458,9 @@ impl<'a> Execution<'a> {
             },
             instructions: self.instructions,
             stack: &self.stack,
-            locals: frame.map_or(&[], |frame| frame.locals.as_slice()),
+            locals: frame.map_or(&[], |frame| {
+                &self.locals[frame.base..frame.base + frame.len]
+            }),
             call_depth: self.frames.len(),
         }
     }
@@ -437,13 +472,14 @@ impl<'a> Execution<'a> {
         let mut seen = BTreeSet::new();
         self.stack
             .iter()
-            .chain(self.frames.iter().flat_map(|frame| &frame.locals))
+            .chain(self.locals.iter())
             .fold(0usize, |total, value| {
                 total.saturating_add(heap_bytes(value, &mut seen))
             })
     }
 
     /// Execute one instruction, yielding the result when the program halts.
+    #[inline]
     pub fn step(&mut self, vm: &mut Vm) -> Result<Option<Value>, VmError> {
         if self.stopped {
             return Err(VmError("execution has stopped".into()));
@@ -453,6 +489,7 @@ impl<'a> Execution<'a> {
         result
     }
 
+    #[inline]
     fn step_instruction(&mut self, vm: &mut Vm) -> Result<Option<Value>, VmError> {
         if self.instructions >= vm.max_instructions {
             return Err(VmError("instruction budget exhausted".into()));
@@ -468,9 +505,13 @@ impl<'a> Execution<'a> {
         let bytecode = self.bytecode.as_ref();
         let frames = &mut self.frames;
         let stack = &mut self.stack;
+        let locals = &mut self.locals;
         let frame_idx = frames.len() - 1;
-        let function_idx = frames[frame_idx].function;
-        let ip = frames[frame_idx].ip;
+        let frame_ref = &mut frames[frame_idx];
+        let function_idx = frame_ref.function;
+        let ip = frame_ref.ip;
+        let local_base = frame_ref.base;
+        let local_len = frame_ref.len;
         let function = bytecode
             .functions
             .get(function_idx)
@@ -479,27 +520,37 @@ impl<'a> Execution<'a> {
             .code
             .get(ip)
             .ok_or_else(|| VmError("instruction pointer out of bounds".into()))?;
-        if bytecode.isa_version == 1 && instruction.requires_isa_2() {
+        if self.is_isa_v1 && instruction.requires_isa_2() {
             return Err(VmError("instruction requires ISA 2".into()));
         }
-        frames[frame_idx].ip += 1;
+        frame_ref.ip = ip + 1;
         match instruction {
-            Instruction::Const(value) => push_checked(stack, value.clone())?,
-            Instruction::Load(slot) => stack.push(
-                frames[frame_idx]
-                    .locals
-                    .get(*slot)
-                    .cloned()
-                    .ok_or_else(|| VmError("local slot out of bounds".into()))?,
-            ),
+            Instruction::Const(value) => match value {
+                Value::Null => stack.push(Value::Null),
+                Value::Bool(b) => stack.push(Value::Bool(*b)),
+                Value::Number(n) => stack.push(Value::Number(*n)),
+                other => push_checked(stack, other.clone())?,
+            },
+            Instruction::Load(slot) => {
+                if *slot >= local_len {
+                    return Err(VmError("local slot out of bounds".into()));
+                }
+                let val = match &locals[local_base + *slot] {
+                    Value::Null => Value::Null,
+                    Value::Bool(b) => Value::Bool(*b),
+                    Value::Number(n) => Value::Number(*n),
+                    other => other.clone(),
+                };
+                stack.push(val);
+            }
             Instruction::Store(slot) => {
                 let v = stack
                     .pop()
                     .ok_or_else(|| VmError("stack underflow".into()))?;
-                if *slot >= frames[frame_idx].locals.len() {
+                if *slot >= local_len {
                     return Err(VmError("local slot out of bounds".into()));
                 }
-                frames[frame_idx].locals[*slot] = v;
+                locals[local_base + *slot] = v;
             }
             Instruction::Pop => {
                 stack
@@ -508,7 +559,13 @@ impl<'a> Execution<'a> {
             }
             Instruction::Add | Instruction::Sub | Instruction::Mul | Instruction::Div => {
                 let b = pop_number(stack)?;
-                let a = pop_number(stack)?;
+                let top = stack
+                    .last_mut()
+                    .ok_or_else(|| VmError("stack underflow".into()))?;
+                let a = match *top {
+                    Value::Number(v) => v,
+                    _ => return Err(VmError(format!("expected number, got {}", top))),
+                };
                 let value = match instruction {
                     Instruction::Add => a.checked_add(b),
                     Instruction::Sub => a.checked_sub(b),
@@ -522,31 +579,35 @@ impl<'a> Execution<'a> {
                     }
                     _ => None,
                 };
-                stack.push(Value::Number(
-                    value.ok_or_else(|| VmError("integer overflow".into()))?,
-                ));
+                *top = Value::Number(value.ok_or_else(|| VmError("integer overflow".into()))?);
             }
             Instruction::Eq => {
                 let b = stack
                     .pop()
                     .ok_or_else(|| VmError("stack underflow".into()))?;
-                let a = stack
-                    .pop()
+                let top = stack
+                    .last_mut()
                     .ok_or_else(|| VmError("stack underflow".into()))?;
-                stack.push(Value::Bool(a == b));
+                *top = Value::Bool(*top == b);
             }
             Instruction::Ne => {
                 let b = stack
                     .pop()
                     .ok_or_else(|| VmError("stack underflow".into()))?;
-                let a = stack
-                    .pop()
+                let top = stack
+                    .last_mut()
                     .ok_or_else(|| VmError("stack underflow".into()))?;
-                stack.push(Value::Bool(a != b));
+                *top = Value::Bool(*top != b);
             }
             Instruction::Lt | Instruction::Le | Instruction::Gt | Instruction::Ge => {
                 let b = pop_number(stack)?;
-                let a = pop_number(stack)?;
+                let top = stack
+                    .last_mut()
+                    .ok_or_else(|| VmError("stack underflow".into()))?;
+                let a = match *top {
+                    Value::Number(v) => v,
+                    _ => return Err(VmError(format!("expected number, got {}", top))),
+                };
                 let value = match instruction {
                     Instruction::Lt => a < b,
                     Instruction::Le => a <= b,
@@ -554,20 +615,26 @@ impl<'a> Execution<'a> {
                     Instruction::Ge => a >= b,
                     _ => false,
                 };
-                stack.push(Value::Bool(value));
+                *top = Value::Bool(value);
             }
             Instruction::Not => {
-                let v = stack
-                    .pop()
+                let top = stack
+                    .last_mut()
                     .ok_or_else(|| VmError("stack underflow".into()))?;
-                stack.push(Value::Bool(!v.is_truthy()));
+                *top = Value::Bool(!top.is_truthy());
             }
             Instruction::Neg => {
-                let v = pop_number(stack)?;
-                stack.push(Value::Number(
+                let top = stack
+                    .last_mut()
+                    .ok_or_else(|| VmError("stack underflow".into()))?;
+                let v = match *top {
+                    Value::Number(n) => n,
+                    _ => return Err(VmError(format!("expected number, got {}", top))),
+                };
+                *top = Value::Number(
                     v.checked_neg()
                         .ok_or_else(|| VmError("integer overflow".into()))?,
-                ));
+                );
             }
             Instruction::Jump(target) => {
                 if *target >= function.code.len() {
@@ -587,10 +654,12 @@ impl<'a> Execution<'a> {
                 }
             }
             Instruction::Call(name, argc) => {
-                let target = bytecode
-                    .functions
-                    .iter()
-                    .position(|f| f.name == *name)
+                let target = self
+                    .call_targets
+                    .get(function_idx)
+                    .and_then(|row| row.get(ip))
+                    .copied()
+                    .flatten()
                     .ok_or_else(|| VmError(format!("unknown function `{}`", name)))?;
                 if frames.len() >= vm.max_call_depth {
                     return Err(VmError("maximum call depth exceeded".into()));
@@ -608,14 +677,18 @@ impl<'a> Execution<'a> {
                         argc
                     )));
                 }
-                let mut locals = vec![Value::Null; f.locals.max(f.params.len())];
-                for (local, arg) in locals.iter_mut().zip(stack.drain(stack.len() - *argc..)) {
-                    *local = arg;
+                let new_len = f.locals.max(f.params.len());
+                let new_base = locals.len();
+                let arg_start = stack.len() - *argc;
+                locals.extend(stack.drain(arg_start..));
+                if new_len > *argc {
+                    locals.resize(new_base + new_len, Value::Null);
                 }
                 frames.push(Frame {
                     function: target,
                     ip: 0,
-                    locals,
+                    base: new_base,
+                    len: new_len,
                 });
             }
             Instruction::Print(argc) => {
@@ -677,15 +750,25 @@ impl<'a> Execution<'a> {
                 push_checked(stack, Value::Array(Arc::new(values)))?;
             }
             Instruction::Object(keys) => {
-                let values = take_args(stack, keys.len())?;
-                push_checked(
-                    stack,
-                    Value::Object(Arc::new(keys.iter().cloned().zip(values).collect())),
-                )?;
+                let count = keys.len();
+                if count > stack.len() {
+                    return Err(VmError("stack underflow".into()));
+                }
+                let start = stack.len() - count;
+                let mut map = BTreeMap::new();
+                for (key, value) in keys.iter().zip(stack.drain(start..)) {
+                    map.insert(key.clone(), value);
+                }
+                push_checked(stack, Value::Object(Arc::new(map)))?;
             }
             Instruction::Index => {
-                let args = take_args(stack, 2)?;
-                stack.push(index_value(&args[0], &args[1])?);
+                let key = stack
+                    .pop()
+                    .ok_or_else(|| VmError("stack underflow".into()))?;
+                let container = stack
+                    .pop()
+                    .ok_or_else(|| VmError("stack underflow".into()))?;
+                stack.push(index_value(&container, &key)?);
             }
             Instruction::Builtin(function) => {
                 let args = take_args(stack, function.arguments().len())?;
@@ -713,7 +796,9 @@ impl<'a> Execution<'a> {
             }
             Instruction::Return => {
                 let value = stack.pop().unwrap_or(Value::Null);
-                frames.pop();
+                if let Some(popped) = frames.pop() {
+                    locals.truncate(popped.base);
+                }
                 if frames.is_empty() {
                     return Ok(Some(value));
                 }
@@ -721,6 +806,7 @@ impl<'a> Execution<'a> {
             }
             Instruction::Halt => {
                 frames.clear();
+                locals.clear();
                 return Ok(Some(stack.pop().unwrap_or(Value::Null)));
             }
         }
@@ -831,7 +917,12 @@ const MAX_VALUE_DEPTH: usize = 128;
 const MAX_VALUE_ITEMS: usize = 65_536;
 const MAX_VALUE_TEXT_BYTES: usize = 16 * 1024 * 1024;
 
+#[inline]
 fn push_checked(stack: &mut Vec<Value>, value: Value) -> Result<(), VmError> {
+    if matches!(value, Value::Null | Value::Bool(_) | Value::Number(_)) {
+        stack.push(value);
+        return Ok(());
+    }
     let mut items = MAX_VALUE_ITEMS;
     let mut bytes = MAX_VALUE_TEXT_BYTES;
     if !fits_value_budget(&value, 0, &mut items, &mut bytes) {
@@ -886,6 +977,7 @@ fn heap_bytes(value: &Value, seen: &mut BTreeSet<usize>) -> usize {
     }
 }
 
+#[inline]
 fn index_value(value: &Value, index: &Value) -> Result<Value, VmError> {
     match (value, index) {
         (Value::Array(array), Value::Number(index)) => usize::try_from(*index)
@@ -901,6 +993,7 @@ fn index_value(value: &Value, index: &Value) -> Result<Value, VmError> {
     }
 }
 
+#[inline]
 fn pop_number(stack: &mut Vec<Value>) -> Result<i64, VmError> {
     match stack
         .pop()

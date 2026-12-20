@@ -10,11 +10,11 @@
     <main class="shell">
       <header class="topbar">
         <div>
-          <div class="eyebrow">QIANOS R1–R37 · LIVE WASM COMPILER/VM + 800×600 DESKTOP</div>
+          <div class="eyebrow">QIANOS R1–R38 · LIVE WASM COMPILER/VM + PLAYABLE 800×600 DESKTOP</div>
           <h1>QianOS Live 交互式工作站</h1>
           <p class="lede">
             免安装直接在浏览器体验 QianOS 800×600 可拖拽图形桌面与 <code>/bin/sh</code> 终端：内置真实 Rust
-            <code>qian-frontend</code> + <code>qian-vm</code> WebAssembly 引擎，支持现场编写、编译并运行 <code>.qian</code> 卡带。
+            <code>qian-frontend</code> + <code>qian-vm</code> WebAssembly 引擎，支持一键在桌面窗口实机试玩 4 款现代 <code>.qian</code> 卡带或现场编译运行自定义源码。
           </p>
         </div>
         <div class="actions">
@@ -31,11 +31,18 @@
           </div>
           <canvas id="desktopCanvas" width="800" height="600" aria-label="QianOS 800x600 交互图形桌面"></canvas>
           <div class="quick-bar">
-            <button data-cmd="uefi">查看 UEFI+ACPI 引导</button>
-            <button data-cmd="qianc">WASM 现场编译并运行</button>
-            <button data-cmd="aslr">ASLR + rlimit 演示</button>
-            <button data-cmd="dns qianos.lab">RFC 1035 DNS 解析</button>
-            <button data-cmd="reset-win">重置窗口布局</button>
+            <button data-cart="crypt">试玩《幽牢 · Crypt Run》</button>
+            <button data-cart="comet">试玩《彗阵》</button>
+            <button data-cart="lantern">试玩《灯径》</button>
+            <button id="playToggleBtn">暂停/继续</button>
+            <button data-pad="4">◀</button>
+            <button data-pad="1">▲</button>
+            <button data-pad="2">▼</button>
+            <button data-pad="8">▶</button>
+            <button data-pad="16">动作</button>
+            <button data-cmd="perf">性能指标</button>
+            <button data-cmd="uefi">UEFI+ACPI</button>
+            <button data-cmd="reset-win">重置窗口</button>
           </div>
         </div>
 

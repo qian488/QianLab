@@ -46,6 +46,14 @@ CATALOG_ENTRIES = (
         "source": "examples/comet.qian",
     },
     {
+        "id": "crypt",
+        "title": "幽牢 · Crypt Run",
+        "description": "像素地牢探险：拾取金色圣钥解锁传送门、奥术冲击击晕巡逻哨兵，支持最高层数与得分存档。",
+        "category": "game",
+        "tags": ["地牢", "现代 Qian", "存档"],
+        "source": "examples/crypt.qian",
+    },
+    {
         "id": "arcade-starter",
         "title": "街机起步模板 · Arcade Starter",
         "description": "含玩家移动、金币得分、音效与最高分存档的现代 Qian 街机骨架。",

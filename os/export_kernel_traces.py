@@ -1387,6 +1387,24 @@ def build_modern_milestones():
             "delta": f"-{round((1 - native_bench['opt_budget_checks'] / max(native_bench['unopt_budget_checks'], 1)) * 100)}%",
             "unit": "checks",
         },
+        {
+            "group": "R38 qian-vm 函数调用吞吐 (扁平 locals + O(1) 调用表)",
+            "before_label": "优化前 VM (每调用堆分配)",
+            "before_val": 19582500,
+            "after_label": "R38 扁平栈 + 零分配 Index",
+            "after_val": 8300550,
+            "delta": "2.36× 提速 (126.5M IPS)",
+            "unit": "ns",
+        },
+        {
+            "group": "R38 qian-codegen 原生机器码体积 (5-Reg + 超指令融合)",
+            "before_label": "R32 2-Reg 栈机指令",
+            "before_val": 421,
+            "after_label": "R38 5-Reg + cmp/jcc 融合",
+            "after_val": 258,
+            "delta": "-38.7% .text",
+            "unit": "bytes",
+        },
     ]
 
     cards = [
@@ -1454,10 +1472,10 @@ def build_modern_milestones():
             "pages": "7648 → 7648",
         },
         {
-            "tag": "R36–R37 · 交互桌面与在线工作站",
-            "title": "PS/2 鼠标 800×600 图形桌面 & QianOS Live",
-            "metrics": desktop_complete or "desktop: complete pkts=14 drags=5 keys=3 focused=1 term_x=44 game_x=500",
-            "detail": "内核 IRQ 12 PS/2 鼠标驱动 + 8×8 点阵字体 + Z-Order 可拖拽多窗口合成器（QMP 真实鼠标拖拽与像素 Diff 验真），配套浏览器零安装 WASM 交互工作站 web/os-live/。",
+            "tag": "R36–R38 · 极致优化与内容完善",
+            "title": "L1 扫描线桌面 · 131M IPS VM · 258B 超指令 · 《幽牢》",
+            "metrics": desktop_complete or "desktop: exit pkts=14 drags=5 keys=3 focused=1 term_x=44 game_x=500",
+            "detail": "qian-vm 扁平 locals 栈与零分配 Index 实测 1.93×–2.36× 提速（131.4M IPS）；qian-codegen 5 寄存器 + cmp/jcc 融合将 .text 压缩 38.7%（421B→258B）；LFB 零 MMIO 读 L1 扫描线 64-bit 合成器；新增旗舰像素地牢《幽牢 · Crypt Run》并支持在 web/os-live 桌面窗口实机试玩。",
             "pages": "7648 → 7648",
         },
     ]

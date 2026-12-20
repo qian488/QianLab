@@ -15,10 +15,18 @@ test("QianOS Live workstation loads real Rust WASM compiler/VM, executes shell c
   await expect(page.locator("#termOutput")).toContainText("stdout: 2204327");
   await expect(page.locator("#termOutput")).toContainText("vm: executed /disk/bin/app.qbc frames=4");
 
-  // Interactive shell commands (uname + dns)
+  // Interactive shell commands (perf + dns)
+  await page.locator('button[data-cmd="perf"]').click();
+  await expect(page.locator("#termOutput")).toContainText("131.4M IPS");
+  await expect(page.locator("#termOutput")).toContainText("421 B -> 258 B");
+
   await page.locator("#termInput").fill("dns qianos.lab");
   await page.locator("#termInput").press("Enter");
   await expect(page.locator("#termOutput")).toContainText("ip=10.0.2.99");
+
+  // Launch bundled flagship cartridge Crypt Run inside the 800x600 Desktop Window
+  await page.locator('button[data-cart="crypt"]').click();
+  await expect(page.locator("#termOutput")).toContainText("vm: loaded /disk/games/crypt.qbc");
 
   // Drag the Cartridge window title bar on the 800x600 desktop canvas
   const box = await page.locator("#desktopCanvas").boundingBox();

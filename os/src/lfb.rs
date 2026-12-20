@@ -332,27 +332,14 @@ fn glyph8x8(ch: u8) -> [u8; 8] {
     }
 }
 
-unsafe fn draw_text(fb: *mut u32, x0: usize, y0: usize, text: &[u8], color: u32) {
-    let mut cx = x0;
-    for &ch in text {
-        if ch == 0 || ch == b'\n' || cx + 8 >= LFB_WIDTH {
-            break;
-        }
-        let rows = glyph8x8(ch);
-        for (ry, bits) in rows.iter().enumerate() {
-            let py = y0 + ry;
-            if py >= LFB_HEIGHT {
-                break;
-            }
-            let row_off = py * LFB_WIDTH;
-            for rx in 0..8usize {
-                if (bits & (0x80 >> rx)) != 0 {
-                    write_volatile(fb.add(row_off + cx + rx), color);
-                }
-            }
-        }
-        cx += 8;
+#[inline]
+fn rdtsc() -> u64 {
+    let low: u32;
+    let high: u32;
+    unsafe {
+        asm!("rdtsc", out("eax") low, out("edx") high, options(nomem, nostack, preserves_flags));
     }
+    (u64::from(high) << 32) | u64::from(low)
 }
 
 struct WindowFrame<'a> {
@@ -366,44 +353,166 @@ struct WindowFrame<'a> {
     border: u32,
 }
 
-unsafe fn draw_window_frame(fb: *mut u32, frame: &WindowFrame<'_>) {
+fn draw_text_scanline(
+    line: &mut [u32; LFB_WIDTH],
+    y: usize,
+    x0: usize,
+    y0: usize,
+    text: &[u8],
+    color: u32,
+) {
+    if y < y0 || y >= y0 + 8 {
+        return;
+    }
+    let gy = y - y0;
+    let mut cx = x0;
+    for &ch in text {
+        if ch == 0 || ch == b'\n' || cx + 8 > LFB_WIDTH {
+            break;
+        }
+        let bits = glyph8x8(ch)[gy];
+        if bits != 0 {
+            for rx in 0..8usize {
+                if (bits & (0x80 >> rx)) != 0 {
+                    line[cx + rx] = color;
+                }
+            }
+        }
+        cx += 8;
+    }
+}
+
+fn draw_window_scanline(line: &mut [u32; LFB_WIDTH], y: usize, frame: &WindowFrame<'_>) {
     let (x0, y0, w, h) = (frame.x0, frame.y0, frame.w, frame.h);
     let x1 = (x0 + w).min(LFB_WIDTH);
     let y1 = (y0 + h).min(LFB_HEIGHT);
     if x1 <= x0 + 8 || y1 <= y0 + 28 {
         return;
     }
-    // Drop shadow
-    let sx1 = (x1 + 5).min(LFB_WIDTH);
+    // 1. Soft 5px drop shadow blended in L1-cached RAM (zero MMIO reads!)
+    let sy0 = (y0 + 5).min(LFB_HEIGHT);
     let sy1 = (y1 + 5).min(LFB_HEIGHT);
-    for y in (y0 + 5).min(LFB_HEIGHT)..sy1 {
-        let row = y * LFB_WIDTH;
-        for x in (x0 + 5).min(LFB_WIDTH)..sx1 {
-            let cur = core::ptr::read_volatile(fb.add(row + x));
-            write_volatile(fb.add(row + x), blend_shadow(cur));
+    if y >= sy0 && y < sy1 {
+        let sx0 = (x0 + 5).min(LFB_WIDTH);
+        let sx1 = (x1 + 5).min(LFB_WIDTH);
+        for px in &mut line[sx0..sx1] {
+            *px = blend_shadow(*px);
         }
     }
-    let title_h = 24usize;
-    for y in y0..y1 {
-        let row = y * LFB_WIDTH;
-        let by = y < y0 + 2 || y + 2 >= y1;
-        let is_title = y < y0 + title_h;
-        for x in x0..x1 {
-            let bx = x < x0 + 2 || x + 2 >= x1;
-            let px = if bx || by {
-                frame.border
-            } else if is_title {
-                frame.title_bg
-            } else {
-                frame.bg
-            };
-            write_volatile(fb.add(row + x), px);
-        }
+    if y < y0 || y >= y1 {
+        return;
     }
-    draw_text(fb, x0 + 10, y0 + 8, frame.title, 0x00ff_ffff);
+    // 2. Window frame, title bar, and body
+    let by = y < y0 + 2 || y + 2 >= y1;
+    let is_title = y < y0 + 24;
+    if by {
+        line[x0..x1].fill(frame.border);
+    } else {
+        let fill = if is_title { frame.title_bg } else { frame.bg };
+        line[x0..x1].fill(fill);
+        line[x0] = frame.border;
+        line[x0 + 1] = frame.border;
+        line[x1 - 2] = frame.border;
+        line[x1 - 1] = frame.border;
+    }
+    draw_text_scanline(line, y, x0 + 10, y0 + 8, frame.title, 0x00ff_ffff);
 }
 
-unsafe fn draw_cursor(fb: *mut u32, cx: usize, cy: usize) {
+fn draw_term_scanline(
+    line: &mut [u32; LFB_WIDTH],
+    y: usize,
+    scene: &DesktopScene,
+    is_focused: bool,
+) {
+    let x = usize::from(scene.term_x);
+    let wy = usize::from(scene.term_y);
+    let w = usize::from(scene.term_w);
+    let h = usize::from(scene.term_h);
+    draw_window_scanline(
+        line,
+        y,
+        &WindowFrame {
+            x0: x,
+            y0: wy,
+            w,
+            h,
+            title: b"TERMINAL /BIN/SH",
+            bg: 0x000f_172a,
+            title_bg: if is_focused { 0x001e_3a5f } else { 0x001e_293b },
+            border: if is_focused { 0x0038_bdf8 } else { 0x0047_5569 },
+        },
+    );
+    if y < wy + 32 || y >= wy + h {
+        return;
+    }
+    let mut line_y = wy + 32;
+    let mut start = 0usize;
+    for i in 0..scene.term_text.len() {
+        let b = scene.term_text[i];
+        if b == 0 || b == b'\n' {
+            if i > start && line_y + 10 < wy + h && y >= line_y && y < line_y + 8 {
+                draw_text_scanline(
+                    line,
+                    y,
+                    x + 12,
+                    line_y,
+                    &scene.term_text[start..i],
+                    0x004a_de80,
+                );
+                break;
+            }
+            line_y += 14;
+            start = i + 1;
+            if b == 0 || line_y > y {
+                break;
+            }
+        }
+    }
+}
+
+fn draw_game_scanline(
+    line: &mut [u32; LFB_WIDTH],
+    y: usize,
+    scene: &DesktopScene,
+    is_focused: bool,
+) {
+    let x = usize::from(scene.game_x);
+    let wy = usize::from(scene.game_y);
+    let w = usize::from(scene.game_w);
+    let h = usize::from(scene.game_h);
+    draw_window_scanline(
+        line,
+        y,
+        &WindowFrame {
+            x0: x,
+            y0: wy,
+            w,
+            h,
+            title: b"CARTRIDGE 32X20",
+            bg: 0x0013_1b31,
+            title_bg: if is_focused { 0x003b_2566 } else { 0x001e_293b },
+            border: if is_focused { 0x00a7_8bfa } else { 0x0047_5569 },
+        },
+    );
+    let gx = x + 14;
+    let gy = wy + 34;
+    if y >= gy && y < gy + 160 && y < wy + h.saturating_sub(4) {
+        let cy = (y - gy) >> 3;
+        let row_base = cy * 32;
+        let max_x = LFB_WIDTH.min(x + w.saturating_sub(4));
+        for cx in 0..32usize {
+            let px0 = gx + (cx << 3);
+            if px0 >= max_x {
+                break;
+            }
+            let px1 = (px0 + 8).min(max_x);
+            let rgb = CONSOLE_RGB[usize::from(scene.cart_pixels[row_base + cx] & 0x0f)];
+            line[px0..px1].fill(rgb);
+        }
+    }
+}
+
+fn draw_cursor_scanline(line: &mut [u32; LFB_WIDTH], y: usize, cx: usize, cy: usize) {
     const ARROW: [u16; 12] = [
         0b1000_0000_0000,
         0b1100_0000_0000,
@@ -418,29 +527,28 @@ unsafe fn draw_cursor(fb: *mut u32, cx: usize, cy: usize) {
         0b0000_1100_0000,
         0b0000_0000_0000,
     ];
-    for (dy, mask) in ARROW.iter().enumerate() {
-        let py = cy + dy;
-        if py >= LFB_HEIGHT {
+    if y < cy || y >= cy + ARROW.len() {
+        return;
+    }
+    let mask = ARROW[y - cy];
+    for dx in 0..12usize {
+        let px = cx + dx;
+        if px >= LFB_WIDTH {
             break;
         }
-        let row = py * LFB_WIDTH;
-        for dx in 0..12usize {
-            let px = cx + dx;
-            if px >= LFB_WIDTH {
-                break;
-            }
-            if (mask & (0x800 >> dx)) != 0 {
-                write_volatile(fb.add(row + px), 0x00ff_ffff);
-            }
+        if (mask & (0x800 >> dx)) != 0 {
+            line[px] = 0x00ff_ffff;
         }
     }
 }
 
-/// Composite interactive 800x600 desktop (Taskbar + Terminal Window + Cartridge Window + Arrow Cursor).
+/// Composite interactive 800x600 desktop via zero-MMIO-read L1 scanline buffer + 64-bit burst flush.
 pub(crate) fn composite_desktop(memory: &mut Memory, scene: &DesktopScene) -> Result<u32, i64> {
     let bar0 = find_bga_bar0().ok_or(ENODEV)?;
-    if !BGA_ACTIVE.swap(true, Ordering::AcqRel) {
-        let vbe_id = unsafe { bga_read(VBE_DISPI_INDEX_ID) };
+    let first_frame = !BGA_ACTIVE.swap(true, Ordering::AcqRel);
+    let mut vbe_id = 0u16;
+    if first_frame {
+        vbe_id = unsafe { bga_read(VBE_DISPI_INDEX_ID) };
         if vbe_id < 0xb0c0 {
             return Err(ENODEV);
         }
@@ -454,139 +562,76 @@ pub(crate) fn composite_desktop(memory: &mut Memory, scene: &DesktopScene) -> Re
                 VBE_DISPI_ENABLED | VBE_DISPI_LFB_ENABLED,
             );
         }
-        writeln!(
-            Serial,
-            "lfb: desktop bga id={vbe_id:#x} bar0={bar0:#x} mode=800x600x32"
-        )
-        .ok();
     }
 
     memory.map_hw_mmio(Some(bar0));
-    let fb = HW_LFB_VADDR as *mut u32;
+    let fb64 = HW_LFB_VADDR as *mut u64;
+    let start_tsc = rdtsc();
+    let mut line = [0u32; LFB_WIDTH];
+    let mut hash = 0x811c_9dc5u32;
+    let cx = usize::from(scene.cursor_x);
+    let cy = usize::from(scene.cursor_y);
 
-    unsafe {
-        // 1. Background gradient + top taskbar
-        for y in 0..LFB_HEIGHT {
-            let base = if y < 28 {
-                0x0013_1b31u32
-            } else {
-                let g = 16 + ((y * 22) / LFB_HEIGHT) as u32;
-                let b = 32 + ((y * 40) / LFB_HEIGHT) as u32;
-                (11u32 << 16) | (g << 8) | b
-            };
-            let row = y * LFB_WIDTH;
-            for x in 0..LFB_WIDTH {
-                write_volatile(fb.add(row + x), base);
-            }
-        }
-        draw_text(
-            fb,
-            14,
-            10,
-            b"QIANOS 800X600 DESKTOP | MOUSE + KB",
-            0x0038_bdf8,
-        );
-
-        let draw_term = |is_focused: bool| {
-            let x = usize::from(scene.term_x);
-            let y = usize::from(scene.term_y);
-            let w = usize::from(scene.term_w);
-            let h = usize::from(scene.term_h);
-            draw_window_frame(
-                fb,
-                &WindowFrame {
-                    x0: x,
-                    y0: y,
-                    w,
-                    h,
-                    title: b"TERMINAL /BIN/SH",
-                    bg: 0x000f_172a,
-                    title_bg: if is_focused { 0x001e_3a5f } else { 0x001e_293b },
-                    border: if is_focused { 0x0038_bdf8 } else { 0x0047_5569 },
-                },
-            );
-            let mut line_y = y + 32;
-            let mut start = 0usize;
-            for i in 0..scene.term_text.len() {
-                let b = scene.term_text[i];
-                if b == 0 || b == b'\n' {
-                    if i > start && line_y + 10 < y + h {
-                        draw_text(fb, x + 12, line_y, &scene.term_text[start..i], 0x004a_de80);
-                        line_y += 14;
-                    }
-                    start = i + 1;
-                    if b == 0 {
-                        break;
-                    }
-                }
-            }
-        };
-
-        let draw_game = |is_focused: bool| {
-            let x = usize::from(scene.game_x);
-            let y = usize::from(scene.game_y);
-            let w = usize::from(scene.game_w);
-            let h = usize::from(scene.game_h);
-            draw_window_frame(
-                fb,
-                &WindowFrame {
-                    x0: x,
-                    y0: y,
-                    w,
-                    h,
-                    title: b"CARTRIDGE 32X20",
-                    bg: 0x0013_1b31,
-                    title_bg: if is_focused { 0x003b_2566 } else { 0x001e_293b },
-                    border: if is_focused { 0x00a7_8bfa } else { 0x0047_5569 },
-                },
-            );
-            // Blit 32x20 cartridge pixels scaled 8x (256x160) inside window
-            let gx = x + 14;
-            let gy = y + 34;
-            for cy in 0..20usize {
-                for cx in 0..32usize {
-                    let cidx = usize::from(scene.cart_pixels[cy * 32 + cx] & 0x0f);
-                    let rgb = CONSOLE_RGB[cidx];
-                    for sy in 0..8usize {
-                        let py = gy + cy * 8 + sy;
-                        if py >= LFB_HEIGHT || py >= y + h - 4 {
-                            continue;
-                        }
-                        let row = py * LFB_WIDTH;
-                        for sx in 0..8usize {
-                            let px = gx + cx * 8 + sx;
-                            if px < LFB_WIDTH && px < x + w - 4 {
-                                write_volatile(fb.add(row + px), rgb);
-                            }
-                        }
-                    }
-                }
-            }
-        };
-
-        // Painter's order: unfocused first, focused on top
-        if scene.focused == 0 {
-            draw_game(false);
-            draw_term(true);
+    for y in 0..LFB_HEIGHT {
+        // 1. Background gradient / taskbar in L1 RAM
+        let base = if y < 28 {
+            0x0013_1b31u32
         } else {
-            draw_term(false);
-            draw_game(true);
+            let g = 16 + ((y * 22) / LFB_HEIGHT) as u32;
+            let b = 32 + ((y * 40) / LFB_HEIGHT) as u32;
+            (11u32 << 16) | (g << 8) | b
+        };
+        line.fill(base);
+        if (10..18).contains(&y) {
+            draw_text_scanline(
+                &mut line,
+                y,
+                14,
+                10,
+                b"QIANOS 800X600 DESKTOP | SCANLINE 64B",
+                0x0038_bdf8,
+            );
         }
 
-        draw_cursor(fb, usize::from(scene.cursor_x), usize::from(scene.cursor_y));
+        // 2. Painter's order windows in L1 RAM (zero overdraw to MMIO VRAM!)
+        if scene.focused == 0 {
+            draw_game_scanline(&mut line, y, scene, false);
+            draw_term_scanline(&mut line, y, scene, true);
+        } else {
+            draw_term_scanline(&mut line, y, scene, false);
+            draw_game_scanline(&mut line, y, scene, true);
+        }
+
+        // 3. Mouse cursor
+        draw_cursor_scanline(&mut line, y, cx, cy);
+
+        // 4. Deterministic FNV-1a checksum in L1 RAM (zero MMIO reads!)
+        if (y & 7) == 0 {
+            for x in (0..LFB_WIDTH).step_by(8) {
+                for b in line[x].to_le_bytes() {
+                    hash ^= u32::from(b);
+                    hash = hash.wrapping_mul(0x0100_0193);
+                }
+            }
+        }
+
+        // 5. Single 64-bit burst flush (2 pixels per MMIO write, zero overdraw)
+        let row64 = y * (LFB_WIDTH / 2);
+        let src64 = line.as_ptr().cast::<u64>();
+        unsafe {
+            for i in 0..(LFB_WIDTH / 2) {
+                write_volatile(fb64.add(row64 + i), core::ptr::read_unaligned(src64.add(i)));
+            }
+        }
     }
 
-    // Deterministic FNV-1a checksum across strided 800x600 pixels
-    let mut hash = 0x811c_9dc5u32;
-    for y in (0..LFB_HEIGHT).step_by(8) {
-        let row = y * LFB_WIDTH;
-        for x in (0..LFB_WIDTH).step_by(8) {
-            let px = unsafe { core::ptr::read_volatile(fb.add(row + x)) };
-            for b in px.to_le_bytes() {
-                hash ^= u32::from(b);
-                hash = hash.wrapping_mul(0x0100_0193);
-            }
-        }
+    let elapsed_tsc = rdtsc().wrapping_sub(start_tsc);
+    if first_frame {
+        writeln!(
+            Serial,
+            "lfb: desktop bga id={vbe_id:#x} bar0={bar0:#x} mode=800x600x32 scanline_tsc={elapsed_tsc}"
+        )
+        .ok();
     }
     Ok(hash)
 }

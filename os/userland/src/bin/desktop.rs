@@ -83,6 +83,17 @@ fn panic(_info: &PanicInfo) -> ! {
 
 fn scancode_to_ascii(code: u8) -> Option<u8> {
     match code {
+        0x02 => Some(b'1'),
+        0x03 => Some(b'2'),
+        0x04 => Some(b'3'),
+        0x05 => Some(b'4'),
+        0x06 => Some(b'5'),
+        0x07 => Some(b'6'),
+        0x08 => Some(b'7'),
+        0x09 => Some(b'8'),
+        0x0a => Some(b'9'),
+        0x0b => Some(b'0'),
+        0x0c => Some(b'-'),
         0x10 => Some(b'q'),
         0x11 => Some(b'w'),
         0x12 => Some(b'e'),
@@ -109,29 +120,64 @@ fn scancode_to_ascii(code: u8) -> Option<u8> {
         0x30 => Some(b'b'),
         0x31 => Some(b'n'),
         0x32 => Some(b'm'),
+        0x35 => Some(b'/'),
         0x39 => Some(b' '),
         _ => None,
     }
 }
 
-fn render_cart_preview(pixels: &mut [u8; 640], frame: u32) {
+fn render_cart_preview(pixels: &mut [u8; 640], frame: u32, mode: u8) {
     for y in 0..20usize {
         for x in 0..32usize {
             let border = x == 0 || y == 0 || x == 31 || y == 19;
-            pixels[y * 32 + x] = if border { 9 } else { 0 };
+            pixels[y * 32 + x] = if border {
+                if mode == 1 {
+                    11
+                } else if mode == 2 {
+                    13
+                } else {
+                    9
+                }
+            } else {
+                0
+            };
         }
     }
-    let px = (2 + (frame as usize % 28)).min(29);
-    let py = (2 + ((frame as usize / 2) % 16)).min(17);
-    // Glowing comet orb + trail
-    pixels[py * 32 + px] = 14;
-    if px > 2 {
-        pixels[py * 32 + (px - 1)] = 10;
+    match mode {
+        1 => {
+            // Dual wave interference pattern
+            for x in 1..31usize {
+                let y1 = 4 + ((x + frame as usize) % 12);
+                let y2 = 15 - ((x + frame as usize * 2) % 12);
+                pixels[y1 * 32 + x] = 10;
+                pixels[y2 * 32 + x] = 14;
+            }
+        }
+        2 => {
+            // Crypt dungeon radar preview
+            for x in 4..28usize {
+                pixels[5 * 32 + x] = 8;
+                pixels[14 * 32 + x] = 8;
+            }
+            let px = 5 + ((frame as usize * 2) % 21);
+            pixels[10 * 32 + px] = 15;
+            pixels[10 * 32 + 26] = 14;
+            pixels[7 * 32 + 12] = 12;
+        }
+        _ => {
+            let px = (2 + (frame as usize % 28)).min(29);
+            let py = (2 + ((frame as usize / 2) % 16)).min(17);
+            // Glowing comet orb + trail
+            pixels[py * 32 + px] = 14;
+            if px > 2 {
+                pixels[py * 32 + (px - 1)] = 10;
+            }
+            pixels[10 * 32 + 16] = 15;
+            pixels[10 * 32 + 17] = 15;
+            pixels[11 * 32 + 16] = 11;
+            pixels[11 * 32 + 17] = 11;
+        }
     }
-    pixels[10 * 32 + 16] = 15;
-    pixels[10 * 32 + 17] = 15;
-    pixels[11 * 32 + 16] = 11;
-    pixels[11 * 32 + 17] = 11;
 }
 
 fn hit_rect(px: u16, py: u16, x: u16, y: u16, w: u16, h: u16) -> bool {
@@ -149,7 +195,8 @@ extern "C" fn desktop_main() -> ! {
     let (mx0, my0, _, _) = mouse_state();
     scene.cursor_x = mx0;
     scene.cursor_y = my0;
-    render_cart_preview(&mut scene.cart_pixels, 0);
+    let mut cart_mode = 0u8;
+    render_cart_preview(&mut scene.cart_pixels, 0, cart_mode);
 
     let first_hash = gfx_desktop((scene as *const DesktopScene).cast::<u8>());
     if first_hash < 0 {
@@ -239,16 +286,43 @@ extern "C" fn desktop_main() -> ! {
                 let _ = set_output(360);
                 exit(0);
             }
-            if code == 0x1c {
-                // Enter: check "quit" or echo OK
+            if code == 0x0e {
+                // Backspace
+                if text_len > line_start {
+                    text_len -= 1;
+                    scene.term_text[text_len] = 0;
+                    dirty = true;
+                }
+            } else if code == 0x1c {
+                // Enter: execute built-in graphical shell commands
                 let typed = &scene.term_text[line_start..text_len];
                 if typed == b"quit" {
                     serial_write("desktop: quit-cmd\n");
                     let _ = set_output(360);
                     exit(0);
                 }
-                let reply = b"\nOK!\nQIAN> ";
-                if text_len + reply.len() < scene.term_text.len() - 1 {
+                if typed == b"clear" {
+                    scene.term_text.fill(0);
+                    let prompt = b"QIAN> ";
+                    scene.term_text[..prompt.len()].copy_from_slice(prompt);
+                    text_len = prompt.len();
+                    line_start = text_len;
+                    dirty = true;
+                } else {
+                    let reply: &[u8] = if typed == b"help" {
+                        b"\nCMD: HELP UNAME NEXT CLEAR QUIT\nQIAN> "
+                    } else if typed == b"uname" {
+                        b"\nQIANOS X86-64 SMP UEFI+SCANLINE\nQIAN> "
+                    } else if typed == b"next" {
+                        cart_mode = (cart_mode + 1) % 3;
+                        b"\nCART SCENE SWITCHED\nQIAN> "
+                    } else {
+                        b"\nOK!\nQIAN> "
+                    };
+                    if text_len + reply.len() >= scene.term_text.len() - 1 {
+                        scene.term_text.fill(0);
+                        text_len = 0;
+                    }
                     scene.term_text[text_len..text_len + reply.len()].copy_from_slice(reply);
                     text_len += reply.len();
                     line_start = text_len;
@@ -266,7 +340,7 @@ extern "C" fn desktop_main() -> ! {
         }
 
         if dirty {
-            render_cart_preview(&mut scene.cart_pixels, frame);
+            render_cart_preview(&mut scene.cart_pixels, frame, cart_mode);
             frame = frame.wrapping_add(1);
             let h = gfx_desktop((scene as *const DesktopScene).cast::<u8>());
             if h >= 0 {
